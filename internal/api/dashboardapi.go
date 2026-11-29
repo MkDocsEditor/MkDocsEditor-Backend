@@ -338,19 +338,15 @@ func (rs *RestService) feedEntryExists(e activity.Entry, docs map[string]*wiki.D
 // "others" every other account
 func feedAuthorMatches(authors []string, me string, wanted map[string]bool) bool {
 	for _, a := range authors {
-		switch {
-		case a == collab.ActorUserDisk || a == collab.ActorUserServer:
-			if wanted["external"] {
-				return true
-			}
-		case a == me:
-			if wanted["me"] {
-				return true
-			}
-		default:
-			if wanted["others"] {
-				return true
-			}
+		class := "others"
+		switch a {
+		case collab.ActorUserDisk, collab.ActorUserServer:
+			class = "external"
+		case me:
+			class = "me"
+		}
+		if wanted[class] {
+			return true
 		}
 	}
 	return false
