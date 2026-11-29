@@ -12,6 +12,7 @@ import (
 	"path"
 	"strings"
 
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/activity"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/collab"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/references"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
@@ -447,7 +448,7 @@ func (t *mcpTools) recentChanges(_ context.Context, _ *mcp.CallToolRequest, in m
 	if limit <= 0 {
 		limit = mcpFeedDefaultLimit
 	}
-	feed, err := t.rs.feed(strings.TrimSpace(in.Before), min(limit, mcpFeedMaxLimit))
+	feed, err := t.rs.feed(strings.TrimSpace(in.Before), min(limit, mcpFeedMaxLimit), activity.FeedFilter{})
 	if err != nil {
 		return nil, nil, err
 	}

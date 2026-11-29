@@ -2,10 +2,12 @@ package api
 
 import (
 	"errors"
+	"fmt"
 	"log"
 	"net/http"
 	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/activity"
@@ -22,6 +24,8 @@ const (
 	FeatureFeed = "feed"
 	// FeaturePinOrder means the pins can be reordered, see docs/dashboard.md
 	FeaturePinOrder = "pin-order"
+	// FeatureFeedFilters means GET /feed/ takes kind, itemType, exists and author, see docs/dashboard.md
+	FeatureFeedFilters = "feed-filters"
 	// FeatureFeedRanges means edit summaries have textHash and ranges, see docs/dashboard.md
 	FeatureFeedRanges = "feed-ranges"
 
@@ -236,7 +240,11 @@ func (rs *RestService) getFeed(c *echo.Context) error {
 		}
 		limit = n
 	}
-	out, err := rs.feed(c.QueryParam("before"), limit)
+	filter, err := rs.feedFilter(c)
+	if err != nil {
+		return apiError(c, http.StatusBadRequest, CodeBadRequest, err.Error(), nil)
+	}
+	out, err := rs.feed(c.QueryParam("before"), limit, filter)
 	if errors.Is(err, activity.ErrInvalidCursor) {
 		return apiError(c, http.StatusBadRequest, CodeBadRequest, "invalid cursor", nil)
 	}
@@ -246,9 +254,120 @@ func (rs *RestService) getFeed(c *echo.Context) error {
 	return c.JSONPretty(http.StatusOK, out, jsonIndent)
 }
 
+// feedFilter reads the filters of GET /feed/: kind (comma separated or repeated), itemType,
+// exists=true and author (me, others, external; comma separated or repeated)
+func (rs *RestService) feedFilter(c *echo.Context) (activity.FeedFilter, error) {
+	var filter activity.FeedFilter
+	for _, kind := range queryList(c, "kind") {
+		switch kind {
+		case activity.KindEdited, activity.KindCreated, activity.KindMoved, activity.KindDeleted:
+			filter.Kinds = append(filter.Kinds, kind)
+		default:
+			return filter, fmt.Errorf("kind must be edited, created, moved or deleted")
+		}
+	}
+	switch v := c.QueryParam("itemType"); v {
+	case "", wiki.TypeDocument, wiki.TypeSection:
+		filter.ItemType = v
+	default:
+		return filter, fmt.Errorf("itemType must be document or section")
+	}
+	existing := false
+	switch v := c.QueryParam("exists"); v {
+	case "", "false":
+	case "true":
+		existing = true
+	default:
+		return filter, fmt.Errorf("exists must be true or false")
+	}
+	authors := map[string]bool{}
+	for _, a := range queryList(c, "author") {
+		if a != "me" && a != "others" && a != "external" {
+			return filter, fmt.Errorf("author must be me, others or external")
+		}
+		authors[a] = true
+	}
+	var me string
+	if u := UserFromContext(c); u != nil {
+		me = u.ID
+	}
+	var docs map[string]*wiki.Document
+	var sections map[string]bool
+	if existing {
+		docs = rs.documentsByPath()
+		sections = rs.sectionPaths()
+	}
+	if existing || len(authors) > 0 {
+		filter.Keep = func(e activity.Entry) bool {
+			if existing && !rs.feedEntryExists(e, docs, sections) {
+				return false
+			}
+			return len(authors) == 0 || feedAuthorMatches(e.Authors, me, authors)
+		}
+	}
+	return filter, nil
+}
+
+// queryList returns the values of a query parameter that is comma separated, repeated or both
+func queryList(c *echo.Context, name string) []string {
+	var out []string
+	for _, v := range c.QueryParams()[name] {
+		for _, part := range strings.Split(v, ",") {
+			if part = strings.TrimSpace(part); part != "" {
+				out = append(out, part)
+			}
+		}
+	}
+	return out
+}
+
+// feedEntryExists reports whether the item of an entry is in the tree now. A deleted entry never
+// is, and a move is checked at its new path.
+func (rs *RestService) feedEntryExists(e activity.Entry, docs map[string]*wiki.Document, sections map[string]bool) bool {
+	if e.Kind == activity.KindDeleted {
+		return false
+	}
+	if e.ItemType == wiki.TypeDocument {
+		return docs[e.Path] != nil
+	}
+	return sections[e.Path]
+}
+
+// feedAuthorMatches reports whether one of the authors of an entry is of a wanted class: "me" is
+// the requesting account, "external" the pseudo users of changes on disk and by the server,
+// "others" every other account
+func feedAuthorMatches(authors []string, me string, wanted map[string]bool) bool {
+	for _, a := range authors {
+		switch {
+		case a == collab.ActorUserDisk || a == collab.ActorUserServer:
+			if wanted["external"] {
+				return true
+			}
+		case a == me:
+			if wanted["me"] {
+				return true
+			}
+		default:
+			if wanted["others"] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// sectionPaths is the set of the paths of all sections
+func (rs *RestService) sectionPaths() map[string]bool {
+	out := map[string]bool{}
+	for s := range rs.treeManager.Root().Walk() {
+		out[s.RelPath] = true
+	}
+	return out
+}
+
 // feed returns the entries of the change feed before a cursor ("" for the newest)
-func (rs *RestService) feed(before string, limit int) (*FeedResponse, error) {
-	entries, next, err := rs.sync.Activity().Feed(before, limit)
+func (rs *RestService) feed(before string, limit int, filter activity.FeedFilter) (*FeedResponse, error) {
+	entries, next, err := rs.sync.Activity().Feed(before, limit, filter)
 	if err != nil {
 		return nil, err
 	}

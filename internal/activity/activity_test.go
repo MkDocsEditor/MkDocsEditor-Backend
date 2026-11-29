@@ -42,7 +42,7 @@ func newStore(t *testing.T) (*Store, *clock) {
 func feed(t *testing.T, s *Store) []Entry {
 	t.Helper()
 	s.Wait()
-	entries, _, err := s.Feed("", 100)
+	entries, _, err := s.Feed("", 100, FeedFilter{})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +185,7 @@ func TestFeedPagesAndRetention(t *testing.T) {
 	var all []Entry
 	cursor := ""
 	for {
-		page, next, err := s.Feed(cursor, 2)
+		page, next, err := s.Feed(cursor, 2, FeedFilter{})
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -203,7 +203,7 @@ func TestFeedPagesAndRetention(t *testing.T) {
 			t.Errorf("not newest first: %v", all)
 		}
 	}
-	if _, _, err := s.Feed("garbage", 2); err != ErrInvalidCursor {
+	if _, _, err := s.Feed("garbage", 2, FeedFilter{}); err != ErrInvalidCursor {
 		t.Errorf("err = %v", err)
 	}
 

@@ -180,7 +180,40 @@ func TestFeedRecordsEditsAndItems(t *testing.T) {
 	if len(rest.Entries) != 2 || rest.Next != nil || rest.Entries[0].ID != feed.Entries[2].ID {
 		t.Errorf("rest = %+v", rest)
 	}
-	for _, q := range []string{"?limit=0", "?limit=201", "?limit=x", "?before=%21"} {
+	// filters apply before the page is cut
+	for query, want := range map[string]string{
+		"?exists=true":                         "edited guide/setup.md",
+		"?kind=created":                        "created notes.md",
+		"?kind=edited,created":                 "created notes.md, edited guide/setup.md",
+		"?kind=moved&kind=deleted":             "deleted todo.md, moved todo.md",
+		"?itemType=section":                    "",
+		"?author=me":                           "",
+		"?author=others":                       "deleted todo.md, moved todo.md, created notes.md, edited guide/setup.md",
+		"?author=external":                     "edited guide/setup.md",
+		"?exists=true&kind=edited&author=me":   "",
+		"?exists=false&kind=deleted,created":   "deleted todo.md, created notes.md",
+		"?exists=true&author=others&limit=200": "edited guide/setup.md",
+	} {
+		var got []string
+		for _, entry := range e.feed("carol", query).Entries {
+			got = append(got, entry.Kind+" "+entry.Path)
+		}
+		if strings.Join(got, ", ") != want {
+			t.Errorf("%s: %s, want %s", query, strings.Join(got, ", "), want)
+		}
+	}
+	if mine := e.feed("alice", "?author=me"); len(mine.Entries) != 2 || mine.Entries[0].Kind != "deleted" || mine.Entries[1].Kind != "edited" {
+		t.Errorf("alice's entries: %+v", mine.Entries)
+	}
+	// a page of a filtered feed is full, and its cursor continues the filtered list
+	first := e.feed("carol", "?kind=edited,created,moved&limit=2")
+	if len(first.Entries) != 2 || first.Next == nil {
+		t.Fatalf("filtered page = %+v", first)
+	}
+	if last := e.feed("carol", "?kind=edited,created,moved&limit=2&before="+*first.Next); len(last.Entries) != 1 || last.Next != nil {
+		t.Errorf("last filtered page = %+v", last)
+	}
+	for _, q := range []string{"?limit=0", "?limit=201", "?limit=x", "?before=%21", "?kind=x", "?itemType=x", "?exists=x", "?author=x"} {
 		if rec := e.do(http.MethodGet, "/feed/"+q, "carol"); rec.Code != http.StatusBadRequest {
 			t.Errorf("%s: %d", q, rec.Code)
 		}
