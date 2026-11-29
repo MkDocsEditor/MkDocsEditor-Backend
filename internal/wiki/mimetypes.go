@@ -49,6 +49,7 @@ var mimeTypes = map[string]string{
 	".opus": "audio/opus",
 	".wav":  "audio/wav",
 	".pdf":  "application/pdf",
+	".stl":  "model/stl",
 	".csv":  "text/csv",
 	".css":  "text/css",
 	".htm":  "text/html",
