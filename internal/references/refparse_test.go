@@ -107,3 +107,17 @@ func TestParseReferencesCRLF(t *testing.T) {
 		t.Errorf("got %+v", refs)
 	}
 }
+
+// an attr_list after an image or a link, like `{ width="640" }`, does not change the destination
+func TestParseReferencesAttrList(t *testing.T) {
+	refs := ParseReferences("![alt](img/a.png){ width=\"640\" }\n\n[x](p.md){ .btn }\n")
+	if len(refs) != 2 {
+		t.Fatalf("got %d references: %+v", len(refs), refs)
+	}
+	if refs[0].Kind != RefKindImage || refs[0].Raw != "img/a.png" {
+		t.Errorf("image: %+v", refs[0])
+	}
+	if refs[1].Kind != RefKindLink || refs[1].Raw != "p.md" {
+		t.Errorf("link: %+v", refs[1])
+	}
+}
