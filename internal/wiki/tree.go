@@ -21,6 +21,7 @@ import (
 
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/configuration"
 	"github.com/OneOfOne/xxhash"
+	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -459,7 +460,23 @@ func (tm *TreeManager) CreateSection(parentSectionID string, sectionName string)
 	return tm.GetSection(tm.GenerateID(sectionPath)), nil
 }
 
-// CreateDocument creates a new, empty document as a child of the given parent section
+// newDocumentContent is the text of a new document: front matter with the title, so people can
+// change it later. The title is the name as it was typed; the file name stays the fallback
+// when the property is removed. The index of a section takes the title MkDocs shows for it.
+func newDocumentContent(name string, relPath string) string {
+	title := name
+	if strings.EqualFold(name, "index") || strings.EqualFold(name, "README") {
+		title = titleFromPath(relPath)
+	}
+	value, err := yaml.Marshal(title)
+	if err != nil {
+		return ""
+	}
+	return "---\ntitle: " + strings.TrimSpace(string(value)) + "\n---\n\n"
+}
+
+// CreateDocument creates a new document as a child of the given parent section. It starts with
+// front matter that has the title.
 func (tm *TreeManager) CreateDocument(parentSectionID string, documentName string) (*Document, error) {
 	tm.fsLock.Lock()
 	defer tm.fsLock.Unlock()
@@ -475,7 +492,12 @@ func (tm *TreeManager) CreateDocument(parentSectionID string, documentName strin
 	if err != nil {
 		return nil, err
 	}
-	if err = f.Close(); err != nil {
+	_, err = f.WriteString(newDocumentContent(documentName, tm.relPath(documentPath)))
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(documentPath)
 		return nil, err
 	}
 	tm.CreateItemTree()

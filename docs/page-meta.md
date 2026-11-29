@@ -62,6 +62,11 @@ extension (`Key: value` lines without `---`) is not read.
    first letter. `index.md` and `README.md` take the name of their folder, and the index of
    the docs folder is `Home`.
 
+A new document (`POST /document/`, MCP `create_document`) starts with front matter that has the
+`title`, the name as it was typed, so people can change it later. The file name stays the
+fallback when the property is removed. An index document (`index`, `README`) gets the title of
+rule 3, since its name says nothing.
+
 Pins and feed entries have the `title` of their document too
 ([dashboard.md](dashboard.md)). A feed entry has `null` when no document exists at its path.
 

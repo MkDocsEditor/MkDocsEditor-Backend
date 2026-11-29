@@ -143,6 +143,7 @@ func (rs *RestService) newMCPServer(caller *mcpCaller, schemas *mcp.SchemaCache)
 		mcpLiveHint}, tools.writeDocument)
 	mcp.AddTool(server, &mcp.Tool{Name: "create_document", Annotations: &mcp.ToolAnnotations{DestructiveHint: &notDestructive},
 		Description: "Create a page in a section (a folder path, empty for the top level), optionally with content. " +
+			"A new page starts with front matter that has its title (the name); content without its own front matter follows it. " +
 			"The answer has its url, to link the page for a person."}, tools.createDocument)
 	mcp.AddTool(server, &mcp.Tool{Name: "move_document", Description: "Move or rename a page. Links to it in other pages are " +
 		"updated. Give the target section path, the new name (without .md), or both."}, tools.moveDocument)
@@ -484,12 +485,17 @@ func (t *mcpTools) createDocument(_ context.Context, _ *mcp.CallToolRequest, in 
 	if err != nil {
 		return nil, nil, err
 	}
-	_, revision, err := t.rs.sync.ReadContent(d)
+	initial, revision, err := t.rs.sync.ReadContent(d)
 	if err != nil {
 		return nil, nil, err
 	}
 	if in.Content != "" {
-		if revision, err = t.rs.sync.WriteContent(d, in.Content, revision, t.caller.agent(), collab.EditOptions{}); err != nil {
+		content := in.Content
+		// the new page starts with front matter that has the title: keep it unless the content has its own
+		if !strings.HasPrefix(content, "---\n") && !strings.HasPrefix(content, "---\r\n") {
+			content = initial + content
+		}
+		if revision, err = t.rs.sync.WriteContent(d, content, revision, t.caller.agent(), collab.EditOptions{}); err != nil {
 			return nil, nil, fmt.Errorf("the page %s was created, but writing its content failed: %w", d.RelPath, err)
 		}
 	}

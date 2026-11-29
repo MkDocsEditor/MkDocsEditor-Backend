@@ -154,7 +154,7 @@ func TestMCPTools(t *testing.T) {
 	}
 	var created mcpCreated
 	_ = json.Unmarshal([]byte(out), &created)
-	if created.Path != "guide/notes.md" || e.serverText("guide/notes.md") != "# Notes\n" {
+	if created.Path != "guide/notes.md" || e.serverText("guide/notes.md") != "---\ntitle: notes\n---\n\n# Notes\n" {
 		t.Fatalf("created = %q, text %q", out, e.serverText("guide/notes.md"))
 	}
 	_, revision = e.readContent(id, token)

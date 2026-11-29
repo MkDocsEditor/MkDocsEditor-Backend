@@ -227,3 +227,36 @@ func TestDocumentURLKeepsFolderNames(t *testing.T) {
 		t.Fatalf("got %q, want %q", d.SubURL, want)
 	}
 }
+
+// a new document starts with front matter that has the title, as typed; the title is quoted
+// where YAML needs it, and an index takes the title MkDocs shows for it
+func TestCreateDocumentFrontMatter(t *testing.T) {
+	wikitest.New(t)
+	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs)
+	section, err := tm.CreateSection(wiki.RootSectionID, "guide-to_x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]string{
+		"Waschmaschine Anleitung": "title: Waschmaschine Anleitung",
+		"Rezept: Käse # 1":        `title: 'Rezept: Käse # 1'`,
+		"it's":                    `title: it's`,
+		"true":                    `title: "true"`,
+		"index":                   "title: Guide to x",
+	} {
+		doc, err := tm.CreateDocument(section.ID, name)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		data, err := os.ReadFile(doc.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := string(data); got != "---\n"+want+"\n---\n\n" {
+			t.Errorf("%s: %q", name, got)
+		}
+		if doc.Title == "" || (name != "index" && doc.Title != name) {
+			t.Errorf("%s: title %q", name, doc.Title)
+		}
+	}
+}

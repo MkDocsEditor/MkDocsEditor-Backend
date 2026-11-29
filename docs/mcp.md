@@ -97,7 +97,7 @@ Without it, answers have no `url`; the server never builds one from the `Host` o
 | `recent_changes` | | The change feed of the wiki, newest first (`limit`, default 30, at most 200; `before`, a cursor), like `GET /feed/` |
 | `edit_document` | yes | Replaces text: each `old` must occur exactly once. Optional `baseRevision`. Like `POST /document/{id}/edits/` |
 | `write_document` | yes | Replaces the whole text against a required `baseRevision`, merged three-way. Like `PUT /document/{id}/content/` |
-| `create_document` | yes | Creates a page in `section` with the file name `name` (without `.md`), optionally with `content` |
+| `create_document` | yes | Creates a page in `section` with the file name `name` (without `.md`), optionally with `content`. The page starts with front matter that has its `title`; `content` without its own front matter follows it |
 | `move_document` | yes | Moves and/or renames a page. Links in other pages are updated, like `POST /move/` |
 | `delete_document` | yes | Deletes a page; `force` when people have it open. Lists the links that broke |
 | `upload_resource` | yes | Creates or replaces (`replace`) a file that is no page. See below |
