@@ -164,9 +164,20 @@ func (s *Store) recordItem(kind string, itemType string, path string, oldPath st
 	return id, tx.Commit()
 }
 
-// Feed returns up to limit entries older than the cursor, newest first, and the cursor of the
-// next page ("" if there is none). An empty cursor starts with the newest entry.
-func (s *Store) Feed(cursor string, limit int) ([]Entry, string, error) {
+// FeedFilter narrows the feed. The zero value keeps every entry.
+type FeedFilter struct {
+	// Kinds are the kinds to keep, all when empty
+	Kinds []string
+	// ItemType is "document" or "section", both when empty
+	ItemType string
+	// Keep decides about the rest, for example by the current tree or by authors; nil keeps all
+	Keep func(Entry) bool
+}
+
+// Feed returns one page of entries that pass the filter, newest first, and the cursor of the next
+// page ("" on the last). The filter is applied before the page is cut, so a page is full as long
+// as there are entries.
+func (s *Store) Feed(cursor string, limit int, filter FeedFilter) ([]Entry, string, error) {
 	beforeTime, beforeID := int64(1<<62), int64(1<<62)
 	if cursor != "" {
 		var err error
@@ -174,20 +185,33 @@ func (s *Store) Feed(cursor string, limit int) ([]Entry, string, error) {
 			return nil, "", err
 		}
 	}
-	rows, err := s.db.Query(`SELECT `+entryColumns+`
-		FROM feed WHERE time >= ? AND (time < ? OR (time = ? AND id < ?)) ORDER BY time DESC, id DESC LIMIT ?`,
-		s.now().Add(-Retention).UnixMilli(), beforeTime, beforeTime, beforeID, limit+1)
+	query := `SELECT ` + entryColumns + `
+		FROM feed WHERE time >= ? AND (time < ? OR (time = ? AND id < ?))`
+	args := []any{s.now().Add(-Retention).UnixMilli(), beforeTime, beforeTime, beforeID}
+	if filter.ItemType != "" {
+		query += ` AND item_type = ?`
+		args = append(args, filter.ItemType)
+	}
+	if len(filter.Kinds) > 0 {
+		query += ` AND kind IN (?` + strings.Repeat(`,?`, len(filter.Kinds)-1) + `)`
+		for _, k := range filter.Kinds {
+			args = append(args, k)
+		}
+	}
+	rows, err := s.db.Query(query+` ORDER BY time DESC, id DESC`, args...)
 	if err != nil {
 		return nil, "", err
 	}
 	defer func() { _ = rows.Close() }()
 	entries := []Entry{}
-	for rows.Next() {
+	for rows.Next() && len(entries) <= limit {
 		e, err := scanEntry(rows)
 		if err != nil {
 			return nil, "", err
 		}
-		entries = append(entries, e)
+		if filter.Keep == nil || filter.Keep(e) {
+			entries = append(entries, e)
+		}
 	}
 	if err = rows.Err(); err != nil {
 		return nil, "", err

@@ -3815,6 +3815,37 @@ paths:
             minimum: 1
             maximum: 200
             default: 50
+        - name: kind
+          in: query
+          description: "Only these kinds, comma separated or repeated. `features` contains `feed-filters`."
+          schema:
+            type: array
+            items:
+              type: string
+              enum: [ edited, created, moved, deleted ]
+          style: form
+          explode: false
+        - name: itemType
+          in: query
+          description: "Only documents or only sections"
+          schema:
+            type: string
+            enum: [ document, section ]
+        - name: exists
+          in: query
+          description: "`true`: only entries whose item is in the tree now (a move at its new path); `deleted` entries never are"
+          schema:
+            type: boolean
+        - name: author
+          in: query
+          description: "Entries with an author of one of these classes: `me` is the requesting account, `others` any other account, `external` the pseudo users of changes on disk and by the server. Comma separated or repeated."
+          schema:
+            type: array
+            items:
+              type: string
+              enum: [ me, others, external ]
+          style: form
+          explode: false
       responses:
         "200":
           description: "One page of the feed"

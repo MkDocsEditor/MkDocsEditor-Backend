@@ -123,6 +123,24 @@ Cursors are opaque; an invalid cursor or limit answers 400.
 
 Entries are kept for 365 days.
 
+### Filters
+
+`features` of `GET /server-info/` contains `feed-filters` on a server where `GET /feed/` takes
+these optional query parameters. Without them the answer is the whole feed, as before. The
+server filters before it cuts the page, so a page is full as long as entries are left, and `next`
+continues the filtered list.
+
+| Parameter | Values | Keeps |
+|---|---|---|
+| `kind` | `edited`, `created`, `moved`, `deleted`; comma separated or repeated | entries of these kinds |
+| `itemType` | `document`, `section` | entries of this item type |
+| `exists` | `true` | entries whose item is in the tree now: a document at `path`, a section at `path` (for a move the new path); `deleted` entries never |
+| `author` | `me`, `others`, `external`; comma separated or repeated | entries with at least one author of such a class: `me` is the requesting account, `others` any other account, `external` the pseudo users of changes on disk and by the server |
+
+An invalid value answers 400 `bad-request`. A dashboard that leads back into pages asks for
+`exists=true&itemType=document&kind=edited,created,moved`; a full activity screen sends no
+filters.
+
 ### Edits
 
 The backend records an edit when it writes a document file. It writes at most every 2
