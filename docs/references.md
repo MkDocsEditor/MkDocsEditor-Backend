@@ -656,7 +656,8 @@ Existing fields (`filesize`, `modtime`, `url` of documents) stay.
 `application/pdf` `pdf`, `text/*`, `application/json`, `application/xml`,
 `application/yaml` and `application/toml` `text`, `application/zip`, `application/gzip`, `application/x-tar`,
 `application/x-7z-compressed` and `application/vnd.rar` `archive`, everything else
-`other`.
+`other`. A few types matter for previews although their kind is `other`: `model/stl` for `.stl`
+files (clients show a 3D preview by the MIME type).
 
 `GET /resource/{id}/thumbnail/?size=256` (readers too) returns a JPEG (PNG for images
 with transparency) whose longer side is at most `size` pixels (64 to 1024, default 256,
