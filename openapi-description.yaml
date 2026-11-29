@@ -2582,7 +2582,7 @@ paths:
   /document/:
     post:
       summary: "Create a document"
-      description: "Creates an empty `<name>.md` in the parent section."
+      description: "Creates `<name>.md` in the parent section. It starts with front matter that has the `title` (the name as given, quoted where YAML needs it; `index` and `README` get the title MkDocs shows for them), so people can change the title later. The file name stays the fallback when the property is removed."
       operationId: createDocument
       tags: [ Documents ]
       requestBody:

@@ -144,13 +144,14 @@ func TestMoveOfflineEditsMerge(t *testing.T) {
 	})
 
 	// the new document at the old path is untouched
-	if got := e.readFile("guide/setup.md"); got != "" {
+	const newDocument = "---\ntitle: setup\n---\n\n"
+	if got := e.readFile("guide/setup.md"); got != newDocument {
 		t.Errorf("new document: %q", got)
 	}
 	// a client without an epoch for the new document's id gets the new document
 	c := newTestClient(t, e, "bob")
 	c.connect(oldSetupID)
-	if c.text() != "" {
+	if c.text() != newDocument {
 		t.Errorf("new document text %q", c.text())
 	}
 }
