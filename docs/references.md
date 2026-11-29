@@ -743,6 +743,16 @@ Clients switch on `code` and `details.reason`.
 - **Image and file picker:** the same for resources, inserting `![alt](dest)` for
   `kind == "image"`, with thumbnails (`thumbnail == true`) or the content URL; offer
   "upload here" into a section and insert the link to the new resource.
+- **Image size:** an inserted image gets a default width limit, which the user can change
+  in the insert and upload dialog (also for pasted or dropped images). The size is the
+  `width` attribute of the Markdown `attr_list` syntax, which the shared renderer
+  (markdown-it-attrs) already allows: `![alt](dest){ width="640" }`. Sizes: Small 320,
+  Medium 640 (the default), Large 960, Original (no attribute), and a custom width in px.
+  A width is only written when the image is wider than the chosen width, so a small image
+  is never scaled up; if the image width cannot be read, the width is written anyway. The
+  device remembers the last chosen size. The reference parser ignores the `{ … }` after the
+  destination, so references, backlinks and moves work as before. The built MkDocs site
+  needs the `attr_list` extension in `mkdocs.yml` for the width to apply there.
 - **Backlinks ("used by")** for documents, sections and resources, linking to the source
   line. Show them in the delete confirmation too ("3 pages use this image").
 - **Outgoing references** of the open document, with broken ones highlighted.
