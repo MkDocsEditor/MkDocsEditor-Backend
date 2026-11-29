@@ -492,12 +492,11 @@ func (tm *TreeManager) CreateDocument(parentSectionID string, documentName strin
 	if err != nil {
 		return nil, err
 	}
-	_, err = f.WriteString(newDocumentContent(documentName, tm.relPath(documentPath)))
-	if closeErr := f.Close(); err == nil {
-		err = closeErr
+	// the front matter is a convenience: if it cannot be written, the document stays empty
+	if _, err = f.WriteString(newDocumentContent(documentName, tm.relPath(documentPath))); err != nil {
+		log.Printf("Unable to write the front matter of the new document %s: %v", documentName, err)
 	}
-	if err != nil {
-		_ = os.Remove(documentPath)
+	if err = f.Close(); err != nil {
 		return nil, err
 	}
 	tm.CreateItemTree()
