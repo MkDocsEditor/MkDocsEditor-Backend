@@ -43,7 +43,7 @@ func (u AdminUser) MarshalJSON() ([]byte, error) {
 	}{plain(u), last})
 }
 
-const adminUserQuery = `SELECT a.id, a.username, a.display_name, a.email, a.color, a.avatar, a.role, a.status, a.created_at, a.last_login_at, a.password_hash != '',
+const adminUserQuery = `SELECT a.id, a.username, a.display_name, a.email, a.color, a.avatar, a.role, a.status, a.kiosk, a.created_at, a.last_login_at, a.password_hash != '',
 	COALESCE((SELECT enabled FROM totp WHERE account_id = a.id), 0),
 	(SELECT COUNT(*) FROM passkeys WHERE account_id = a.id),
 	(SELECT COUNT(*) FROM sessions WHERE account_id = a.id AND expires_at > ? AND last_used_at > ?)
@@ -54,7 +54,7 @@ func (s *Service) scanAdminUser(row interface{ Scan(...any) error }) (*AdminUser
 	var created, last int64
 	var totp int
 	var avatar string
-	if err := row.Scan(&u.ID, &u.Username, &u.DisplayName, &u.Email, &u.Color, &avatar, &u.Role, &u.Status, &created, &last, &u.HasPassword,
+	if err := row.Scan(&u.ID, &u.Username, &u.DisplayName, &u.Email, &u.Color, &avatar, &u.Role, &u.Status, &u.User.Kiosk, &created, &last, &u.HasPassword,
 		&totp, &u.PasskeyCount, &u.SessionCount); err != nil {
 		return nil, err
 	}
@@ -115,6 +115,8 @@ func activeAdmins(db querier, exceptID string) (int, error) {
 type AdminUpdate struct {
 	Role   *string
 	Status *string
+	// Kiosk makes the account a kiosk account (readers only), see kiosk.go
+	Kiosk *bool
 	ProfileUpdate
 }
 
@@ -144,6 +146,13 @@ func (s *Service) UpdateUser(by *User, id string, upd AdminUpdate, ri RequestInf
 			return nil, err
 		}
 	}
+	kiosk, kioskChange := target.User.Kiosk, false
+	if upd.Kiosk != nil {
+		kiosk, kioskChange = *upd.Kiosk, *upd.Kiosk != target.User.Kiosk
+	}
+	if role := cmpOr(upd.Role, target.Role); kiosk && role != RoleReader {
+		return nil, ErrKioskRole
+	}
 	if upd.ProfileUpdate != (ProfileUpdate{}) {
 		if _, err = s.UpdateProfile(id, upd.ProfileUpdate, by, ri); err != nil {
 			return nil, err
@@ -161,7 +170,26 @@ func (s *Service) UpdateUser(by *User, id string, upd AdminUpdate, ri RequestInf
 			s.notifyRevoked(RevokeEvent{AccountID: id, Reason: RevokeRole})
 		}
 	}
+	if kioskChange {
+		now := s.now().UTC()
+		if err = s.setKioskFlag(s.db, id, kiosk, now); err != nil {
+			return nil, err
+		}
+		s.Audit(AuditEvent{Type: AuditKioskFlagChanged, ActorID: by.ID, TargetID: id, IP: ri.IP, UserAgent: ri.UserAgent, Details: map[string]any{"kiosk": kiosk}})
+		s.invalidateCache()
+		if kiosk {
+			s.endKioskUsers(id)
+		}
+	}
 	return s.AdminUser(id)
+}
+
+// cmpOr returns the value of p, or the fallback when p is nil
+func cmpOr(p *string, fallback string) string {
+	if p != nil {
+		return *p
+	}
+	return fallback
 }
 
 // guardAdmin refuses to demote or disable oneself and the last active admin
@@ -224,6 +252,9 @@ func revokeAccess(tx *sql.Tx, accountID string, now time.Time) error {
 		return err
 	}
 	if _, err := tx.Exec("UPDATE links SET revoked_at = ? WHERE kind = 'reset' AND account_id = ? AND used_at = 0 AND revoked_at = 0", toMillis(now), accountID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec("DELETE FROM kiosk_patterns WHERE account_id = ?", accountID); err != nil {
 		return err
 	}
 	return revokeDeviceLinks(tx, accountID, now)

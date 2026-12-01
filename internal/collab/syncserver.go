@@ -184,6 +184,10 @@ func NewSyncServer(treeManager *wiki.TreeManager, authenticator *auth.Service, s
 // onRevoke closes the websockets of ended sessions, disabled accounts and changed roles
 func (s *SyncServer) onRevoke(e auth.RevokeEvent) {
 	match := func(c *wsConn) bool {
+		if e.Reason == auth.RevokeKiosk {
+			// the user of a kiosk session changed: the account of the connection is the acting user
+			return c.sessionID == e.SessionID
+		}
 		if c.user == nil || c.user.ID != e.AccountID {
 			return false
 		}
@@ -201,6 +205,8 @@ func (s *SyncServer) onRevoke(e auth.RevokeEvent) {
 		reason = "account disabled"
 	case auth.RevokeRole:
 		code, reason = CloseForbidden, "role changed"
+	case auth.RevokeKiosk:
+		reason = "the kiosk user changed"
 	}
 	var conns []*wsConn
 	s.mu.Lock()

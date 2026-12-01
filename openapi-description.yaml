@@ -40,6 +40,8 @@ tags:
     description: "Login, links, websocket tickets and the Automerge actor map"
   - name: Account
     description: "The signed-in user's own account (sessions only)"
+  - name: Kiosk
+    description: "Shared screens that switch to a family member by a pattern (sessions of kiosk accounts only)"
   - name: Admin
     description: "User administration (admin sessions only)"
   - name: MkDocs
@@ -1184,6 +1186,139 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/Revoked"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /account/kiosk-pattern/:
+    put:
+      summary: "Set the kiosk pattern"
+      description: |
+        The pattern with which this account is picked on a kiosk screen
+        ([docs/auth.md](auth.md) section 18): 4 to 9 different dots of a 3x3 grid, numbered 0 to 8
+        row by row, in the order they were drawn. Needs a recent login (step-up). A new pattern
+        ends a lock. Kiosk accounts cannot have a pattern. `features` contains `kiosk-switch`.
+      operationId: putKioskPattern
+      tags: [ Account ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/KioskPatternRequest"
+      responses:
+        "204":
+          description: "The pattern is set"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+    delete:
+      summary: "Remove the kiosk pattern"
+      operationId: deleteKioskPattern
+      tags: [ Account ]
+      responses:
+        "204":
+          description: "The pattern is removed, kiosks that act as this account go back"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
+  /kiosk/users/:
+    get:
+      summary: "Accounts a kiosk can switch to"
+      description: "Sessions of kiosk accounts only. Active accounts with a pattern, sorted by name."
+      operationId: kioskUsers
+      tags: [ Kiosk ]
+      responses:
+        "200":
+          description: "The accounts"
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: "#/components/schemas/KioskUser"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /kiosk/switch/:
+    post:
+      summary: "Act as an account"
+      description: |
+        Sessions of kiosk accounts only. With the right pattern every further request of the
+        session (REST, websockets, images) runs as that account, with the role `editor` for
+        admins. Wrong patterns answer `401 invalid-pattern` with `details.triesLeft`; after 5 wrong
+        tries the pattern is locked (`429 pattern-locked`, `details.lockedUntil`) for 10 minutes,
+        doubled with every further wrong try up to one hour. The websockets of the session close
+        with code 4001. While acting, `/account/…`, `/admin/…`, `/auth/reauth/…`, `/auth/logout/`,
+        `/push/…` and `/oauth/requests/…` answer `403 kiosk-acting`.
+      operationId: kioskSwitch
+      tags: [ Kiosk ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/KioskSwitchRequest"
+      responses:
+        "200":
+          description: "The session acts as the account until `actingUntil`"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/KioskSwitchResponse"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "429":
+          $ref: "#/components/responses/TooManyRequests"
+
+  /kiosk/touch/:
+    post:
+      summary: "Keep the acting account"
+      description: |
+        Moves the end of the acting account to two minutes from now. Only this and a switch do;
+        other requests do not, so background requests cannot keep it open. `409 not-acting` when
+        the session acts as nobody (it ended, or the server restarted).
+      operationId: kioskTouch
+      tags: [ Kiosk ]
+      responses:
+        "200":
+          description: "The new end"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/KioskTouchResponse"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          $ref: "#/components/responses/Conflict"
+
+  /kiosk/return/:
+    post:
+      summary: "Go back to the kiosk"
+      description: "Ends the acting account. Also fine when the session acts as nobody. The websockets close with code 4001."
+      operationId: kioskReturn
+      tags: [ Kiosk ]
+      responses:
+        "204":
+          description: "The session is the kiosk account again"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
@@ -4718,6 +4853,9 @@ components:
           nullable: true
           description: "Version of the profile picture, at `/avatars/{id}/{avatar}/`; null without one"
           example: "3f9a1c0b7d2e4a68"
+        kiosk:
+          type: boolean
+          description: "The account of a shared screen, see `/kiosk/…`. In whoami true for every session of a kiosk account, also while it acts as another user."
 
     WhoAmI:
       allOf:
@@ -4733,6 +4871,14 @@ components:
               description: "The instance requires 2FA and this account has none yet: only the 2FA setup endpoints work"
             sessionId:
               type: string
+            kioskAccount:
+              allOf:
+                - $ref: "#/components/schemas/User"
+              description: "Only while a kiosk session acts as another user: the kiosk account. The fields above are those of the acting user."
+            actingUntil:
+              type: string
+              format: date-time
+              description: "Only while acting: when the acting user ends without a touch"
 
     UserWithSetupState:
       allOf:
@@ -4965,6 +5111,9 @@ components:
               type: integer
             require2FA:
               type: boolean
+            kioskPattern:
+              type: boolean
+              description: "The account has a pattern for kiosk screens"
             reauthenticatedUntil:
               type: string
               format: date-time
@@ -5549,6 +5698,9 @@ components:
         status:
           type: string
           enum: [ active, disabled ]
+        kiosk:
+          type: boolean
+          description: "Makes the account a kiosk account (readers only; needs a step-up). Its pattern is removed."
         username:
           type: string
         displayName:
@@ -5557,6 +5709,66 @@ components:
           type: string
         email:
           type: string
+
+    KioskPatternRequest:
+      type: object
+      required: [ pattern ]
+      properties:
+        pattern:
+          type: array
+          minItems: 4
+          maxItems: 9
+          items:
+            type: integer
+            minimum: 0
+            maximum: 8
+          description: "Different dots of the 3x3 grid, numbered row by row, in the order drawn"
+
+    KioskUser:
+      type: object
+      required: [ id, displayName, color, avatar, lockedUntil ]
+      properties:
+        id:
+          type: string
+        displayName:
+          type: string
+        color:
+          type: string
+        avatar:
+          type: string
+          nullable: true
+        lockedUntil:
+          type: string
+          format: date-time
+          nullable: true
+          description: "Set while the pattern is locked after wrong tries"
+
+    KioskSwitchRequest:
+      type: object
+      required: [ userId, pattern ]
+      properties:
+        userId:
+          type: string
+        pattern:
+          $ref: "#/components/schemas/KioskPatternRequest/properties/pattern"
+
+    KioskSwitchResponse:
+      type: object
+      required: [ user, actingUntil ]
+      properties:
+        user:
+          $ref: "#/components/schemas/UserWithSetupState"
+        actingUntil:
+          type: string
+          format: date-time
+
+    KioskTouchResponse:
+      type: object
+      required: [ actingUntil ]
+      properties:
+        actingUntil:
+          type: string
+          format: date-time
 
     ResetLinkRequest:
       type: object

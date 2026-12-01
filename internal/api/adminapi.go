@@ -15,6 +15,7 @@ import (
 type (
 	AdminUserUpdateRequest struct {
 		Role        *string `json:"role"`
+		Kiosk       *bool   `json:"kiosk"`
 		Status      *string `json:"status"`
 		Username    *string `json:"username"`
 		DisplayName *string `json:"displayName"`
@@ -79,7 +80,7 @@ func (rs *RestService) adminUpdateUser(c *echo.Context) error {
 	if err := decodeJSON(c, &r); err != nil {
 		return err
 	}
-	if r.Role != nil || r.Status != nil {
+	if r.Role != nil || r.Status != nil || r.Kiosk != nil {
 		if err := rs.requireReauth(c); err != nil {
 			return err
 		}
@@ -90,7 +91,7 @@ func (rs *RestService) adminUpdateUser(c *echo.Context) error {
 	if r.Status != nil && *r.Status != auth.StatusActive && *r.Status != auth.StatusDisabled {
 		return apiError(c, http.StatusBadRequest, CodeBadRequest, "status must be active or disabled", map[string]any{"field": "status"})
 	}
-	u, err := rs.authenticator.UpdateUser(UserFromContext(c), c.Param(urlParamID), auth.AdminUpdate{Role: r.Role, Status: r.Status,
+	u, err := rs.authenticator.UpdateUser(UserFromContext(c), c.Param(urlParamID), auth.AdminUpdate{Role: r.Role, Status: r.Status, Kiosk: r.Kiosk,
 		ProfileUpdate: auth.ProfileUpdate{Username: r.Username, DisplayName: r.DisplayName, Color: r.Color, Email: r.Email}}, requestInfo(c))
 	if err != nil {
 		return rs.authError(c, err)

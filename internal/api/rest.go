@@ -229,6 +229,7 @@ func (rs *RestService) createRestService() *echo.Echo {
 	rs.registerAuthRoutes(echoRest)
 	rs.registerAccountRoutes(echoRest)
 	rs.registerAdminRoutes(echoRest)
+	rs.registerKioskRoutes(echoRest)
 	rs.registerContentRoutes(echoRest)
 	rs.registerOAuthRoutes(echoRest)
 	rs.knownRoutes = knownRoutesOf(echoRest)

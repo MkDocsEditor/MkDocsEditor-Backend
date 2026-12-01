@@ -246,6 +246,18 @@ CREATE TABLE git_remote (
 	error_permanent    INTEGER NOT NULL DEFAULT 0
 );
 `,
+	// 13: kiosk accounts (a shared screen that switches to a family member by a pattern) and
+	// the patterns, see docs/auth.md section 18
+	`
+ALTER TABLE accounts ADD COLUMN kiosk INTEGER NOT NULL DEFAULT 0;
+CREATE TABLE kiosk_patterns (
+	account_id   TEXT PRIMARY KEY REFERENCES accounts(id) ON DELETE CASCADE,
+	hash         TEXT NOT NULL,
+	created_at   INTEGER NOT NULL,
+	failures     INTEGER NOT NULL DEFAULT 0,
+	locked_until INTEGER NOT NULL DEFAULT 0
+);
+`,
 }
 
 // openDatabase opens (and creates) the account database and applies the migrations

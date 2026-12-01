@@ -362,6 +362,8 @@ const (
 	RevokeSession  = "session"
 	RevokeDisabled = "disabled"
 	RevokeRole     = "role"
+	// RevokeKiosk ends the acting user of a kiosk session: only its connections close
+	RevokeKiosk = "kiosk"
 )
 
 // RevokeEvent tells listeners (the websocket server) that sessions ended or an account changed

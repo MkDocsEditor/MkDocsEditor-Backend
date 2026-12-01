@@ -61,6 +61,8 @@ type User struct {
 	// Avatar is the version of the profile picture, nil without one
 	Avatar *string `json:"avatar"`
 	Status string  `json:"-"`
+	// Kiosk marks the account of a shared screen, see kiosk.go
+	Kiosk bool `json:"kiosk"`
 }
 
 // CanWrite reports whether the user may change documents and the tree
@@ -131,6 +133,12 @@ type Service struct {
 	ticketsMu sync.Mutex
 	tickets   map[string]ticket
 
+	// who a kiosk session acts as, see kiosk.go
+	kioskMu        sync.Mutex
+	kioskPatternMu sync.Mutex // one pattern try at a time
+	kioskActing    map[string]*kioskActing
+	kioskIdle      time.Duration
+
 	// pending OAuth requests and codes
 	oauth oauthState
 }
@@ -167,6 +175,9 @@ func Open(opts Options) (*Service, error) {
 		challenges: map[string]*challenge{},
 		stop:       make(chan struct{}),
 		tickets:    map[string]ticket{},
+
+		kioskActing: map[string]*kioskActing{},
+		kioskIdle:   KioskIdleTimeout,
 	}
 	if err = s.importConfiguredUsers(); err != nil {
 		_ = db.Close()
@@ -178,6 +189,7 @@ func Open(opts Options) (*Service, error) {
 	}
 	s.pruneExpired()
 	go s.maintenance()
+	go s.kioskSweeper()
 	return s, nil
 }
 
@@ -238,7 +250,7 @@ func (s *Service) readAccounts() (map[string]*User, map[string]string, int, erro
 	byID := map[string]*User{}
 	byUsername := map[string]string{}
 	active := 0
-	rows, err := s.db.Query("SELECT id, username, username_key, display_name, email, color, avatar, role, status FROM accounts")
+	rows, err := s.db.Query("SELECT id, username, username_key, display_name, email, color, avatar, role, status, kiosk FROM accounts")
 	if err != nil {
 		return nil, nil, 0, err
 	}
@@ -246,7 +258,7 @@ func (s *Service) readAccounts() (map[string]*User, map[string]string, int, erro
 	for rows.Next() {
 		var u User
 		var key, avatar string
-		if err = rows.Scan(&u.ID, &u.Username, &key, &u.DisplayName, &u.Email, &u.Color, &avatar, &u.Role, &u.Status); err != nil {
+		if err = rows.Scan(&u.ID, &u.Username, &key, &u.DisplayName, &u.Email, &u.Color, &avatar, &u.Role, &u.Status, &u.Kiosk); err != nil {
 			return nil, nil, 0, err
 		}
 		u.Avatar = avatarOrNil(avatar)
