@@ -205,7 +205,7 @@ func (rs *RestService) whoAmI(c *echo.Context) error {
 	if kiosk := kioskAccountFromContext(c); kiosk != nil {
 		until, _ := c.Get(contextKeyActingUntil).(time.Time)
 		resp.KioskAccount, resp.ActingUntil = kiosk, &until
-		resp.UserView.Kiosk = true
+		resp.Kiosk = true
 	}
 	return c.JSONPretty(http.StatusOK, resp, jsonIndent)
 }

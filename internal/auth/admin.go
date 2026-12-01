@@ -54,7 +54,7 @@ func (s *Service) scanAdminUser(row interface{ Scan(...any) error }) (*AdminUser
 	var created, last int64
 	var totp int
 	var avatar string
-	if err := row.Scan(&u.ID, &u.Username, &u.DisplayName, &u.Email, &u.Color, &avatar, &u.Role, &u.Status, &u.User.Kiosk, &created, &last, &u.HasPassword,
+	if err := row.Scan(&u.ID, &u.Username, &u.DisplayName, &u.Email, &u.Color, &avatar, &u.Role, &u.Status, &u.Kiosk, &created, &last, &u.HasPassword,
 		&totp, &u.PasskeyCount, &u.SessionCount); err != nil {
 		return nil, err
 	}
@@ -146,9 +146,9 @@ func (s *Service) UpdateUser(by *User, id string, upd AdminUpdate, ri RequestInf
 			return nil, err
 		}
 	}
-	kiosk, kioskChange := target.User.Kiosk, false
+	kiosk, kioskChange := target.Kiosk, false
 	if upd.Kiosk != nil {
-		kiosk, kioskChange = *upd.Kiosk, *upd.Kiosk != target.User.Kiosk
+		kiosk, kioskChange = *upd.Kiosk, *upd.Kiosk != target.Kiosk
 	}
 	if role := cmpOr(upd.Role, target.Role); kiosk && role != RoleReader {
 		return nil, ErrKioskRole
