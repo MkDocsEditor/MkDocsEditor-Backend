@@ -62,8 +62,16 @@ func (s *Service) RedeemTicket(value string) (*User, string, error) {
 		return nil, "", ErrInvalidTicket
 	}
 	if t.sessionID != "" {
-		if sess, err := s.SessionByID(t.sessionID); err != nil || sess.AccountID != u.ID || !s.now().Before(sess.IdleExpiresAt) {
+		sess, err := s.SessionByID(t.sessionID)
+		if err != nil || !s.now().Before(sess.IdleExpiresAt) {
 			return nil, "", ErrInvalidTicket
+		}
+		if sess.AccountID != u.ID {
+			// a kiosk session that acts as this user
+			if s.kioskActingAccount(sess.ID) != u.ID {
+				return nil, "", ErrInvalidTicket
+			}
+			return kioskView(u), t.sessionID, nil
 		}
 	}
 	return u, t.sessionID, nil

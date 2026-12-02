@@ -194,7 +194,7 @@ func (s *Service) secondFactorMethods(accountID string) []string {
 // SecondFactorSetupRequired reports whether a user must still set up a second factor
 // (instance setting require2FA)
 func (s *Service) SecondFactorSetupRequired(u *User) bool {
-	if u == nil || u.ID == AnonymousID || !s.Require2FA() {
+	if u == nil || u.ID == AnonymousID || u.Kiosk || !s.Require2FA() {
 		return false
 	}
 	totp, passkeys := s.secondFactors(u.ID)

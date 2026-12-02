@@ -18,6 +18,9 @@ const (
 	contextKeySession    = "mkdocseditor.session"
 	contextKeyAuthMethod = "mkdocseditor.authMethod"
 	contextKeyAppToken   = "mkdocseditor.appToken" //nolint:gosec // a context key
+	// the kiosk account of a session that acts as another user, and until when
+	contextKeyKioskAccount = "mkdocseditor.kioskAccount"
+	contextKeyActingUntil  = "mkdocseditor.actingUntil"
 
 	EndpointPathWhoAmI   = "/auth/whoami/"
 	EndpointPathWsTicket = "/auth/ws-ticket/"
@@ -70,6 +73,10 @@ const (
 	CodePayloadTooLarge           = "payload-too-large"
 	CodeUnsupportedMediaType      = "unsupported-media-type"
 	CodeInvalidImage              = "invalid-image"
+	CodeKioskActing               = "kiosk-acting"
+	CodeNotActing                 = "not-acting"
+	CodeInvalidPattern            = "invalid-pattern"
+	CodePatternLocked             = "pattern-locked"
 )
 
 // TicketResponse is the response of POST /auth/ws-ticket/
@@ -236,9 +243,7 @@ func (rs *RestService) authMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
 						return rs.unauthorized(c)
 					}
 				} else {
-					c.Set(contextKeyUser, user)
-					c.Set(contextKeySession, sess)
-					c.Set(contextKeyAuthMethod, AuthMethodSession)
+					rs.setSessionUser(c, user, sess)
 				}
 			}
 		}
@@ -255,6 +260,32 @@ func (rs *RestService) authMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
 		}
 		return next(c)
 	}
+}
+
+// setSessionUser puts the user of a session into the context. The session of a kiosk
+// account that acts as someone else runs as that user (docs/auth.md section 18).
+func (rs *RestService) setSessionUser(c *echo.Context, user *auth.User, sess *auth.Session) {
+	if acting, until := rs.authenticator.KioskActing(sess); acting != nil {
+		c.Set(contextKeyKioskAccount, user)
+		c.Set(contextKeyActingUntil, until)
+		user = acting
+	}
+	c.Set(contextKeyUser, user)
+	c.Set(contextKeySession, sess)
+	c.Set(contextKeyAuthMethod, AuthMethodSession)
+}
+
+// kioskAccountFromContext returns the kiosk account of a session that acts as another user, or nil
+func kioskAccountFromContext(c *echo.Context) *auth.User {
+	u, _ := c.Get(contextKeyKioskAccount).(*auth.User)
+	return u
+}
+
+// isKioskBlockedPath reports whether a path is closed to a kiosk session that acts as a user:
+// nobody changes accounts, sessions or settings from the screen at the door
+func isKioskBlockedPath(path string) bool {
+	return strings.HasPrefix(path, "/account/") || strings.HasPrefix(path, "/admin/") || strings.HasPrefix(path, "/auth/reauth/") ||
+		path == "/auth/logout/" || strings.HasPrefix(path, "/push/") || strings.HasPrefix(path, "/oauth/requests/")
 }
 
 // isForeignBasicAuth reports whether the request has Basic auth whose password is no app token
@@ -275,9 +306,7 @@ func (rs *RestService) authenticateHeader(c *echo.Context, authorization string)
 			if err != nil {
 				return responded(rs.unauthorized(c))
 			}
-			c.Set(contextKeyUser, user)
-			c.Set(contextKeySession, sess)
-			c.Set(contextKeyAuthMethod, AuthMethodSession)
+			rs.setSessionUser(c, user, sess)
 			return nil
 		}
 		if auth.ValidAppToken(value) || auth.ValidOAuthAccessToken(value) {
@@ -310,6 +339,9 @@ func (rs *RestService) authorize(c *echo.Context, user *auth.User) error {
 	isPush := strings.HasPrefix(path, "/push/")
 	// the decision on an OAuth request is the user's, never an app's
 	isOAuthConsent := strings.HasPrefix(path, "/oauth/requests/")
+	if kioskAccountFromContext(c) != nil && isKioskBlockedPath(path) {
+		return responded(apiError(c, http.StatusForbidden, CodeKioskActing, "this is not possible while the kiosk acts as a user: go back to the kiosk first", nil))
+	}
 	needsSession := isAccount || isAdmin || isPush || isOAuthConsent || path == "/auth/logout/" || strings.HasPrefix(path, "/auth/reauth/")
 
 	if needsSession && method != AuthMethodSession {
@@ -333,7 +365,7 @@ func (rs *RestService) authorize(c *echo.Context, user *auth.User) error {
 	if path == EndpointPathMCP {
 		return nil
 	}
-	if !user.CanWrite() && !isReadOnlyMethod(req.Method) && !isAccount && !isPins && !isSeen && !isPush && !isOAuthConsent && !strings.HasPrefix(path, "/auth/") {
+	if !user.CanWrite() && !isReadOnlyMethod(req.Method) && !isAccount && !isPins && !isSeen && !isPush && !isOAuthConsent && !strings.HasPrefix(path, "/auth/") && !strings.HasPrefix(path, "/kiosk/") {
 		return responded(apiError(c, http.StatusForbidden, CodeForbidden,
 			"user '"+user.Username+"' has the role '"+user.Role+"' and may not change anything", nil))
 	}
@@ -522,6 +554,10 @@ var authErrorResponses = []struct {
 	{auth.ErrInvalidAccessRequestClaim, http.StatusBadRequest, CodeBadRequest},
 	{auth.ErrTooManyAccessRequests, http.StatusTooManyRequests, CodeTooManyAccessRequests},
 	{auth.ErrAccessRequestDecided, http.StatusConflict, CodeConflict},
+	{auth.ErrNotKiosk, http.StatusForbidden, CodeForbidden},
+	{auth.ErrInvalidPattern, http.StatusBadRequest, CodeBadRequest},
+	{auth.ErrKioskRole, http.StatusBadRequest, CodeBadRequest},
+	{auth.ErrKioskPattern, http.StatusBadRequest, CodeBadRequest},
 }
 
 // authError maps errors of the auth package to responses
@@ -530,7 +566,15 @@ func (rs *RestService) authError(c *echo.Context, err error) error {
 	var weak *auth.WeakPasswordError
 	var second *auth.SecondFactorError
 	var guard *auth.ErrAdminGuard
+	var wrong *auth.WrongPatternError
+	var locked *auth.PatternLockedError
 	switch {
+	case errors.As(err, &wrong):
+		return apiError(c, http.StatusUnauthorized, CodeInvalidPattern, err.Error(), map[string]any{"triesLeft": wrong.TriesLeft})
+	case errors.As(err, &locked):
+		secs := max(1, int(time.Until(locked.Until).Seconds())+1)
+		c.Response().Header().Set("Retry-After", strconv.Itoa(secs))
+		return apiError(c, http.StatusTooManyRequests, CodePatternLocked, err.Error(), map[string]any{"lockedUntil": locked.Until, "retryAfter": secs})
 	case errors.As(err, &rl):
 		c.Response().Header().Set("Retry-After", strconv.Itoa(rl.Seconds()))
 		return apiError(c, http.StatusTooManyRequests, CodeRateLimited, err.Error(), map[string]any{"retryAfter": rl.Seconds()})

@@ -43,6 +43,7 @@ Decisions:
 15. [Changes to protocol v1](#15-changes-to-protocol-v1)
 16. [What clients must implement](#16-what-clients-must-implement)
 17. [Threat model](#17-threat-model)
+18. [Kiosk screens](#18-kiosk-screens)
 
 ## 1. Overview
 
@@ -933,7 +934,7 @@ give 400 `invalid-link`.
 
 | Method | Path | Step-up | Request | Response |
 |---|---|---|---|---|
-| GET | `/account/` | | | `{user…, "email", "createdAt", "hasPassword", "totpEnabled", "recoveryCodesLeft", "passkeyCount", "secondFactorSetupRequired", "require2FA", "reauthenticatedUntil"}` |
+| GET | `/account/` | | | `{user…, "email", "createdAt", "hasPassword", "totpEnabled", "recoveryCodesLeft", "passkeyCount", "secondFactorSetupRequired", "require2FA", "kioskPattern", "reauthenticatedUntil"}` |
 | PATCH | `/account/` | only for `username` | `{displayName?, color?, email?, username?}` (`email: ""` removes it) | as `GET /account/` |
 | PUT | `/account/avatar/` | | the image as body, `Content-Type` `image/jpeg`, `image/png` or `image/webp` | as `GET /account/`; 413 `payload-too-large` over 5 MB, 415 `unsupported-media-type`, 400 `invalid-image` |
 | DELETE | `/account/avatar/` | | | as `GET /account/`, also without an avatar |
@@ -948,6 +949,8 @@ give 400 `invalid-link`.
 | POST | `/account/passkeys/finish/` | | `{ceremonyId, credential, name?}` | passkey object |
 | PATCH | `/account/passkeys/{id}/` | | `{name}` | passkey object |
 | DELETE | `/account/passkeys/{id}/` | yes | | 204; 409 `last-login-method` (no password, last passkey), 409 `second-factor-required` (`require2FA`, no TOTP, last passkey) |
+| PUT | `/account/kiosk-pattern/` | yes | `{pattern: [0..8, 4 to 9 different dots]}` | 204; 400 `bad-request` |
+| DELETE | `/account/kiosk-pattern/` | | | 204; 404 `not-found` without a pattern |
 | GET | `/account/sessions/` | | | `[session object]`, current first |
 | DELETE | `/account/sessions/{id}/` | | | 204 (the current session too: that is a logout) |
 | POST | `/account/sessions/revoke-others/` | | | `{"revoked": 3}` |
@@ -971,7 +974,7 @@ a pending secret (never started or expired), confirm answers 409 `conflict`.
 | Method | Path | Step-up | Request | Response |
 |---|---|---|---|---|
 | GET | `/admin/users/` | | `?status=active,disabled,deleted` (default: all) | `[{user…, "email", "status", "createdAt", "lastLoginAt", "hasPassword", "totpEnabled", "passkeyCount", "sessionCount"}]` |
-| PATCH | `/admin/users/{id}/` | for `role` and `status` | `{role?, status? ("active"/"disabled"), username?, displayName?, color?, email?}` | the user entry |
+| PATCH | `/admin/users/{id}/` | for `role`, `status` and `kiosk` | `{role?, status? ("active"/"disabled"), kiosk?, username?, displayName?, color?, email?}` | the user entry |
 | DELETE | `/admin/users/{id}/` | yes | | 204 (tombstone) |
 | PUT | `/admin/users/{id}/avatar/` | | as `PUT /account/avatar/` | the user entry |
 | DELETE | `/admin/users/{id}/avatar/` | | | the user entry |
@@ -1043,6 +1046,10 @@ Every error response is JSON:
 | 403 | `account-disabled` | correct credentials, but the account is disabled |
 | 403 | `reauth-required` | sensitive action without a recent authentication |
 | 403 | `second-factor-setup-required` | restricted session (`require2FA`) |
+| 403 | `kiosk-acting` | a kiosk session that acts as a user used an account, admin or logout endpoint (section 18) |
+| 401 | `invalid-pattern` | wrong kiosk pattern; `details.triesLeft` |
+| 429 | `pattern-locked` | the kiosk pattern is locked after wrong tries; `details.lockedUntil`, `Retry-After` |
+| 409 | `not-acting` | `POST /kiosk/touch/` while the session acts as nobody |
 | 403 | `access-requests-disabled` | access requests are not accepted right now |
 | 403 | `csrf-check-failed` | missing `X-Requested-With` |
 | 403 | `origin-not-allowed` | `Origin` not allowed (or missing with a cookie) |
@@ -1417,3 +1424,63 @@ compromised client device while unlocked, a malicious admin.
 Residual risks: rate limits are per process and reset on restart; an attacker with read
 access to both the database and `auth.key` can read TOTP secrets (not passwords);
 `auth.disabled` is for development only.
+
+## 18. Kiosk screens
+
+A kiosk screen is a shared device (a SmartScreen at the door) that is signed in as a
+**kiosk account**. Family members pick themselves on the screen by drawing a pattern, and
+the session then acts as them. Nothing secret is kept on the device, and the session cookie
+stays the same. `features` of `GET /server-info/` contains `kiosk-switch`.
+
+**Kiosk account.** An admin sets `kiosk: true` with `PATCH /admin/users/{id}/` (step-up).
+Only a `reader` can be a kiosk account, and a kiosk account has no pattern and does not need a
+second factor. The user object has `kiosk`.
+
+**Pattern.** Everyone with a login sets a pattern with `PUT /account/kiosk-pattern/` (step-up):
+4 to 9 different dots of a 3x3 grid, numbered 0 to 8 row by row, in the order drawn. The
+server keeps an Argon2id hash of it and `DELETE` removes it. Disabling or deleting the account
+removes it too. The pattern space is small (about 390,000), so it is only as strong as the
+tries are limited:
+
+- Only a session of a kiosk account can try a pattern, so a stolen normal session cannot
+  guess patterns.
+- Five wrong tries lock the pattern for 10 minutes. Each further wrong try doubles that,
+  up to one hour. A right pattern or a new pattern resets the count. Wrong tries and locks are
+  in the audit log (`kiosk.pattern-failed`, `kiosk.pattern-locked`).
+- `POST /kiosk/switch/` also counts against the per-IP limit.
+
+**Acting.** `POST /kiosk/switch/ {userId, pattern}` answers `{user, actingUntil}`. In memory
+(a restart ends it) the session then acts as that account: REST, websockets and images run as
+it, so edits, authorship and the feed record that account. A session cannot become the kiosk
+account itself, accounts that must still set up a second factor, or disabled accounts. The
+role of an admin is `editor` while acting.
+
+- `actingUntil` is two minutes after the last `POST /kiosk/touch/` (or the switch). Other
+  requests do not move it, so background requests cannot keep it open. The client calls
+  touch while the person is active. The server ends the overlay on its own; `touch` then
+  answers `409 not-acting`.
+- When the acting user changes or ends (switch, `POST /kiosk/return/`, idle, pattern
+  removed), the websockets of the session close with code 4001, and the client reconnects as
+  whoever the session is now.
+- While acting, `/account/…`, `/admin/…`, `/auth/reauth/…`, `/auth/logout/`, `/push/…`
+  and `/oauth/requests/…` answer `403 kiosk-acting`: nobody changes accounts, sessions
+  or settings from the screen at the door.
+- `GET /auth/whoami/` describes the acting user in its usual fields, with `kiosk: true`, plus
+  `kioskAccount` (the kiosk user) and `actingUntil`. Without acting it describes the kiosk
+  account with `kiosk: true`.
+- Audit events: `kiosk.switched`, `kiosk.returned`, `kiosk.pattern-set`,
+  `kiosk.pattern-removed`, `kiosk.flag-changed`. The actor is the acting account, the target the
+  kiosk account.
+
+| Method | Path | Who | Request | Response |
+|---|---|---|---|---|
+| GET | `/kiosk/users/` | kiosk sessions | | `[{id, displayName, color, avatar, lockedUntil}]`: active accounts with a pattern |
+| POST | `/kiosk/switch/` | kiosk sessions | `{userId, pattern}` | `{user, actingUntil}`; 401 `invalid-pattern` (`details.triesLeft`); 429 `pattern-locked` (`details.lockedUntil`, `Retry-After`); 404 `not-found` |
+| POST | `/kiosk/touch/` | kiosk sessions | | `{actingUntil}`; 409 `not-acting` |
+| POST | `/kiosk/return/` | kiosk sessions | | 204 |
+
+Threat model: a stranger at the screen can try patterns, at most five before a 10-minute lock
+of that account; a child can lock a family member for a while but not read or write anything.
+A stolen kiosk session reaches the same: the reader rights of the kiosk, and the guesses above.
+A drawn pattern can be watched over the shoulder: it gives access to one account's reader or
+editor rights for two minutes of activity, never to account settings, sessions or the admin API.

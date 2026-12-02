@@ -148,7 +148,7 @@ func (rs *RestService) serverInfo(c *echo.Context) error {
 		features = append(features, FeaturePush)
 	}
 	if enabled {
-		features = append(features, FeatureOAuth)
+		features = append(features, FeatureOAuth, FeatureKioskSwitch)
 	}
 	return c.JSONPretty(http.StatusOK, &ServerInfoResponse{
 		Name:            name,

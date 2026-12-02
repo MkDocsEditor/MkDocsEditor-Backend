@@ -28,13 +28,15 @@ type (
 
 	AccountResponse struct {
 		UserView
-		Email                string     `json:"email"`
-		CreatedAt            time.Time  `json:"createdAt"`
-		HasPassword          bool       `json:"hasPassword"`
-		TOTPEnabled          bool       `json:"totpEnabled"`
-		RecoveryCodesLeft    int        `json:"recoveryCodesLeft"`
-		PasskeyCount         int        `json:"passkeyCount"`
-		Require2FA           bool       `json:"require2FA"`
+		Email             string    `json:"email"`
+		CreatedAt         time.Time `json:"createdAt"`
+		HasPassword       bool      `json:"hasPassword"`
+		TOTPEnabled       bool      `json:"totpEnabled"`
+		RecoveryCodesLeft int       `json:"recoveryCodesLeft"`
+		PasskeyCount      int       `json:"passkeyCount"`
+		Require2FA        bool      `json:"require2FA"`
+		// KioskPattern is true when the account has a pattern for kiosk screens
+		KioskPattern         bool       `json:"kioskPattern"`
 		ReauthenticatedUntil *time.Time `json:"reauthenticatedUntil"`
 	}
 
@@ -114,7 +116,7 @@ func (rs *RestService) writeAccount(c *echo.Context, u *auth.User) error {
 	}
 	resp := &AccountResponse{UserView: *rs.userView(u), Email: d.Email, CreatedAt: d.CreatedAt, HasPassword: d.HasPassword,
 		TOTPEnabled: d.TOTPEnabled, RecoveryCodesLeft: d.RecoveryCodesLeft, PasskeyCount: d.PasskeyCount,
-		Require2FA: rs.authenticator.Require2FA()}
+		Require2FA: rs.authenticator.Require2FA(), KioskPattern: rs.authenticator.HasKioskPattern(u.ID)}
 	if sess := SessionFromContext(c); rs.authenticator.RecentlyAuthenticated(sess) {
 		until := auth.ReauthenticatedUntil(sess)
 		resp.ReauthenticatedUntil = &until

@@ -60,6 +60,9 @@ type (
 		UserView
 		AuthMethod string `json:"authMethod"`
 		SessionID  string `json:"sessionId,omitempty"`
+		// KioskAccount and ActingUntil are set while the session of a kiosk account acts as UserView
+		KioskAccount *auth.User `json:"kioskAccount,omitempty"`
+		ActingUntil  *time.Time `json:"actingUntil,omitempty"`
 	}
 
 	PasswordPolicy struct {
@@ -198,6 +201,11 @@ func (rs *RestService) whoAmI(c *echo.Context) error {
 	resp := &WhoAmIResponse{UserView: *rs.userView(user), AuthMethod: authMethodFromContext(c)}
 	if sess := SessionFromContext(c); sess != nil {
 		resp.SessionID = sess.ID
+	}
+	if kiosk := kioskAccountFromContext(c); kiosk != nil {
+		until, _ := c.Get(contextKeyActingUntil).(time.Time)
+		resp.KioskAccount, resp.ActingUntil = kiosk, &until
+		resp.Kiosk = true
 	}
 	return c.JSONPretty(http.StatusOK, resp, jsonIndent)
 }
