@@ -228,6 +228,12 @@ type (
 		UpdatedDocuments int `json:"updatedDocuments"`
 	}
 
+	mcpMovedMany struct {
+		Moved []mcpMoved `json:"moved"`
+		// UpdatedDocuments is the number of different pages whose links were updated
+		UpdatedDocuments int `json:"updatedDocuments"`
+	}
+
 	mcpBacklink struct {
 		Path string `json:"path"`
 		URL  string `json:"url,omitempty"`
