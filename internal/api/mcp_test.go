@@ -87,7 +87,7 @@ func TestMCPTools(t *testing.T) {
 
 	want := []string{"changes_since", "check_links", "create_document", "create_section", "delete_document", "delete_resource",
 		"delete_section", "download_resource", "edit_document", "get_backlinks", "link_to", "list_pins", "list_tree", "move_document",
-		"move_resource", "move_section", "order_pins", "point_at", "read_document", "read_presence", "read_resource", "read_wiki_config", "recent_changes", "request_upload", "search", "set_pin", "upload_resource", "wait_for_change",
+		"move_resource", "move_resources", "move_section", "order_pins", "point_at", "read_document", "read_presence", "read_resource", "read_wiki_config", "recent_changes", "request_upload", "search", "set_pin", "upload_resource", "wait_for_change",
 		"write_document"}
 	if names := toolNames(t, s); !slices.Equal(names, want) {
 		t.Fatalf("tools = %v", names)

@@ -99,14 +99,94 @@ func (rs *RestService) performMove(c *echo.Context, req *collab.MoveRequest) (*c
 
 // performMoveAs runs a move of a user and, unless it is a dry run, commits and audits it
 func (rs *RestService) performMoveAs(user *auth.User, info auth.RequestInfo, req *collab.MoveRequest) (*collab.MoveResult, error) {
-	result, completed, err := rs.sync.Move(req, user)
-	if err != nil || completed == nil {
+	if req.DryRun {
+		result, _, err := rs.sync.Move(req, user)
 		return result, err
 	}
-	result.Commit = rs.commitMove(completed, len(result.Config) > 0)
-	rs.auditMove(info, completed, result)
-	rs.itemMoved(completed)
-	return result, nil
+	results, err := rs.performMovesAs(user, info, []*collab.MoveRequest{req})
+	if len(results) == 0 {
+		return nil, err
+	}
+	return results[0], err
+}
+
+// performMovesAs runs several moves one after the other and commits them together: a commit
+// costs far more than a move (several git processes and fsyncs, seconds on a network disk),
+// and one commit per move made a batch of 12 files take a minute. When a move fails, the ones
+// before it stay, are committed, and the error is returned with their results.
+func (rs *RestService) performMovesAs(user *auth.User, info auth.RequestInfo, reqs []*collab.MoveRequest) ([]*collab.MoveResult, error) {
+	var results []*collab.MoveResult
+	var completed []*collab.CompletedMove
+	configChanged := false
+	var moveErr error
+	for _, req := range reqs {
+		result, c, err := rs.sync.Move(req, user)
+		if err != nil {
+			moveErr = err
+			break
+		}
+		if c == nil {
+			continue
+		}
+		results = append(results, result)
+		completed = append(completed, c)
+		configChanged = configChanged || len(result.Config) > 0
+	}
+	if len(completed) > 0 {
+		commit := rs.commitMoves(completed, configChanged)
+		for i, m := range completed {
+			results[i].Commit = commit
+			rs.auditMove(info, m, results[i])
+			rs.itemMoved(m)
+		}
+	}
+	return results, moveErr
+}
+
+// commitMoves commits moves with the rewritten documents and mkdocs.yml. One move gets a
+// message of its own, several share one that lists them.
+func (rs *RestService) commitMoves(moves []*collab.CompletedMove, configChanged bool) string {
+	if len(moves) == 1 {
+		return rs.commitMove(moves[0], configChanged)
+	}
+	if rs.git == nil {
+		return ""
+	}
+	seen := map[string]bool{}
+	var paths, changed, lines []string
+	add := func(p string) {
+		if !seen[p] {
+			seen[p] = true
+			paths = append(paths, p)
+		}
+	}
+	for _, m := range moves {
+		add(m.OldRel)
+		add(m.NewRel)
+		lines = append(lines, m.OldRel+" -> "+m.NewRel)
+		for _, p := range m.ChangedPaths {
+			if !seen[p] {
+				changed = append(changed, p)
+			}
+			add(p)
+		}
+	}
+	sort.Strings(changed)
+	if configChanged {
+		if rel, err := filepath.Rel(rs.treeManager.RootPath(), rs.treeManager.ConfigFile()); err == nil {
+			add(filepath.ToSlash(rel))
+			changed = append(changed, filepath.Base(rel))
+		}
+	}
+	body := strings.Join(lines, "\n")
+	if len(changed) > 0 {
+		body += fmt.Sprintf("\n\nUpdate references in %d documents:\n- %s", len(changed), strings.Join(changed, "\n- "))
+	}
+	subject := fmt.Sprintf("Move %d items", len(moves))
+	if moves[0].ItemType == wiki.TypeResource {
+		subject = fmt.Sprintf("Move %d files to %s", len(moves), path.Dir(moves[0].NewRel))
+	}
+	return rs.git.CommitTreeChangeWithBody(moves[0].User, subject, body, paths...)
 }
 
 // commitMove commits the move with the rewritten documents and mkdocs.yml

@@ -55,6 +55,12 @@ type (
 		Name     string `json:"name,omitempty" jsonschema:"new file name with its extension, empty to keep the name"`
 	}
 
+	mcpMoveResourcesInput struct {
+		Resources []string `json:"resources" jsonschema:"files: each a path relative to the wiki root, a link destination (with document), or a resource id"`
+		Document  string   `json:"document,omitempty" jsonschema:"page the links are in: relative links are resolved from it"`
+		Section   string   `json:"section" jsonschema:"target section path; / for the top level. The files keep their names."`
+	}
+
 	mcpMoveSectionInput struct {
 		Section string `json:"section" jsonschema:"section path relative to the wiki root, like guide/old"`
 		Target  string `json:"target,omitempty" jsonschema:"new parent section path, empty to stay; / for the top level"`
@@ -110,6 +116,10 @@ func (t *mcpTools) registerTreeTools(server *mcp.Server, readOnly *mcp.ToolAnnot
 		Description: "Create a section (a folder), and missing parent sections."}, t.createSection)
 	mcp.AddTool(server, &mcp.Tool{Name: "move_resource", Description: "Move or rename a file that is no page. Links to it " +
 		"are updated."}, t.moveResource)
+	mcp.AddTool(server, &mcp.Tool{Name: "move_resources", Description: "Move several files that are no pages into one " +
+		"section, with one git commit and one link update. Much faster than one move_resource call per file (every call " +
+		"commits, which takes seconds); use it for the images and files of a page. Links to them are updated. " +
+		"Files that cannot move stop the batch: the ones before stay moved, the answer says so."}, t.moveResources)
 	mcp.AddTool(server, &mcp.Tool{Name: "move_section", Description: "Move or rename a section with everything in it. " +
 		"Links to its pages and files are updated."}, t.moveSection)
 	mcp.AddTool(server, &mcp.Tool{Name: "delete_document", Description: "Delete a page. Links to it break: the answer " +
@@ -295,6 +305,65 @@ func (t *mcpTools) moveResource(_ context.Context, _ *mcp.CallToolRequest, in mc
 		req.Parent = s.ID
 	}
 	return t.moveItem(req)
+}
+
+// maxMoveBatch is the most files move_resources takes
+const maxMoveBatch = 100
+
+func (t *mcpTools) moveResources(_ context.Context, _ *mcp.CallToolRequest, in mcpMoveResourcesInput) (*mcp.CallToolResult, *mcpMovedMany, error) {
+	if len(in.Resources) == 0 {
+		return nil, nil, errors.New("give at least one file in resources")
+	}
+	if len(in.Resources) > maxMoveBatch {
+		return nil, nil, fmt.Errorf("at most %d files per call", maxMoveBatch)
+	}
+	s, err := t.section(in.Section)
+	if err != nil {
+		return nil, nil, err
+	}
+	if err = t.allowWrite(); err != nil {
+		return nil, nil, err
+	}
+	reqs := make([]*collab.MoveRequest, 0, len(in.Resources))
+	for _, ref := range in.Resources {
+		r, err := t.resource(ref, in.Document)
+		if err != nil {
+			return nil, nil, err
+		}
+		reqs = append(reqs, &collab.MoveRequest{Type: wiki.TypeResource, ID: r.ID, Parent: s.ID})
+	}
+	results, err := t.rs.performMovesAs(t.caller.user, t.caller.info, reqs)
+	out := &mcpMovedMany{Moved: []mcpMoved{}}
+	updated := map[string]bool{}
+	for _, r := range results {
+		out.Moved = append(out.Moved, mcpMoved{OldPath: r.OldPath, NewPath: r.NewPath, ID: r.NewID, URL: t.webURL(wiki.TypeResource, r.NewID),
+			UpdatedDocuments: len(r.Documents)})
+		for _, d := range r.Documents {
+			updated[d.Path] = true
+		}
+	}
+	out.UpdatedDocuments = len(updated)
+	if err != nil {
+		msg := err.Error()
+		var me *collab.MoveError
+		if errors.As(err, &me) {
+			msg = me.Message
+		}
+		return nil, nil, fmt.Errorf("moved %d of %d files, then: %s (the moved files stay: %s)", len(results), len(reqs), msg, movedList(out.Moved))
+	}
+	return nil, out, nil
+}
+
+// movedList names the moved files of a batch
+func movedList(moved []mcpMoved) string {
+	if len(moved) == 0 {
+		return "none"
+	}
+	names := make([]string, len(moved))
+	for i, m := range moved {
+		names[i] = m.OldPath + " -> " + m.NewPath
+	}
+	return strings.Join(names, ", ")
 }
 
 func (t *mcpTools) moveSection(_ context.Context, _ *mcp.CallToolRequest, in mcpMoveSectionInput) (*mcp.CallToolResult, *mcpMoved, error) {

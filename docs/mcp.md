@@ -103,6 +103,7 @@ Without it, answers have no `url`; the server never builds one from the `Host` o
 | `upload_resource` | yes | Creates or replaces (`replace`) a file that is no page. See below |
 | `request_upload` | yes | A one-time URL to upload a larger file with `curl`. See below |
 | `move_resource` | yes | Moves and/or renames a file; links are updated |
+| `move_resources` | yes | Moves several files into one section with one git commit and one link update (up to 100). Use it instead of many `move_resource` calls: every call commits, which takes seconds on a network disk. A file that cannot move stops the batch; the ones before it stay moved and the error lists them |
 | `delete_resource` | yes | Deletes a file. Lists the links that broke |
 | `create_section` | yes | Creates a section and missing parent sections |
 | `move_section` | yes | Moves and/or renames a section with its content; links are updated |
