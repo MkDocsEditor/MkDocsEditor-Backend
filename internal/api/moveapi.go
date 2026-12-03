@@ -119,6 +119,7 @@ func (rs *RestService) performMovesAs(user *auth.User, info auth.RequestInfo, re
 	var completed []*collab.CompletedMove
 	configChanged := false
 	var moveErr error
+	start := time.Now()
 	for _, req := range reqs {
 		result, c, err := rs.sync.Move(req, user)
 		if err != nil {
@@ -133,12 +134,18 @@ func (rs *RestService) performMovesAs(user *auth.User, info auth.RequestInfo, re
 		configChanged = configChanged || len(result.Config) > 0
 	}
 	if len(completed) > 0 {
+		moved := time.Now()
 		commit := rs.commitMoves(completed, configChanged)
+		committed := time.Now()
 		for i, m := range completed {
 			results[i].Commit = commit
 			rs.auditMove(info, m, results[i])
 			rs.itemMoved(m)
 		}
+		// where the time of a move goes: the engine, the git commit, or the audit log and feed
+		log.Printf("Moved %d items in %s: move %s, commit %s, audit and feed %s", len(completed),
+			time.Since(start).Round(time.Millisecond), moved.Sub(start).Round(time.Millisecond),
+			committed.Sub(moved).Round(time.Millisecond), time.Since(committed).Round(time.Millisecond))
 	}
 	return results, moveErr
 }
