@@ -40,6 +40,8 @@ tags:
     description: "Login, links, websocket tickets and the Automerge actor map"
   - name: Account
     description: "The signed-in user's own account (sessions only)"
+  - name: Search history
+    description: "The search terms of each account, synced between its devices"
   - name: Kiosk
     description: "Shared screens that switch to a family member by a pattern (sessions of kiosk accounts only)"
   - name: Admin
@@ -3929,6 +3931,56 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
 
+  /search-history/:
+    get:
+      summary: "The own search history"
+      description: |
+        The search terms of the requesting account, the last used first, at most 50.
+        `features` of `GET /server-info/` contains `search-history`. See docs/search-history.md.
+      operationId: getSearchHistory
+      tags: [ Search history ]
+      responses:
+        "200":
+          description: "The search history"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SearchHistory"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /search-history/sync/:
+    post:
+      summary: "Send the search history changes of a device"
+      description: |
+        Merges the uses, deletions and the clear a device made since its last sync, and answers
+        the whole history. Every account, readers and app tokens with the scope `read` too.
+        A term is in the history if its newest use is later than its newest deletion and the
+        newest clear. Sending the same changes again changes nothing, so a device sends them
+        until it gets an answer. `usedAt` and `deletedAt` are required. Times in the future
+        count as now, so resending a future time can move the term again.
+        Empty terms and terms longer than 200 characters are skipped. After a change the
+        events websocket sends `search-history-changed` to the account's connections.
+      operationId: syncSearchHistory
+      tags: [ Search history ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/SearchHistorySync"
+      responses:
+        "200":
+          description: "The search history after the merge"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/SearchHistory"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
   /feed/:
     get:
       summary: "What changed in the wiki"
@@ -6248,6 +6300,53 @@ components:
           description: "Document ids in the new order"
           items:
             type: string
+
+    SearchHistoryEntry:
+      type: object
+      required: [ term, usedAt ]
+      properties:
+        term:
+          type: string
+          description: "The search term, white space collapsed, Unicode NFC; terms differing only in case are one"
+        usedAt:
+          type: string
+          format: date-time
+          description: "When it was last used, by the device's clock in a sync"
+
+    SearchHistory:
+      type: object
+      required: [ entries ]
+      properties:
+        entries:
+          type: array
+          description: "The last used first, at most 50"
+          items:
+            $ref: "#/components/schemas/SearchHistoryEntry"
+
+    SearchHistorySync:
+      type: object
+      properties:
+        entries:
+          type: array
+          description: "Terms the device used, at most 500"
+          items:
+            $ref: "#/components/schemas/SearchHistoryEntry"
+        deleted:
+          type: array
+          description: "Terms the device removed from the history, at most 500"
+          items:
+            type: object
+            required: [ term, deletedAt ]
+            properties:
+              term:
+                type: string
+              deletedAt:
+                type: string
+                format: date-time
+        clearedAt:
+          type: string
+          format: date-time
+          description: "When the device cleared the whole history; leave it out for no clear"
 
     Pins:
       type: object

@@ -20,7 +20,9 @@ const (
 	MsgAccessRequests = "access-requests"
 	// MsgPinsChanged is sent to everyone for family pins, to the account for personal pins
 	MsgPinsChanged = "pins-changed"
-	MsgFeedChanged = "feed-changed"
+	// MsgSearchHistoryChanged is sent to the connections of an account when its search history changed
+	MsgSearchHistoryChanged = "search-history-changed"
+	MsgFeedChanged          = "feed-changed"
 )
 
 type (
@@ -177,6 +179,18 @@ func (s *SyncServer) PinsChanged(family bool, accountIDs ...string) {
 	defer s.eventsMu.Unlock()
 	for c := range s.eventConns {
 		if family || c.user != nil && slices.Contains(accountIDs, c.user.ID) {
+			c.send(msg)
+		}
+	}
+}
+
+// SearchHistoryChanged tells the events connections of an account that its search history changed
+func (s *SyncServer) SearchHistoryChanged(accountID string) {
+	msg := &MessageBase{Type: MsgSearchHistoryChanged}
+	s.eventsMu.Lock()
+	defer s.eventsMu.Unlock()
+	for c := range s.eventConns {
+		if c.user != nil && c.user.ID == accountID {
 			c.send(msg)
 		}
 	}

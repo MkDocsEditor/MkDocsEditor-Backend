@@ -109,6 +109,21 @@ CREATE TABLE seen (
 );
 CREATE INDEX seen_path ON seen(path);
 `,
+	// 7: the search history of each account, with the deletions as tombstones
+	`
+CREATE TABLE search_history (
+	account_id TEXT NOT NULL,
+	term_key   TEXT NOT NULL,
+	term       TEXT NOT NULL,
+	used_at    INTEGER NOT NULL DEFAULT 0,
+	deleted_at INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (account_id, term_key)
+);
+CREATE TABLE search_history_cleared (
+	account_id TEXT PRIMARY KEY,
+	cleared_at INTEGER NOT NULL
+);
+`,
 }
 
 // Store is the activity database
@@ -277,6 +292,10 @@ func (s *Store) cleanup() {
 	}
 	if _, err := s.db.Exec(`UPDATE feed SET base_text = NULL WHERE base_text IS NOT NULL AND time < ?`, now.Add(-EditSession).UnixMilli()); err != nil {
 		log.Printf("Unable to end old edit sessions: %v", err)
+	}
+	if _, err := s.db.Exec(`DELETE FROM search_history WHERE deleted_at >= used_at AND deleted_at < ?`,
+		now.Add(-SearchTombstoneRetention).UnixMilli()); err != nil {
+		log.Printf("Unable to remove old search history deletions: %v", err)
 	}
 }
 
