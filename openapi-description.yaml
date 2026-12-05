@@ -3957,7 +3957,8 @@ paths:
         the whole history. Every account, readers and app tokens with the scope `read` too.
         A term is in the history if its newest use is later than its newest deletion and the
         newest clear. Sending the same changes again changes nothing, so a device sends them
-        until it gets an answer. Times in the future count as now; an empty time is now.
+        until it gets an answer. `usedAt` and `deletedAt` are required. Times in the future
+        count as now, so resending a future time can move the term again.
         Empty terms and terms longer than 200 characters are skipped. After a change the
         events websocket sends `search-history-changed` to the account's connections.
       operationId: syncSearchHistory
@@ -6306,11 +6307,11 @@ components:
       properties:
         term:
           type: string
-          description: "The search term, white space collapsed; terms differing only in case are one"
+          description: "The search term, white space collapsed, Unicode NFC; terms differing only in case are one"
         usedAt:
           type: string
           format: date-time
-          description: "When it was last used. In a sync: empty for now."
+          description: "When it was last used, by the device's clock in a sync"
 
     SearchHistory:
       type: object

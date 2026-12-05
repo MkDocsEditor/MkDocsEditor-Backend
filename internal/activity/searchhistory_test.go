@@ -81,6 +81,13 @@ func TestSearchHistoryMerge(t *testing.T) {
 		t.Errorf("a future time stayed: %v", terms[0].At)
 	}
 
+	// composed and decomposed accents are the same term, shown composed
+	merge(t, s, "a", SearchHistoryChanges{Used: []SearchTerm{{"Cafe\u0301", at(41)}}})
+	merge(t, s, "a", SearchHistoryChanges{Used: []SearchTerm{{"caf\u00e9", at(42)}}})
+	if got := historyTerms(t, s, "a"); strings.Count(strings.ToLower(got), "caf") != 1 || !strings.Contains(got, "caf\u00e9") {
+		t.Errorf("accents: history = %q", got)
+	}
+
 	// too long terms are skipped
 	merge(t, s, "a", SearchHistoryChanges{Used: []SearchTerm{{strings.Repeat("x", MaxSearchTermLength+1), at(40)}}})
 	if got := historyTerms(t, s, "a"); strings.Contains(got, "xxx") {
@@ -121,5 +128,40 @@ func TestSearchHistoryLimitAndTombstones(t *testing.T) {
 	s.cleanup()
 	if count() != 0 {
 		t.Fatal("the old tombstone stayed")
+	}
+}
+
+// Deletions of terms never used are kept too, but only the newest SearchTombstoneLimit
+func TestSearchHistoryTombstoneLimit(t *testing.T) {
+	s, c := newStore(t)
+	t0 := c.now()
+	c.advance(time.Hour)
+	tombstones := func() int {
+		var n int
+		if err := s.db.QueryRow(`SELECT COUNT(*) FROM search_history WHERE account_id = 'a' AND deleted_at >= used_at`).Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		return n
+	}
+	merge(t, s, "a", SearchHistoryChanges{Used: []SearchTerm{{"kept", t0}}})
+	for batch := range 3 {
+		var deleted []SearchTerm
+		for i := range 500 {
+			n := batch*500 + i
+			deleted = append(deleted, SearchTerm{fmt.Sprintf("gone %d", n), t0.Add(time.Duration(n) * time.Millisecond)})
+		}
+		merge(t, s, "a", SearchHistoryChanges{Deleted: deleted})
+	}
+	if n := tombstones(); n != SearchTombstoneLimit {
+		t.Fatalf("%d tombstones, want %d", n, SearchTombstoneLimit)
+	}
+	// the newest stay, the oldest are forgotten: an old use brings that term back, not a newer one
+	merge(t, s, "a", SearchHistoryChanges{Used: []SearchTerm{{"gone 0", t0.Add(-time.Second)}, {"gone 1499", t0.Add(-time.Second)}}})
+	if got := historyTerms(t, s, "a"); got != "kept,gone 0" {
+		t.Errorf("history = %q", got)
+	}
+	// the uses are not counted as tombstones
+	if got := historyTerms(t, s, "b"); got != "" {
+		t.Errorf("another account = %q", got)
 	}
 }

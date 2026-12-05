@@ -45,11 +45,9 @@ type (
 	}
 )
 
-// parseClientTime reads a time a device sent: RFC 3339, empty for now (the zero time)
+// parseClientTime reads a time a device sent, RFC 3339. It is required: a time the server
+// filled in would change with every resend of the same change.
 func parseClientTime(value string) (time.Time, bool) {
-	if value == "" {
-		return time.Time{}, true
-	}
 	t, err := time.Parse(time.RFC3339Nano, value)
 	return t, err == nil
 }
@@ -84,7 +82,7 @@ func (rs *RestService) syncSearchHistory(c *echo.Context) error {
 	}
 	var changes activity.SearchHistoryChanges
 	badTime := func() error {
-		return apiError(c, http.StatusBadRequest, CodeBadRequest, "times must be RFC 3339, for example 2026-12-05T14:08:55Z", nil)
+		return apiError(c, http.StatusBadRequest, CodeBadRequest, "usedAt and deletedAt are required, times are RFC 3339, for example 2026-12-05T14:08:55Z", nil)
 	}
 	for _, e := range r.Entries {
 		at, ok := parseClientTime(e.UsedAt)

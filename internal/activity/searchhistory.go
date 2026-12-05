@@ -5,6 +5,8 @@ import (
 	"strings"
 	"time"
 	"unicode/utf8"
+
+	"golang.org/x/text/unicode/norm"
 )
 
 const (
@@ -15,6 +17,9 @@ const (
 	SearchTombstoneRetention = 90 * 24 * time.Hour
 	// MaxSearchTermLength is the length of the longest search term kept, in characters
 	MaxSearchTermLength = 200
+	// SearchTombstoneLimit is the number of deleted search terms kept per account, the newest
+	// deletions, so deletions cannot fill the database
+	SearchTombstoneLimit = 1000
 )
 
 // SearchTerm is a search term with the time it was used or deleted
@@ -33,10 +38,11 @@ type SearchHistoryChanges struct {
 	ClearedAt time.Time
 }
 
-// CleanSearchTerm trims a search term and collapses its white space. It returns "" for a term
+// CleanSearchTerm trims a search term, collapses its white space and normalizes it to NFC, so a
+// term typed with composed or decomposed accents is the same term. It returns "" for a term
 // that is empty or longer than MaxSearchTermLength.
 func CleanSearchTerm(term string) string {
-	clean := strings.Join(strings.Fields(term), " ")
+	clean := norm.NFC.String(strings.Join(strings.Fields(term), " "))
 	if utf8.RuneCountInString(clean) > MaxSearchTermLength {
 		return ""
 	}
@@ -76,13 +82,11 @@ func (s *Store) SearchHistory(accountID string) ([]SearchTerm, error) {
 // MergeSearchHistory applies the changes of a device to the search history of an account.
 // Applying the same changes again changes nothing, so a device may send them until it gets an
 // answer. Times in the future count as now: a device clock that is ahead must not keep a term
-// on top. Empty and too long terms are skipped. It returns whether the history changed.
+// on top (so a resent future time can move a term again, by the time the clock was ahead).
+// Empty and too long terms are skipped. It returns whether the history changed.
 func (s *Store) MergeSearchHistory(accountID string, changes SearchHistoryChanges) (bool, error) {
 	now := s.now().UnixMilli()
 	at := func(t time.Time) int64 {
-		if t.IsZero() {
-			return now
-		}
 		return min(t.UnixMilli(), now)
 	}
 
@@ -148,6 +152,12 @@ func (s *Store) MergeSearchHistory(accountID string, changes SearchHistoryChange
 	if _, err = tx.Exec(`DELETE FROM search_history WHERE account_id = ? AND used_at > deleted_at AND term_key NOT IN (
 		SELECT term_key FROM search_history WHERE account_id = ? AND used_at > deleted_at
 		ORDER BY used_at DESC, term_key LIMIT ?)`, accountID, accountID, SearchHistoryLimit); err != nil {
+		return false, err
+	}
+	// and only the newest deletions; a very old use from a device brings an older one back
+	if _, err = tx.Exec(`DELETE FROM search_history WHERE account_id = ? AND deleted_at >= used_at AND term_key NOT IN (
+		SELECT term_key FROM search_history WHERE account_id = ? AND deleted_at >= used_at
+		ORDER BY deleted_at DESC, term_key LIMIT ?)`, accountID, accountID, SearchTombstoneLimit); err != nil {
 		return false, err
 	}
 	return changed, tx.Commit()

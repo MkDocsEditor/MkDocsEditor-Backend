@@ -45,8 +45,8 @@ func TestSearchHistorySync(t *testing.T) {
 	bobEvents := dialEvents(t, e, "bob", false)
 	ago := func(d time.Duration) string { return time.Now().Add(-d).UTC().Format(time.RFC3339) }
 
-	// readers have a search history too; an empty time is now
-	got := e.syncSearchHistory("carol", `{"entries": [{"term": "monitor's back", "usedAt": "`+ago(time.Hour)+`"}, {"term": "ugreen", "usedAt": "`+ago(30*time.Minute)+`"}, {"term": "fresh"}]}`, http.StatusOK)
+	// readers have a search history too
+	got := e.syncSearchHistory("carol", `{"entries": [{"term": "monitor's back", "usedAt": "`+ago(time.Hour)+`"}, {"term": "ugreen", "usedAt": "`+ago(30*time.Minute)+`"}, {"term": "fresh", "usedAt": "`+ago(time.Second)+`"}]}`, http.StatusOK)
 	if got != "fresh,ugreen,monitor's back" {
 		t.Fatalf("history of carol = %q", got)
 	}
@@ -85,10 +85,13 @@ func TestSearchHistorySync(t *testing.T) {
 
 	// read tokens may sync, like they set what an account saw
 	token := e.appToken("carol", "reader", auth.ScopeRead)
-	if r := e.doToken(http.MethodPost, "/search-history/sync/", token, map[string]any{"entries": []map[string]string{{"term": "token"}}}); r.Code != http.StatusOK {
+	if r := e.doToken(http.MethodPost, "/search-history/sync/", token, map[string]any{"entries": []map[string]string{{"term": "token", "usedAt": ago(0)}}}); r.Code != http.StatusOK {
 		t.Fatalf("read token: %d %s", r.Code, r.Body.String())
 	}
 
 	e.syncSearchHistory("carol", `{"entries": [{"term": "x", "usedAt": "yesterday"}]}`, http.StatusBadRequest)
+	// the time is required: one filled in by the server would change with every resend
+	e.syncSearchHistory("carol", `{"entries": [{"term": "x"}]}`, http.StatusBadRequest)
+	e.syncSearchHistory("carol", `{"deleted": [{"term": "x", "deletedAt": ""}]}`, http.StatusBadRequest)
 	e.syncSearchHistory("carol", `not json`, http.StatusBadRequest)
 }
