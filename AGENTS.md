@@ -2,7 +2,7 @@
 
 Notes for AI coding agents working on this repository. Human-oriented docs live in `README.md`;
 the account system is specified in `docs/auth.md`, the sync protocol in `docs/sync-protocol.md`,
-the dashboard in `docs/dashboard.md`, push notifications in `docs/push.md`, the content edit API and search in `docs/content-api.md`, the MCP server in `docs/mcp.md`, OAuth for MCP clients in `docs/oauth.md`, page metadata and the wiki config in `docs/page-meta.md`, QR codes in `docs/qr.md`, the draft for followable agents in `docs/agent-presence.md`.
+the dashboard in `docs/dashboard.md`, push notifications in `docs/push.md`, the content edit API and search in `docs/content-api.md`, the MCP server in `docs/mcp.md`, OAuth for MCP clients in `docs/oauth.md`, page metadata and the wiki config in `docs/page-meta.md`, the search history in `docs/search-history.md`, QR codes in `docs/qr.md`, the draft for followable agents in `docs/agent-presence.md`.
 
 ## Package layout
 
@@ -15,7 +15,7 @@ Dependencies point one way, top to bottom:
 | `internal/collab` | Automerge sync, presence, document state, authorship, the move engine |
 | `internal/gitstore` | Git repository access, file history, the committer |
 | `internal/push` | Web Push: VAPID, encryption, who gets a push |
-| `internal/activity` | Pins, the change feed, push subscriptions and QR code scans (`activity.db`) |
+| `internal/activity` | Pins, the change feed, push subscriptions, QR code scans and the search history (`activity.db`) |
 | `internal/references` | Link parsing, the reference index, text edits for moves |
 | `internal/wiki` | The tree of sections, documents and resources, page metadata, QR code keys, the file watcher |
 | `internal/auth` | Accounts, sessions, passkeys, audit log |

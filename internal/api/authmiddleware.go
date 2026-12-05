@@ -357,6 +357,8 @@ func (rs *RestService) authorize(c *echo.Context, user *auth.User) error {
 	isPins := strings.HasPrefix(path, "/pins/")
 	// what an account saw is its own state, like pins: readers and read tokens set it too
 	isSeen := strings.HasPrefix(path, "/document/") && strings.HasSuffix(path, "/seen/") && req.Method == http.MethodPut
+	// the search history is the account's own state too: what it searched for, not the wiki
+	isSearchHistory := path == "/search-history/sync/"
 	if t := AppTokenFromContext(c); t != nil && t.OAuthClientID != "" && path != EndpointPathMCP {
 		// OAuth grants are bound to their resource, the MCP endpoint (RFC 8707)
 		return responded(apiError(c, http.StatusForbidden, CodeForbidden, "this OAuth token is only valid for the MCP endpoint", nil))
@@ -365,11 +367,11 @@ func (rs *RestService) authorize(c *echo.Context, user *auth.User) error {
 	if path == EndpointPathMCP {
 		return nil
 	}
-	if !user.CanWrite() && !isReadOnlyMethod(req.Method) && !isAccount && !isPins && !isSeen && !isPush && !isOAuthConsent && !strings.HasPrefix(path, "/auth/") && !strings.HasPrefix(path, "/kiosk/") {
+	if !user.CanWrite() && !isReadOnlyMethod(req.Method) && !isAccount && !isPins && !isSeen && !isSearchHistory && !isPush && !isOAuthConsent && !strings.HasPrefix(path, "/auth/") && !strings.HasPrefix(path, "/kiosk/") {
 		return responded(apiError(c, http.StatusForbidden, CodeForbidden,
 			"user '"+user.Username+"' has the role '"+user.Role+"' and may not change anything", nil))
 	}
-	if t := AppTokenFromContext(c); t != nil && t.Scope != auth.ScopeWrite && !isReadOnlyMethod(req.Method) && !isSeen {
+	if t := AppTokenFromContext(c); t != nil && t.Scope != auth.ScopeWrite && !isReadOnlyMethod(req.Method) && !isSeen && !isSearchHistory {
 		// also no websocket tickets: a ticket carries the account, not the token's scope
 		return responded(apiError(c, http.StatusForbidden, CodeForbidden, "the app token has the scope 'read' and may not change anything", nil))
 	}

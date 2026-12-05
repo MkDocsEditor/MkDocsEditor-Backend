@@ -701,6 +701,9 @@ Every role may connect. The server then sends:
 - `{"type": "pins-changed"}`: pins changed, see [dashboard.md](dashboard.md#pins).
   Changes of the family pins go to everyone, changes of personal pins only to the
   connections of that account. The client fetches `GET /pins/` again.
+- `{"type": "search-history-changed"}`: the search history of the account changed, only to
+  the connections of that account. The client syncs again, see
+  [search-history.md](search-history.md).
 - `{"type": "feed-changed"}`: the feed has new or changed entries, at most once per
   10 seconds. The client fetches the first page of `GET /feed/` again, see
   [dashboard.md](dashboard.md#feed).

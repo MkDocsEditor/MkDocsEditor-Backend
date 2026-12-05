@@ -332,6 +332,8 @@ func (rs *RestService) registerContentRoutes(echoRest *echo.Echo) {
 	echoRest.GET("/moved/", rs.getMovedList)
 	echoRest.GET("/moved/:"+urlParamID+"/", rs.getMoved)
 	echoRest.GET("/pins/", rs.getPins)
+	echoRest.GET("/search-history/", rs.getSearchHistory)
+	echoRest.POST("/search-history/sync/", rs.syncSearchHistory)
 	echoRest.PUT("/pins/family/order/", rs.changePinOrder(true))
 	echoRest.PUT("/pins/personal/order/", rs.changePinOrder(false))
 	echoRest.PUT("/pins/family/:"+urlParamID+"/", rs.changePin(true, true))
