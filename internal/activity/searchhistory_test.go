@@ -81,11 +81,11 @@ func TestSearchHistoryMerge(t *testing.T) {
 		t.Errorf("a future time stayed: %v", terms[0].At)
 	}
 
-	// composed and decomposed accents are the same term, shown composed
-	merge(t, s, "a", SearchHistoryChanges{Used: []SearchTerm{{"Cafe\u0301", at(41)}}})
-	merge(t, s, "a", SearchHistoryChanges{Used: []SearchTerm{{"caf\u00e9", at(42)}}})
-	if got := historyTerms(t, s, "a"); strings.Count(strings.ToLower(got), "caf") != 1 || !strings.Contains(got, "caf\u00e9") {
-		t.Errorf("accents: history = %q", got)
+	// composed and decomposed umlauts are the same term, shown composed
+	merge(t, s, "a", SearchHistoryChanges{Used: []SearchTerm{{"Mu\u0308nchen", at(41)}}})
+	merge(t, s, "a", SearchHistoryChanges{Used: []SearchTerm{{"m\u00fcnchen", at(42)}}})
+	if got := historyTerms(t, s, "a"); strings.Count(got, "nchen") != 1 || !strings.Contains(got, "m\u00fcnchen") {
+		t.Errorf("umlauts: history = %q", got)
 	}
 
 	// too long terms are skipped
