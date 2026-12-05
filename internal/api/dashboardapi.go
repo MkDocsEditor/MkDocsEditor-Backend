@@ -81,6 +81,8 @@ type (
 		OldPath string            `json:"oldPath,omitempty"`
 		Authors []Author          `json:"authors"`
 		Summary *activity.Summary `json:"summary,omitempty"`
+		// Hidden marks, with hidden=include, an entry outside the feed audience of the account
+		Hidden bool `json:"hidden,omitempty"`
 	}
 
 	// FeedResponse is the answer of GET /feed/
@@ -255,9 +257,18 @@ func (rs *RestService) getFeed(c *echo.Context) error {
 }
 
 // feedFilter reads the filters of GET /feed/: kind (comma separated or repeated), itemType,
-// exists=true and author (me, others, external; comma separated or repeated)
+// exists=true, author (me, others, external; comma separated or repeated) and hidden=include.
+// Entries outside the feed audience of the account are left out without hidden=include.
 func (rs *RestService) feedFilter(c *echo.Context) (activity.FeedFilter, error) {
 	var filter activity.FeedFilter
+	switch v := c.QueryParam("hidden"); v {
+	case "", "exclude", "include":
+		if u := UserFromContext(c); u != nil {
+			rs.feedAudienceFilter(&filter, u, v == "include")
+		}
+	default:
+		return filter, fmt.Errorf("hidden must be include or exclude")
+	}
 	for _, kind := range queryList(c, "kind") {
 		switch kind {
 		case activity.KindEdited, activity.KindCreated, activity.KindMoved, activity.KindDeleted:
@@ -372,7 +383,7 @@ func (rs *RestService) feed(before string, limit int, filter activity.FeedFilter
 	out := &FeedResponse{Entries: make([]FeedEntryResponse, 0, len(entries))}
 	for _, e := range entries {
 		r := FeedEntryResponse{ID: strconv.FormatInt(e.ID, 10), Time: formatTime(e.Time), Kind: e.Kind, ItemType: e.ItemType,
-			Path: e.Path, OldPath: e.OldPath, Authors: make([]Author, 0, len(e.Authors)), Summary: e.Summary}
+			Path: e.Path, OldPath: e.OldPath, Authors: make([]Author, 0, len(e.Authors)), Summary: e.Summary, Hidden: e.Hidden}
 		if d := docs[e.Path]; d != nil && e.ItemType == wiki.TypeDocument {
 			r.DocumentID = d.ID
 			r.Title = &d.Title
@@ -421,6 +432,9 @@ func (rs *RestService) itemDeletedBy(accountID string, itemType string, absPath 
 		return
 	}
 	rs.sync.Activity().RecordItem(activity.KindDeleted, itemType, rel, "", accountID)
+	if itemType == wiki.TypeSection {
+		rs.sectionFeedAudiencesDeleted(rel)
+	}
 	if err := rs.sync.Activity().DeleteSeen(rel); err != nil {
 		log.Printf("Unable to forget what was seen of %s: %v", rel, err)
 	}
@@ -441,6 +455,9 @@ func (rs *RestService) itemMoved(m *collab.CompletedMove) {
 		author = m.User.ID
 	}
 	rs.sync.Activity().RecordItem(activity.KindMoved, m.ItemType, m.NewRel, m.OldRel, author)
+	if m.ItemType == wiki.TypeSection {
+		rs.sectionFeedAudiencesMoved(m.OldRel, m.NewRel)
+	}
 	if err := rs.sync.Activity().MoveSeen(m.OldRel, m.NewRel); err != nil {
 		log.Printf("Unable to move what was seen of %s: %v", m.OldRel, err)
 	}

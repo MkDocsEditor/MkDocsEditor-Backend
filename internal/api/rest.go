@@ -341,6 +341,7 @@ func (rs *RestService) registerContentRoutes(echoRest *echo.Echo) {
 	echoRest.PUT("/pins/personal/:"+urlParamID+"/", rs.changePin(false, true))
 	echoRest.DELETE("/pins/personal/:"+urlParamID+"/", rs.changePin(false, false))
 	echoRest.GET("/feed/", rs.getFeed)
+	echoRest.GET("/feed/audiences/", rs.getFeedAudiences)
 	echoRest.GET("/push/subscriptions/", rs.getPushSubscriptions)
 	echoRest.POST("/push/subscriptions/", rs.postPushSubscription)
 	echoRest.DELETE("/push/subscriptions/", rs.deletePushSubscription)
@@ -368,6 +369,8 @@ func (rs *RestService) registerContentRoutes(echoRest *echo.Echo) {
 	groupSections.POST("/", rs.createSection)
 	groupSections.PUT("/:"+urlParamID+"/", rs.renameItem(wiki.TypeSection))
 	groupSections.DELETE("/:"+urlParamID+"/", rs.deleteItem(wiki.TypeSection))
+	groupSections.PUT("/:"+urlParamID+"/feed-audience/", rs.changeFeedAudience(true))
+	groupSections.DELETE("/:"+urlParamID+"/feed-audience/", rs.changeFeedAudience(false))
 
 	groupDocuments.GET("/:"+urlParamID+"/", rs.describeItem(wiki.TypeDocument))
 	groupDocuments.GET("/:"+urlParamID+"/ws/", rs.handleWebsocket)

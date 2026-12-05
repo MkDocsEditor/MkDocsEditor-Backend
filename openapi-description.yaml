@@ -3520,6 +3520,50 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
 
+  /section/{sectionId}/feed-audience/:
+    parameters:
+      - $ref: "#/components/parameters/sectionId"
+    put:
+      summary: "Set who sees the feed entries of a section"
+      description: |
+        Editors and admins; readers get 403. `{"everyone": true}` opens the section up again
+        under a section with an audience, `{"accountIds": [...]}` (at least one) limits it to
+        these accounts. Unknown and deleted account ids are dropped; none left is a 400.
+        Sends `feed-audiences-changed` to everyone.
+      operationId: putFeedAudience
+      tags: [ Dashboard ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FeedAudienceRequest"
+      responses:
+        "200":
+          $ref: "#/components/responses/FeedAudiences"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    delete:
+      summary: "Remove the feed audience of a section"
+      description: "Editors and admins. The section inherits the audience of the section above it again."
+      operationId: deleteFeedAudience
+      tags: [ Dashboard ]
+      responses:
+        "200":
+          $ref: "#/components/responses/FeedAudiences"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
   /section/{sectionId}/backlinks/:
     parameters:
       - $ref: "#/components/parameters/sectionId"
@@ -3986,7 +4030,9 @@ paths:
       summary: "What changed in the wiki"
       description: |
         Edits, created, moved and deleted documents and sections, newest first, for 365 days
-        (docs/dashboard.md). `features` of `GET /server-info/` contains `feed`.
+        (docs/dashboard.md). `features` of `GET /server-info/` contains `feed`. Entries of
+        sections whose feed audience leaves the requesting account out are left out, unless
+        `hidden=include` (`features` contains `feed-audience`).
       operationId: getFeed
       tags: [ Dashboard ]
       parameters:
@@ -4033,6 +4079,13 @@ paths:
               enum: [ me, others, external ]
           style: form
           explode: false
+        - name: hidden
+          in: query
+          description: "`include` also lists the entries outside the feed audience of the requesting account, with `hidden: true`. Every account may. `features` contains `feed-audience`."
+          schema:
+            type: string
+            enum: [ exclude, include ]
+            default: exclude
       responses:
         "200":
           description: "One page of the feed"
@@ -4042,6 +4095,23 @@ paths:
                 $ref: "#/components/schemas/Feed"
         "400":
           $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /feed/audiences/:
+    get:
+      summary: "Who sees the feed entries of which sections"
+      description: |
+        The sections with a feed audience of their own; subsections inherit it, the nearest
+        setting wins. Not access control: the pages stay readable for everyone, only feed
+        entries are left out (docs/dashboard.md). Every account. `accounts` lists the accounts
+        an audience can have, for editors and admins; readers get an empty list.
+        `features` of `GET /server-info/` contains `feed-audience`.
+      operationId: getFeedAudiences
+      tags: [ Dashboard ]
+      responses:
+        "200":
+          $ref: "#/components/responses/FeedAudiences"
         "401":
           $ref: "#/components/responses/Unauthorized"
 
@@ -4245,6 +4315,12 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/Error"
+    FeedAudiences:
+      description: "The feed audiences"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/FeedAudiences"
     BadRequest:
       description: "Invalid request, for example a name with a slash or a leading dot"
       content:
@@ -6399,6 +6475,51 @@ components:
             $ref: "#/components/schemas/Author"
         summary:
           $ref: "#/components/schemas/FeedSummary"
+        hidden:
+          type: boolean
+          description: "Only with `hidden=include`, only `true`: the entry is outside the feed audience of the requesting account"
+
+    FeedAudience:
+      type: object
+      required: [ sectionId, path, everyone, accountIds ]
+      properties:
+        sectionId:
+          type: string
+        path:
+          type: string
+        everyone:
+          type: boolean
+          description: "Everyone sees the entries, also under a section with an audience"
+        accountIds:
+          type: array
+          description: "Without everyone: only these accounts see the entries"
+          items:
+            type: string
+
+    FeedAudiences:
+      type: object
+      required: [ audiences, accounts ]
+      properties:
+        audiences:
+          type: array
+          description: "The sections with a setting of their own, by path"
+          items:
+            $ref: "#/components/schemas/FeedAudience"
+        accounts:
+          type: array
+          description: "Active accounts an audience can have, for editors and admins; empty for readers"
+          items:
+            $ref: "#/components/schemas/Author"
+
+    FeedAudienceRequest:
+      type: object
+      properties:
+        everyone:
+          type: boolean
+        accountIds:
+          type: array
+          items:
+            type: string
 
     FeedSummary:
       type: object

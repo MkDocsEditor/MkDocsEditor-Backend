@@ -38,6 +38,9 @@ type Entry struct {
 	Authors []string
 	// Summary is set for edits
 	Summary *Summary
+	// Hidden is set for an entry outside the feed audience of FeedFilter.Viewer, when the
+	// filter includes those
+	Hidden bool
 }
 
 // RecordEdit records that the server wrote a document: before is the text the file had,
@@ -172,6 +175,14 @@ type FeedFilter struct {
 	ItemType string
 	// Keep decides about the rest, for example by the current tree or by authors; nil keeps all
 	Keep func(Entry) bool
+	// Viewer leaves out the entries of sections whose feed audience does not include this
+	// account; "" for no audience filter
+	Viewer string
+	// IncludeHidden keeps those entries, with Hidden set
+	IncludeHidden bool
+	// AccountCounts reports whether an account in an audience counts (unknown and deleted
+	// accounts do not); nil: all count
+	AccountCounts func(accountID string) bool
 }
 
 // Feed returns one page of entries that pass the filter, newest first, and the cursor of the next
@@ -198,6 +209,13 @@ func (s *Store) Feed(cursor string, limit int, filter FeedFilter) ([]Entry, stri
 			args = append(args, k)
 		}
 	}
+	var visibility *feedVisibility
+	if filter.Viewer != "" {
+		var err error
+		if visibility, err = s.newFeedVisibility(filter.Viewer, filter.AccountCounts); err != nil {
+			return nil, "", err
+		}
+	}
 	rows, err := s.db.Query(query+` ORDER BY time DESC, id DESC`, args...)
 	if err != nil {
 		return nil, "", err
@@ -208,6 +226,12 @@ func (s *Store) Feed(cursor string, limit int, filter FeedFilter) ([]Entry, stri
 		e, err := scanEntry(rows)
 		if err != nil {
 			return nil, "", err
+		}
+		if visibility != nil && visibility.hidden(e) {
+			if !filter.IncludeHidden {
+				continue
+			}
+			e.Hidden = true
 		}
 		if filter.Keep == nil || filter.Keep(e) {
 			entries = append(entries, e)
