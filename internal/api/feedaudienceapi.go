@@ -69,6 +69,8 @@ func (rs *RestService) getFeedAudiences(c *echo.Context) error {
 				r.AccountIDs = append(r.AccountIDs, accountID)
 			}
 		}
+		// as the feed counts it: without anyone left it is everyone
+		r.Everyone = r.Everyone || len(r.AccountIDs) == 0
 		out.Audiences = append(out.Audiences, r)
 	}
 	if UserFromContext(c).CanWrite() {
@@ -90,6 +92,9 @@ func (rs *RestService) changeFeedAudience(set bool) echo.HandlerFunc {
 		if !UserFromContext(c).CanWrite() {
 			return apiError(c, http.StatusForbidden, CodeForbidden, "only editors and admins may change who sees the feed of a section", nil)
 		}
+		// a move or delete of the section must not run between finding its path and the write
+		rs.sectionTreeMu.Lock()
+		defer rs.sectionTreeMu.Unlock()
 		id := c.Param(urlParamID)
 		section := rs.treeManager.GetSection(id)
 		if section == nil {
@@ -124,24 +129,24 @@ func (rs *RestService) changeFeedAudience(set bool) echo.HandlerFunc {
 	}
 }
 
-// sectionFeedAudiencesMoved moves the feed audiences of a moved section. The feed resolves older
-// paths through the move entry, so that is written first; clients reload on the events after.
-func (rs *RestService) sectionFeedAudiencesMoved(oldRel string, newRel string) {
-	rs.sync.Activity().Wait()
-	moved, err := rs.sync.Activity().MoveFeedAudiences(oldRel, newRel)
+// recordSectionMove records the move of a section in the feed and moves its feed audiences, in
+// one transaction
+func (rs *RestService) recordSectionMove(oldRel string, newRel string, author string) {
+	moved, err := rs.sync.Activity().RecordSectionMove(oldRel, newRel, author)
 	if err != nil {
-		log.Printf("Unable to move the feed audiences of %s: %v", oldRel, err)
+		log.Printf("Unable to record the move of %s in the feed: %v", oldRel, err)
 	}
 	if moved {
 		rs.sync.FeedAudiencesChanged()
 	}
 }
 
-// sectionFeedAudiencesDeleted keeps the feed audiences of a deleted section for its older entries
-func (rs *RestService) sectionFeedAudiencesDeleted(rel string) {
-	had, err := rs.sync.Activity().DeleteFeedAudiences(rel)
+// recordSectionDelete records the deletion of a section in the feed and keeps its feed audiences
+// for its older entries, in one transaction
+func (rs *RestService) recordSectionDelete(rel string, author string) {
+	had, err := rs.sync.Activity().RecordSectionDelete(rel, author)
 	if err != nil {
-		log.Printf("Unable to keep the feed audiences of the deleted %s: %v", rel, err)
+		log.Printf("Unable to record the deletion of %s in the feed: %v", rel, err)
 	}
 	if had {
 		rs.sync.FeedAudiencesChanged()

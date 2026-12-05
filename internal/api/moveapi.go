@@ -115,6 +115,8 @@ func (rs *RestService) performMoveAs(user *auth.User, info auth.RequestInfo, req
 // and one commit per move made a batch of 12 files take a minute. When a move fails, the ones
 // before it stay, are committed, and the error is returned with their results.
 func (rs *RestService) performMovesAs(user *auth.User, info auth.RequestInfo, reqs []*collab.MoveRequest) ([]*collab.MoveResult, error) {
+	rs.sectionTreeMu.Lock()
+	defer rs.sectionTreeMu.Unlock()
 	var results []*collab.MoveResult
 	var completed []*collab.CompletedMove
 	configChanged := false

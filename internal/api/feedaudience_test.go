@@ -74,6 +74,22 @@ func TestFeedAudience(t *testing.T) {
 		e.feedAudiences(http.MethodPut, "/section/"+private+"/feed-audience/", "bob", body, http.StatusBadRequest)
 	}
 	e.feedAudiences(http.MethodPut, "/section/nope/feed-audience/", "bob", `{"everyone":true}`, http.StatusNotFound)
+	// an audience whose accounts are all deleted is answered as everyone
+	alice := e.authn.UserByUsername("alice").ID
+	e.feedAudiences(http.MethodPut, "/section/"+e.docID("private/shared")+"/feed-audience/", "bob", `{"accountIds":["`+alice+`"]}`, http.StatusOK)
+	if _, err := e.ss.Activity().SetFeedAudience("private/shared", false, []string{"gone"}); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.feedAudiences(http.MethodGet, "/feed/audiences/", "carol", "", http.StatusOK); len(got.Audiences) != 1 ||
+		!got.Audiences[0].Everyone || len(got.Audiences[0].AccountIDs) != 0 {
+		t.Errorf("normalized: %+v", got.Audiences)
+	}
+	e.feedAudiences(http.MethodDelete, "/section/"+e.docID("private/shared")+"/feed-audience/", "bob", "", http.StatusOK)
+	// a token with the scope read may not set it, even of an editor
+	if r := e.doToken(http.MethodPut, "/section/"+private+"/feed-audience/", e.appToken("bob", "reader", auth.ScopeRead),
+		map[string]any{"everyone": true}); r.Code != http.StatusForbidden {
+		t.Errorf("read token: %d %s", r.Code, r.Body.String())
+	}
 
 	// an editor hides the section from everyone but himself; unknown ids are dropped
 	got := e.feedAudiences(http.MethodPut, "/section/"+private+"/feed-audience/", "bob", `{"accountIds":["`+bob+`","nobody"]}`, http.StatusOK)
@@ -83,7 +99,7 @@ func TestFeedAudience(t *testing.T) {
 	}
 	// and opens a subsection up again
 	e.feedAudiences(http.MethodPut, "/section/"+e.docID("private/shared")+"/feed-audience/", "bob", `{"everyone":true}`, http.StatusOK)
-	eventually(t, "feed-audiences-changed", func() bool { return carolEvents.count(collab.MsgFeedAudiencesChanged) == 2 })
+	eventually(t, "feed-audiences-changed", func() bool { return carolEvents.count(collab.MsgFeedAudiencesChanged) == 4 })
 
 	all := "created private, created private/todo.md, created private/shared, created private/shared/list.md"
 	if got := e.feedPaths("bob", ""); got != all {

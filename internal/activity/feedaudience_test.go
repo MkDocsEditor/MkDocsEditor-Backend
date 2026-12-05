@@ -28,10 +28,30 @@ func audienceFeed(t *testing.T, s *Store, viewer string, include bool) string {
 	return strings.Join(out, " ")
 }
 
-// record adds an entry a second after the one before
+// record adds an entry a second after the one before. Sections move and are deleted with their
+// settings, as the API does it.
 func record(s *Store, c *clock, kind string, itemType string, path string, oldPath string) {
 	c.advance(time.Second)
-	s.RecordItem(kind, itemType, path, oldPath, "markus")
+	switch {
+	case itemType == "section" && kind == KindMoved:
+		if _, err := s.RecordSectionMove(oldPath, path, "markus"); err != nil {
+			panic(err)
+		}
+	case itemType == "section" && kind == KindDeleted:
+		if _, err := s.RecordSectionDelete(path, "markus"); err != nil {
+			panic(err)
+		}
+	default:
+		s.RecordItem(kind, itemType, path, oldPath, "markus")
+		s.Wait()
+	}
+}
+
+// edit records an edit of a document a second after the entry before
+func edit(s *Store, c *clock, path string, text string) {
+	c.advance(time.Second)
+	s.RecordEdit(path, "", text, []string{"markus"})
+	s.Wait()
 }
 
 func setAudience(t *testing.T, s *Store, path string, everyone bool, ids ...string) {
@@ -97,8 +117,8 @@ func TestFeedAudienceMoves(t *testing.T) {
 	setAudience(t, s, "Private", false, "markus")
 
 	// the section moves: the setting follows, and the older entries stay hidden at their old path
-	record(s, c, KindMoved, "section", "Archive/Private", "Private")
-	if moved, err := s.MoveFeedAudiences("Private", "Archive/Private"); err != nil || !moved {
+	c.advance(time.Second)
+	if moved, err := s.RecordSectionMove("Private", "Archive/Private", "markus"); err != nil || !moved {
 		t.Fatalf("move: %v %v", moved, err)
 	}
 	record(s, c, KindCreated, "document", "Archive/Private/new.md", "")
@@ -127,8 +147,8 @@ func TestFeedAudienceDeletedSection(t *testing.T) {
 	record(s, c, KindCreated, "document", "Private/hidden.md", "")
 
 	// deleted: the setting still hides what happened before, including the deletion itself
-	record(s, c, KindDeleted, "section", "Private", "")
-	if had, err := s.DeleteFeedAudiences("Private"); err != nil || !had {
+	c.advance(time.Second)
+	if had, err := s.RecordSectionDelete("Private", "markus"); err != nil || !had {
 		t.Fatalf("delete: %v %v", had, err)
 	}
 	if audiences, _ := s.FeedAudiences(); len(audiences) != 0 {
@@ -156,4 +176,51 @@ func TestFeedAudienceDeletedSection(t *testing.T) {
 	if err := s.db.QueryRow(`SELECT COUNT(*) FROM feed_audiences WHERE deleted_at > 0`).Scan(&n); err != nil || n != 0 {
 		t.Errorf("%d old settings of deleted sections, %v", n, err)
 	}
+}
+
+// A path used again by another section does not mix up their histories
+func TestFeedAudienceReusedPaths(t *testing.T) {
+	t.Run("a deleted section's setting does not hide a section renamed to its path", func(t *testing.T) {
+		s, c := newStore(t)
+		edit(s, c, "Public/doc.md", "public")
+		setAudience(t, s, "Secret", false, "markus")
+		record(s, c, KindDeleted, "section", "Secret", "")
+		record(s, c, KindMoved, "section", "Secret", "Public")
+		if got := audienceFeed(t, s, "anna", true); got != "Public/doc.md ~Secret Secret" {
+			t.Errorf("anna: %q", got)
+		}
+	})
+	t.Run("a deleted subsection that was open does not open up a section renamed to its path", func(t *testing.T) {
+		s, c := newStore(t)
+		setAudience(t, s, "H", false, "markus")
+		setAudience(t, s, "H/Open", true)
+		edit(s, c, "H/Y/secret.md", "secret")
+		record(s, c, KindDeleted, "section", "H/Open", "")
+		record(s, c, KindMoved, "section", "H/Open", "H/Y")
+		if got := audienceFeed(t, s, "anna", true); got != "~H/Y/secret.md H/Open ~H/Open" {
+			t.Errorf("anna: %q", got)
+		}
+	})
+	t.Run("a new section with a setting does not hide the history of the deleted one", func(t *testing.T) {
+		s, c := newStore(t)
+		edit(s, c, "Trip/a.md", "plans")
+		record(s, c, KindDeleted, "section", "Trip", "")
+		record(s, c, KindCreated, "section", "Trip", "")
+		edit(s, c, "Trip/b.md", "new plans")
+		setAudience(t, s, "Trip", false, "markus")
+		if got := audienceFeed(t, s, "anna", true); got != "Trip/a.md Trip ~Trip ~Trip/b.md" {
+			t.Errorf("anna: %q", got)
+		}
+	})
+	t.Run("the section above a deleted section is followed to where it is today", func(t *testing.T) {
+		s, c := newStore(t)
+		setAudience(t, s, "A", false, "markus")
+		edit(s, c, "A/S/page.md", "text")
+		record(s, c, KindDeleted, "section", "A/S", "")
+		record(s, c, KindMoved, "section", "B", "A")
+		record(s, c, KindCreated, "section", "A", "")
+		if got := audienceFeed(t, s, "anna", true); got != "~A/S/page.md ~A/S ~B A" {
+			t.Errorf("anna: %q", got)
+		}
+	})
 }

@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"time"
 
 	"io"
@@ -67,6 +68,10 @@ type (
 )
 
 type RestService struct {
+	// sectionTreeMu is held by moves and deletes until their feed entries and the feed
+	// audiences are written, and by changes of a feed audience, so those never see a section
+	// path that is about to change
+	sectionTreeMu sync.Mutex
 	// historySummaries caches the summaries of commits, see history.go
 	historySummaries summaryCache
 	// mcpWaits counts the running wait_for_change calls per caller, see mcpwait.go
@@ -587,6 +592,8 @@ func (rs *RestService) deleteItem(itemType string) echo.HandlerFunc {
 // deleteItemAs deletes an item of a user, commits it and adds it to the feed. It returns the
 // path of the deleted item; wiki.ErrNotFound if there is no such item.
 func (rs *RestService) deleteItemAs(user *auth.User, id string, itemType string, force bool) (string, error) {
+	rs.sectionTreeMu.Lock()
+	defer rs.sectionTreeMu.Unlock()
 	path := rs.treeManager.ItemPath(id, itemType)
 	if path == "" {
 		return "", wiki.ErrNotFound

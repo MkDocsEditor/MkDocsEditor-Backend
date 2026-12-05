@@ -1,6 +1,7 @@
 package activity
 
 import (
+	"cmp"
 	"database/sql"
 	"encoding/json"
 	"path"
@@ -89,29 +90,39 @@ func (s *Store) RemoveFeedAudience(sectionPath string) (bool, error) {
 	return n > 0, err
 }
 
-// MoveFeedAudiences changes the paths of the settings of a moved section and the sections below
-// it, also those of deleted sections, so they keep matching the paths of the old entries,
-// which the feed resolves through the moves. It returns whether a live setting moved.
-func (s *Store) MoveFeedAudiences(oldPath string, newPath string) (bool, error) {
-	tx, err := s.db.Begin()
+// RecordSectionMove records the move of a section in the feed and moves the feed audiences of
+// the section and the sections below it, in one transaction, so the feed never sees one without
+// the other. It returns whether a setting moved. Unlike RecordItem it waits for the database.
+func (s *Store) RecordSectionMove(oldPath string, newPath string, author string) (bool, error) {
+	moved := false
+	id, err := s.recordItem(KindMoved, wiki.TypeSection, newPath, oldPath, author, s.now(), func(tx *sql.Tx, _ int64) error {
+		var err error
+		moved, err = moveFeedAudiences(tx, oldPath, newPath)
+		return err
+	})
 	if err != nil {
 		return false, err
 	}
-	defer func() { _ = tx.Rollback() }()
-	rows, err := tx.Query(`SELECT id, path, deleted_at FROM feed_audiences WHERE path = ? OR (path >= ? AND path < ?)`,
+	s.feedChanged(id)
+	return moved, nil
+}
+
+// moveFeedAudiences changes the paths of the settings of a moved section and the sections below
+// it. Those of deleted sections stay: they belong to the path at their deletion.
+func moveFeedAudiences(tx *sql.Tx, oldPath string, newPath string) (bool, error) {
+	rows, err := tx.Query(`SELECT id, path FROM feed_audiences WHERE deleted_at = 0 AND (path = ? OR (path >= ? AND path < ?))`,
 		oldPath, oldPath+"/", oldPath+"0")
 	if err != nil {
 		return false, err
 	}
 	type row struct {
-		id        int64
-		path      string
-		deletedAt int64
+		id   int64
+		path string
 	}
 	var moved []row
 	for rows.Next() {
 		var r row
-		if err = rows.Scan(&r.id, &r.path, &r.deletedAt); err != nil {
+		if err = rows.Scan(&r.id, &r.path); err != nil {
 			_ = rows.Close()
 			return false, err
 		}
@@ -124,62 +135,70 @@ func (s *Store) MoveFeedAudiences(oldPath string, newPath string) (bool, error) 
 	if err = rows.Err(); err != nil {
 		return false, err
 	}
-	live := false
 	for _, r := range moved {
-		if r.deletedAt == 0 {
-			live = true
-			// a live setting left at the new path (outside the app) loses against the moved one
-			if _, err = tx.Exec(`DELETE FROM feed_audiences WHERE path = ? AND deleted_at = 0 AND id != ?`, r.path, r.id); err != nil {
-				return false, err
-			}
+		// a live setting left at the new path (outside the app) loses against the moved one
+		if _, err = tx.Exec(`DELETE FROM feed_audiences WHERE path = ? AND deleted_at = 0 AND id != ?`, r.path, r.id); err != nil {
+			return false, err
 		}
 		if _, err = tx.Exec(`UPDATE feed_audiences SET path = ? WHERE id = ?`, r.path, r.id); err != nil {
 			return false, err
 		}
 	}
-	return live, tx.Commit()
+	return len(moved) > 0, nil
 }
 
-// DeleteFeedAudiences keeps the settings of a deleted section and the sections below it for the
-// entries up to now. A new section at the same path starts without a setting. It returns
-// whether a setting was there.
-func (s *Store) DeleteFeedAudiences(sectionPath string) (bool, error) {
-	var res sql.Result
-	var err error
-	if sectionPath == "" {
-		res, err = s.db.Exec(`UPDATE feed_audiences SET deleted_at = ? WHERE deleted_at = 0`, s.now().UnixMilli())
-	} else {
-		res, err = s.db.Exec(`UPDATE feed_audiences SET deleted_at = ? WHERE deleted_at = 0 AND (path = ? OR (path >= ? AND path < ?))`,
-			s.now().UnixMilli(), sectionPath, sectionPath+"/", sectionPath+"0")
-	}
+// RecordSectionDelete records the deletion of a section in the feed and keeps the feed
+// audiences of the section and the sections below it for the entries up to then, with the time
+// of the deleted entry. A new section at the same path starts without a setting. It returns
+// whether a setting was there. Unlike RecordItem it waits for the database.
+func (s *Store) RecordSectionDelete(sectionPath string, author string) (bool, error) {
+	had := false
+	at := s.now()
+	id, err := s.recordItem(KindDeleted, wiki.TypeSection, sectionPath, "", author, at, func(tx *sql.Tx, _ int64) error {
+		res, err := tx.Exec(`UPDATE feed_audiences SET deleted_at = ? WHERE deleted_at = 0 AND (path = ? OR (path >= ? AND path < ?))`,
+			at.UnixMilli(), sectionPath, sectionPath+"/", sectionPath+"0")
+		if err != nil {
+			return err
+		}
+		n, err := res.RowsAffected()
+		had = n > 0
+		return err
+	})
 	if err != nil {
 		return false, err
 	}
-	n, err := res.RowsAffected()
-	return n > 0, err
+	s.feedChanged(id)
+	return had, nil
 }
 
-// feedMove is a move of the feed, to resolve older paths to the paths of today
-type feedMove struct {
+// feedEvent is a move or the deletion of a section in the feed: what changes the meaning of
+// the paths of older entries
+type feedEvent struct {
 	time, id         int64
+	deleted          bool
 	oldPath, newPath string
 }
 
 // feedVisibility decides whether an account sees a feed entry
 type feedVisibility struct {
 	viewer string
-	// live settings by path, and those of deleted sections, oldest deletion first
+	// live settings by path; those of deleted sections by path and deletion time
 	live    map[string]FeedAudience
-	deleted map[string][]FeedAudience
-	// moves, newest first
-	moves []feedMove
+	deleted map[deletedKey]FeedAudience
+	// moves and section deletions, oldest first
+	events []feedEvent
 	// counts reports whether an account in an audience counts; nil: all do
 	counts func(accountID string) bool
 }
 
-// newFeedVisibility loads the settings and the moves of the feed
+type deletedKey struct {
+	path string
+	at   int64
+}
+
+// newFeedVisibility loads the settings, the moves and the section deletions of the feed
 func (s *Store) newFeedVisibility(viewer string, counts func(string) bool) (*feedVisibility, error) {
-	v := &feedVisibility{viewer: viewer, live: map[string]FeedAudience{}, deleted: map[string][]FeedAudience{}, counts: counts}
+	v := &feedVisibility{viewer: viewer, live: map[string]FeedAudience{}, deleted: map[deletedKey]FeedAudience{}, counts: counts}
 	all, err := s.allFeedAudiences()
 	if err != nil {
 		return nil, err
@@ -191,76 +210,123 @@ func (s *Store) newFeedVisibility(viewer string, counts func(string) bool) (*fee
 		if a.DeletedAt.IsZero() {
 			v.live[a.Path] = a
 		} else {
-			v.deleted[a.Path] = append(v.deleted[a.Path], a)
+			v.deleted[deletedKey{a.Path, a.DeletedAt.UnixMilli()}] = a
 		}
 	}
-	rows, err := s.db.Query(`SELECT time, id, old_path, path FROM feed WHERE kind = ? AND time >= ? ORDER BY time DESC, id DESC`,
-		KindMoved, s.now().Add(-Retention).UnixMilli())
+	rows, err := s.db.Query(`SELECT time, id, kind, old_path, path FROM feed
+		WHERE (kind = ? OR (kind = ? AND item_type = ?)) AND time >= ? ORDER BY time, id`,
+		KindMoved, KindDeleted, wiki.TypeSection, s.now().Add(-Retention).UnixMilli())
 	if err != nil {
 		return nil, err
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
-		var m feedMove
-		if err = rows.Scan(&m.time, &m.id, &m.oldPath, &m.newPath); err != nil {
+		var (
+			ev   feedEvent
+			kind string
+		)
+		if err = rows.Scan(&ev.time, &ev.id, &kind, &ev.oldPath, &ev.newPath); err != nil {
 			return nil, err
 		}
-		v.moves = append(v.moves, m)
+		ev.deleted = kind == KindDeleted
+		v.events = append(v.events, ev)
 	}
 	return v, rows.Err()
 }
 
+// after is the index of the first event after an entry
+func (v *feedVisibility) after(e Entry) int {
+	at := e.Time.UnixMilli()
+	i, _ := slices.BinarySearchFunc(v.events, e, func(ev feedEvent, _ Entry) int {
+		if ev.time != at {
+			return cmp.Compare(ev.time, at)
+		}
+		return cmp.Compare(ev.id, e.ID)
+	})
+	if i < len(v.events) && v.events[i].id == e.ID {
+		i++
+	}
+	return i
+}
+
 // hidden reports whether the entry is outside the audience of the viewer. A move is shown if its
-// old or its new path is visible.
+// old or its new place is visible.
 func (v *feedVisibility) hidden(e Entry) bool {
 	if len(v.live) == 0 && len(v.deleted) == 0 {
 		return false
 	}
-	current := v.resolve(e, e.Path)
-	if v.visible(current, e.Time) {
+	from := v.after(e)
+	if e.Kind == KindDeleted && e.ItemType == wiki.TypeSection && from > 0 && v.events[from-1].id == e.ID {
+		// the deleted section is judged as it was then
+		return !v.visibleAt(e.Path, from-1, from)
+	}
+	if v.visibleFrom(e.Path, from) {
 		return false
 	}
 	if e.OldPath == "" {
 		return true
 	}
-	// at its old place the item keeps its own setting, which moved with it; above it decide
-	// the sections it left
-	if a, ok := v.settingAt(current, e.Time); ok {
-		return !v.includes(a)
+	// at its old place the item keeps its own setting, which moved with it; above it decides
+	// the section it left
+	if p, end := v.locate(e.Path, from); v.hasSetting(p, end) {
+		return !v.visibleAt(p, end, end+1)
 	}
-	return !v.visible(v.resolve(e, parentPath(e.OldPath)), e.Time)
+	return !v.visibleFrom(parentPath(e.OldPath), from)
 }
 
-// parentPath is the path of the section above a path, "" for the root
-func parentPath(p string) string {
-	if p = path.Dir(p); p == "." {
-		return ""
-	}
-	return p
-}
-
-// resolve maps a path an entry was recorded with to its path today, through the moves after
-// the entry
-func (v *feedVisibility) resolve(e Entry, p string) string {
-	at := e.Time.UnixMilli()
-	for i := len(v.moves) - 1; i >= 0; i-- {
-		m := v.moves[i]
-		if m.time < at || (m.time == at && m.id <= e.ID) {
-			continue
-		}
-		if moved, ok := wiki.MovePath(p, m.oldPath, m.newPath); ok {
+// locate follows a path from the event at index from through the later moves. It returns the
+// path of today and -1, or, if a section deletion ended it, its path then and the index of
+// that deletion.
+func (v *feedVisibility) locate(p string, from int) (string, int) {
+	for i := from; i < len(v.events); i++ {
+		ev := v.events[i]
+		if ev.deleted {
+			if wiki.IsInside(p, ev.newPath) {
+				return p, i
+			}
+		} else if moved, ok := wiki.MovePath(p, ev.oldPath, ev.newPath); ok {
 			p = moved
 		}
 	}
-	return p
+	return p, -1
 }
 
-// visible reports whether the viewer sees an entry of a time at a path of today: the nearest
-// setting decides, at the path itself or a section above it
-func (v *feedVisibility) visible(p string, at time.Time) bool {
+// setting returns the setting at a path today (end -1) or when the deletion at end happened
+func (v *feedVisibility) setting(p string, end int) (FeedAudience, bool) {
+	if end < 0 {
+		a, ok := v.live[p]
+		return a, ok
+	}
+	a, ok := v.deleted[deletedKey{p, v.events[end].time}]
+	return a, ok
+}
+
+func (v *feedVisibility) hasSetting(p string, end int) bool {
+	_, ok := v.setting(p, end)
+	return ok
+}
+
+// visibleFrom reports whether the viewer sees an item at a path, as of the event at index
+// from: the nearest setting decides, at the path or a section above it
+func (v *feedVisibility) visibleFrom(p string, from int) bool {
+	p, end := v.locate(p, from)
+	return v.visibleAt(p, end, end+1)
+}
+
+// visibleAt is visibleFrom for a path already located: today (end -1) or when the deletion at
+// end happened. Above a deleted section it goes on with the section that held it, which lived
+// on from then (next).
+func (v *feedVisibility) visibleAt(p string, end int, next int) bool {
 	for {
-		if a, ok := v.settingAt(p, at); ok {
+		if a, ok := v.setting(p, end); ok {
 			return v.includes(a)
+		}
+		if end >= 0 && p == v.events[end].newPath {
+			// the top of the deleted section: the section above it lived on
+			if p == "" {
+				return true
+			}
+			return v.visibleFrom(parentPath(p), next)
 		}
 		if p == "" {
 			return true
@@ -269,16 +335,12 @@ func (v *feedVisibility) visible(p string, at time.Time) bool {
 	}
 }
 
-// settingAt returns the setting at a path for an entry of a time: that of the section deleted
-// first after the entry, else the live one
-func (v *feedVisibility) settingAt(p string, at time.Time) (FeedAudience, bool) {
-	for _, a := range v.deleted[p] {
-		if !a.DeletedAt.Before(at) {
-			return a, true
-		}
+// parentPath is the path of the section above a path, "" for the root
+func parentPath(p string) string {
+	if p = path.Dir(p); p == "." {
+		return ""
 	}
-	a, ok := v.live[p]
-	return a, ok
+	return p
 }
 
 // includes reports whether the viewer is in an audience. Accounts that do not count are left

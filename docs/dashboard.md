@@ -255,10 +255,12 @@ toggle of a full activity screen). Only the feed leaves them out.
 - Entries keep the path they had. The server follows the later moves of the feed to their
   path of today and checks that. A hidden section that is moved or renamed keeps its
   history hidden; a page moved out of it is public with its history.
-- The setting follows moves and renames of the section, like pins. When the section is
-  deleted, the setting stays for the entries up to the deletion, including the `deleted`
-  entry, until the feed forgets them (365 days). A new section at the same path starts as
-  everyone.
+- The setting follows moves and renames of the section, like pins. A deleted section ends
+  the path of its entries: they are judged by the settings as they were at the deletion,
+  including the `deleted` entry, until the feed forgets them (365 days). Above the deleted
+  section, the section that held it decides, wherever it is today. So a section created or
+  renamed later at the same path, with or without a setting, never changes the history of
+  the deleted one, and starts as everyone.
 - Unknown and deleted accounts in an audience are ignored; an audience with none left is
   everyone. Disabled accounts stay in it.
 - Without authentication everyone is the same anonymous user, and nothing is hidden.
@@ -280,7 +282,9 @@ The settings live in `activity.db` (table `feed_audiences`), keyed by section pa
 ```
 
 `audiences` lists only the sections with a setting of their own, by path; clients compute
-the inheritance from the tree. `accounts` are the accounts an audience can have (active,
+the inheritance from the tree. The answer is normalized as the feed counts it: unknown and
+deleted accounts are left out of `accountIds`, and an audience with none left comes as
+`"everyone": true`. Disabled accounts stay in. `accounts` are the accounts an audience can have (active,
 not disabled or deleted, no kiosk accounts) in the shape of [authors](#authors), sorted by
 display name, for the picker of editors and admins. Readers get an empty list.
 

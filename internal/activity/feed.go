@@ -126,7 +126,7 @@ func (s *Store) recordEdit(path string, before string, after string, authors []s
 func (s *Store) RecordItem(kind string, itemType string, path string, oldPath string, author string) {
 	at := s.now()
 	s.enqueue(func() {
-		id, err := s.recordItem(kind, itemType, path, oldPath, author, at)
+		id, err := s.recordItem(kind, itemType, path, oldPath, author, at, nil)
 		if err != nil {
 			log.Printf("Unable to record that %s was %s in the feed: %v", path, kind, err)
 			return
@@ -135,7 +135,9 @@ func (s *Store) RecordItem(kind string, itemType string, path string, oldPath st
 	})
 }
 
-func (s *Store) recordItem(kind string, itemType string, path string, oldPath string, author string, at time.Time) (int64, error) {
+// recordItem writes an item entry; also, if not nil, runs in the same transaction
+func (s *Store) recordItem(kind string, itemType string, path string, oldPath string, author string, at time.Time,
+	also func(tx *sql.Tx, id int64) error) (int64, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, err
@@ -163,6 +165,11 @@ func (s *Store) recordItem(kind string, itemType string, path string, oldPath st
 	id, err := res.LastInsertId()
 	if err != nil {
 		return 0, err
+	}
+	if also != nil {
+		if err = also(tx, id); err != nil {
+			return 0, err
+		}
 	}
 	return id, tx.Commit()
 }
