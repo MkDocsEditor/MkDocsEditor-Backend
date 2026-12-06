@@ -9,6 +9,7 @@ package activity
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"log"
 	"net/url"
@@ -266,15 +267,28 @@ func (s *Store) enqueue(job func()) {
 
 // Wait returns when the writes queued before are done
 func (s *Store) Wait() {
+	_ = s.inOrder(func() {})
+}
+
+// errClosed is returned for a write after Close
+var errClosed = errors.New("the activity database is closed")
+
+// inOrder runs a job on the worker after the writes queued before, and waits for it. Unlike
+// enqueue it blocks when the queue is full, so the job is never lost.
+func (s *Store) inOrder(job func()) error {
 	done := make(chan struct{})
 	s.queueMu.Lock()
 	if s.closed {
 		s.queueMu.Unlock()
-		return
+		return errClosed
 	}
-	s.queue <- func() { close(done) }
+	s.queue <- func() {
+		defer close(done)
+		job()
+	}
 	s.queueMu.Unlock()
 	<-done
+	return nil
 }
 
 func (s *Store) worker() {
