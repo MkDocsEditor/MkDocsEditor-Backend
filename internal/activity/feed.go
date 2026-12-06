@@ -38,6 +38,9 @@ type Entry struct {
 	Authors []string
 	// Summary is set for edits
 	Summary *Summary
+	// Hidden is set for an entry outside the feed audience of FeedFilter.Viewer, when the
+	// filter includes those
+	Hidden bool
 }
 
 // RecordEdit records that the server wrote a document: before is the text the file had,
@@ -123,7 +126,7 @@ func (s *Store) recordEdit(path string, before string, after string, authors []s
 func (s *Store) RecordItem(kind string, itemType string, path string, oldPath string, author string) {
 	at := s.now()
 	s.enqueue(func() {
-		id, err := s.recordItem(kind, itemType, path, oldPath, author, at)
+		id, err := s.recordItem(kind, itemType, path, oldPath, author, at, nil)
 		if err != nil {
 			log.Printf("Unable to record that %s was %s in the feed: %v", path, kind, err)
 			return
@@ -132,7 +135,9 @@ func (s *Store) RecordItem(kind string, itemType string, path string, oldPath st
 	})
 }
 
-func (s *Store) recordItem(kind string, itemType string, path string, oldPath string, author string, at time.Time) (int64, error) {
+// recordItem writes an item entry; also, if not nil, runs in the same transaction
+func (s *Store) recordItem(kind string, itemType string, path string, oldPath string, author string, at time.Time,
+	also func(tx *sql.Tx, id int64) error) (int64, error) {
 	tx, err := s.db.Begin()
 	if err != nil {
 		return 0, err
@@ -161,6 +166,11 @@ func (s *Store) recordItem(kind string, itemType string, path string, oldPath st
 	if err != nil {
 		return 0, err
 	}
+	if also != nil {
+		if err = also(tx, id); err != nil {
+			return 0, err
+		}
+	}
 	return id, tx.Commit()
 }
 
@@ -172,6 +182,14 @@ type FeedFilter struct {
 	ItemType string
 	// Keep decides about the rest, for example by the current tree or by authors; nil keeps all
 	Keep func(Entry) bool
+	// Viewer leaves out the entries of sections whose feed audience does not include this
+	// account; "" for no audience filter
+	Viewer string
+	// IncludeHidden keeps those entries, with Hidden set
+	IncludeHidden bool
+	// AccountCounts reports whether an account in an audience counts (unknown and deleted
+	// accounts do not); nil: all count
+	AccountCounts func(accountID string) bool
 }
 
 // Feed returns one page of entries that pass the filter, newest first, and the cursor of the next
@@ -198,6 +216,13 @@ func (s *Store) Feed(cursor string, limit int, filter FeedFilter) ([]Entry, stri
 			args = append(args, k)
 		}
 	}
+	var visibility *feedVisibility
+	if filter.Viewer != "" {
+		var err error
+		if visibility, err = s.newFeedVisibility(filter.Viewer, filter.AccountCounts); err != nil {
+			return nil, "", err
+		}
+	}
 	rows, err := s.db.Query(query+` ORDER BY time DESC, id DESC`, args...)
 	if err != nil {
 		return nil, "", err
@@ -208,6 +233,12 @@ func (s *Store) Feed(cursor string, limit int, filter FeedFilter) ([]Entry, stri
 		e, err := scanEntry(rows)
 		if err != nil {
 			return nil, "", err
+		}
+		if visibility != nil && visibility.hidden(e) {
+			if !filter.IncludeHidden {
+				continue
+			}
+			e.Hidden = true
 		}
 		if filter.Keep == nil || filter.Keep(e) {
 			entries = append(entries, e)

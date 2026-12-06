@@ -124,6 +124,18 @@ CREATE TABLE search_history_cleared (
 	cleared_at INTEGER NOT NULL
 );
 `,
+	// 8: who sees the feed entries of a section; deleted_at > 0 for the setting of a deleted
+	// section, which still applies to the entries up to its deletion
+	`
+CREATE TABLE feed_audiences (
+	id          INTEGER PRIMARY KEY,
+	path        TEXT NOT NULL,
+	everyone    INTEGER NOT NULL DEFAULT 0,
+	account_ids TEXT NOT NULL DEFAULT '[]',
+	deleted_at  INTEGER NOT NULL DEFAULT 0
+);
+CREATE UNIQUE INDEX feed_audiences_live ON feed_audiences(path) WHERE deleted_at = 0;
+`,
 }
 
 // Store is the activity database
@@ -292,6 +304,9 @@ func (s *Store) cleanup() {
 	}
 	if _, err := s.db.Exec(`UPDATE feed SET base_text = NULL WHERE base_text IS NOT NULL AND time < ?`, now.Add(-EditSession).UnixMilli()); err != nil {
 		log.Printf("Unable to end old edit sessions: %v", err)
+	}
+	if _, err := s.db.Exec(`DELETE FROM feed_audiences WHERE deleted_at > 0 AND deleted_at < ?`, now.Add(-Retention).UnixMilli()); err != nil {
+		log.Printf("Unable to remove the feed audiences of old deleted sections: %v", err)
 	}
 	if _, err := s.db.Exec(`DELETE FROM search_history WHERE deleted_at >= used_at AND deleted_at < ?`,
 		now.Add(-SearchTombstoneRetention).UnixMilli()); err != nil {

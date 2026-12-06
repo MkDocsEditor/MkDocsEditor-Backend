@@ -22,6 +22,8 @@ const (
 	MsgPinsChanged = "pins-changed"
 	// MsgSearchHistoryChanged is sent to the connections of an account when its search history changed
 	MsgSearchHistoryChanged = "search-history-changed"
+	// MsgFeedAudiencesChanged is sent to everyone when the feed audience of a section changed
+	MsgFeedAudiencesChanged = "feed-audiences-changed"
 	MsgFeedChanged          = "feed-changed"
 )
 
@@ -182,6 +184,13 @@ func (s *SyncServer) PinsChanged(family bool, accountIDs ...string) {
 			c.send(msg)
 		}
 	}
+}
+
+// FeedAudiencesChanged tells everyone that the feed audience of a section changed, and that the
+// feed changed with it
+func (s *SyncServer) FeedAudiencesChanged() {
+	s.broadcastEvent(&MessageBase{Type: MsgFeedAudiencesChanged})
+	s.feedChanged()
 }
 
 // SearchHistoryChanged tells the events connections of an account that its search history changed

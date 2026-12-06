@@ -94,7 +94,7 @@ Without it, answers have no `url`; the server never builds one from the `Host` o
 | `blame` | | Who last changed each line of a page, as blocks with commit, time, author and agents, like `GET /document/{id}/blame/`. Only with git |
 | `check_links` | | Broken links and files nothing links to (`GET /references/broken/`, `GET /references/unused-resources/`), optionally below `section` |
 | `link_to` | | The link from a page to a page, file or section: `destination` and `markdown`, like `GET /link/` |
-| `recent_changes` | | The change feed of the wiki, newest first (`limit`, default 30, at most 200; `before`, a cursor), like `GET /feed/` |
+| `recent_changes` | | The change feed of the wiki, newest first (`limit`, default 30, at most 200; `before`, a cursor), like `GET /feed/` of the person: without the sections whose [feed audience](dashboard.md#feed-audience) leaves them out; `includeHidden` lists those too, marked `(hidden folder)`. `changes_since` has no such filter: it shows the page the agent names |
 | `edit_document` | yes | Replaces text: each `old` must occur exactly once. Optional `baseRevision`. Like `POST /document/{id}/edits/` |
 | `write_document` | yes | Replaces the whole text against a required `baseRevision`, merged three-way. Like `PUT /document/{id}/content/` |
 | `create_document` | yes | Creates a page in `section` with the file name `name` (without `.md`), optionally with `content`. The page starts with front matter that has its `title`; `content` without its own front matter follows it |

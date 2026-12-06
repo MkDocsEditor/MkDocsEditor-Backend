@@ -137,7 +137,7 @@ func (rs *RestService) serverInfo(c *echo.Context) error {
 		}
 		methods = append(methods, "device-link")
 	}
-	features := []string{FeatureMovedLookup, FeatureJoinPresence, FeatureInstancePresence, FeatureAvatars, FeaturePins, FeatureFeed, FeaturePinOrder, FeaturePageMeta, FeatureWikiConfig, FeatureFeedRanges, FeatureFeedFilters, FeatureQRCodes, FeatureForwardAuth, FeatureChanges, FeatureAgentFocus, FeaturePresenceIndexes, FeatureSearchHistory}
+	features := []string{FeatureMovedLookup, FeatureJoinPresence, FeatureInstancePresence, FeatureAvatars, FeaturePins, FeatureFeed, FeaturePinOrder, FeaturePageMeta, FeatureWikiConfig, FeatureFeedRanges, FeatureFeedFilters, FeatureQRCodes, FeatureForwardAuth, FeatureChanges, FeatureAgentFocus, FeaturePresenceIndexes, FeatureSearchHistory, FeatureFeedAudience}
 	if rs.git != nil {
 		features = append(features, FeatureHistory, FeatureRevert, FeatureRevertCheck, FeatureBlame)
 	}

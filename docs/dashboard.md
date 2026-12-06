@@ -120,6 +120,7 @@ Cursors are opaque; an invalid cursor or limit answers 400.
 | `oldPath` | only for `moved` |
 | `authors` | who made the entry, in the order of their first change |
 | `summary` | only for `edited` |
+| `hidden` | only with `hidden=include`, only `true`: the entry is outside the [feed audience](#feed-audience) of the requesting account. Clients dim it |
 
 Entries are kept for 365 days.
 
@@ -136,6 +137,7 @@ continues the filtered list.
 | `itemType` | `document`, `section` | entries of this item type |
 | `exists` | `true` | entries whose item is in the tree now: a document at `path`, a section at `path` (for a move the new path); `deleted` entries never |
 | `author` | `me`, `others`, `external`; comma separated or repeated | entries with at least one author of such a class: `me` is the requesting account, `others` any other account, `external` the pseudo users of changes on disk and by the server |
+| `hidden` | `include` (default `exclude`) | also the entries outside the [feed audience](#feed-audience) of the requesting account, marked `"hidden": true`; every account may. `features` contains `feed-audience` |
 
 An invalid value answers 400 `bad-request`. A dashboard that leads back into pages asks for
 `exists=true&itemType=document&kind=edited,created,moved`; a full activity screen sends no
@@ -230,6 +232,75 @@ the feed.
 After the feed changed, the events websocket sends `{"type": "feed-changed"}`, at most
 once per 10 seconds. Clients that are not connected can get a push message instead, see
 [push.md](push.md).
+
+## Feed audience
+
+`features` of `GET /server-info/` contains `feed-audience` on a server with this.
+
+A section can have a feed audience: everyone (the default) or a list of accounts. Then
+`GET /feed/` leaves out the entries of the section and everything below it for the accounts
+that are not in the list. So changes in "MIC Orga/Markus/Programming" show only in Markus'
+feed, because nobody else cares.
+
+**This is not access control.** The pages stay readable, searchable and linkable for
+everyone, and every account may ask for the hidden entries with `hidden=include` (for the
+toggle of a full activity screen). Only the feed leaves them out.
+
+- Subsections inherit the audience. The nearest setting wins, so a subsection inside a
+  section with an audience can be opened up again with "everyone".
+- The entry of a section itself (created, moved, deleted) belongs to its own audience.
+- A `moved` entry is shown if the account sees the old or the new place. At its old place
+  the item keeps its own setting; above it decides the section it left. So moving a page
+  out of a hidden section shows the move, and moving a hidden section does not.
+- Entries keep the path they had. The server follows the later moves of the feed to their
+  path of today and checks that. A hidden section that is moved or renamed keeps its
+  history hidden; a page moved out of it is public with its history.
+- The setting follows moves and renames of the section, like pins. A deleted section ends
+  the path of its entries: they are judged by the settings as they were at the deletion,
+  including the `deleted` entry, until the feed forgets them (365 days). Above the deleted
+  section, the section that held it decides, wherever it is today. So a section created or
+  renamed later at the same path, with or without a setting, never changes the history of
+  the deleted one, and starts as everyone.
+- Unknown and deleted accounts in an audience are ignored; an audience with none left is
+  everyone. Disabled accounts stay in it.
+- Without authentication everyone is the same anonymous user, and nothing is hidden.
+- Pushes do not change: pins and own edits still push for pages in hidden sections, see
+  [push.md](push.md).
+
+The settings live in `activity.db` (table `feed_audiences`), keyed by section path.
+
+`GET /feed/audiences/`, every account:
+
+```json
+{
+  "audiences": [
+    { "sectionId": "…", "path": "MIC Orga/Markus", "everyone": false, "accountIds": [ "…" ] },
+    { "sectionId": "…", "path": "MIC Orga/Markus/Shared", "everyone": true, "accountIds": [] }
+  ],
+  "accounts": [ { "accountId": "…", "username": "markus", "displayName": "Markus", "color": "#1971c2", "avatar": null } ]
+}
+```
+
+`audiences` lists only the sections with a setting of their own, by path; clients compute
+the inheritance from the tree. The answer is normalized as the feed counts it: unknown and
+deleted accounts are left out of `accountIds`, and an audience with none left comes as
+`"everyone": true`. Disabled accounts stay in. `accounts` are the accounts an audience can have (active,
+not disabled or deleted, no kiosk accounts) in the shape of [authors](#authors), sorted by
+display name, for the picker of editors and admins. Readers get an empty list.
+
+`PUT /section/{id}/feed-audience/`, editors and admins:
+
+- `{"accountIds": ["…"]}`: only these accounts see the entries. Unknown and deleted ids are
+  dropped; none left answers 400 `bad-request`.
+- `{"everyone": true}`: everyone sees them, also under a section with an audience.
+- Both, or neither, answer 400 `bad-request`.
+
+`DELETE /section/{id}/feed-audience/` removes the section's own setting: it inherits again.
+
+Both answer the body of `GET /feed/audiences/`. Readers get 403 `forbidden`, an unknown
+section 404. After a change the events websocket sends `{"type": "feed-audiences-changed"}`
+to everyone, followed by `feed-changed`. Moves and deletes of sections with a setting send
+them too.
 
 ## Authors
 

@@ -84,6 +84,8 @@ type (
 	mcpFeedInput struct {
 		Limit  int    `json:"limit,omitempty" jsonschema:"maximum number of entries, 1 to 200, default 30"`
 		Before string `json:"before,omitempty" jsonschema:"cursor from the previous answer, for older entries"`
+		// IncludeHidden also lists the changes in sections whose feed audience leaves the person out
+		IncludeHidden bool `json:"includeHidden,omitempty" jsonschema:"also list changes in folders the person hid from their feed, marked (hidden folder)"`
 	}
 )
 
@@ -95,7 +97,8 @@ func (t *mcpTools) registerTreeTools(server *mcp.Server, readOnly *mcp.ToolAnnot
 		"to another page, a file or a section: the relative destination, escaped, as MkDocs resolves it. Use it " +
 		"instead of writing relative paths yourself."}, t.linkTo)
 	mcp.AddTool(server, &mcp.Tool{Name: "recent_changes", Annotations: readOnly, Description: "The change feed of the " +
-		"whole wiki, newest first: edits, created, moved and deleted pages and sections, with who and where."}, t.recentChanges)
+		"whole wiki, newest first: edits, created, moved and deleted pages and sections, with who and where. Like the " +
+		"person's feed it leaves out folders whose feed audience does not include them; includeHidden lists those too."}, t.recentChanges)
 	if t.rs.git != nil {
 		mcp.AddTool(server, &mcp.Tool{Name: "blame", Annotations: readOnly, Description: "Who last changed each line of " +
 			"a page, as blocks of lines with commit, time, author and agents; uncommitted lines as pending."}, t.blame)
@@ -517,7 +520,9 @@ func (t *mcpTools) recentChanges(_ context.Context, _ *mcp.CallToolRequest, in m
 	if limit <= 0 {
 		limit = mcpFeedDefaultLimit
 	}
-	feed, err := t.rs.feed(strings.TrimSpace(in.Before), min(limit, mcpFeedMaxLimit), activity.FeedFilter{})
+	var filter activity.FeedFilter
+	t.rs.feedAudienceFilter(&filter, t.caller.user, in.IncludeHidden)
+	feed, err := t.rs.feed(strings.TrimSpace(in.Before), min(limit, mcpFeedMaxLimit), filter)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -540,6 +545,9 @@ func (t *mcpTools) recentChanges(_ context.Context, _ *mcp.CallToolRequest, in m
 		}
 		if len(who) > 0 {
 			fmt.Fprintf(&b, " by %s", strings.Join(who, ", "))
+		}
+		if e.Hidden {
+			b.WriteString(" (hidden folder)")
 		}
 		if s := e.Summary; s != nil {
 			fmt.Fprintf(&b, ": +%d -%d lines", s.LinesAdded, s.LinesRemoved)
