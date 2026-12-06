@@ -92,14 +92,24 @@ func (s *Store) RemoveFeedAudience(sectionPath string) (bool, error) {
 
 // RecordSectionMove records the move of a section in the feed and moves the feed audiences of
 // the section and the sections below it, in one transaction, so the feed never sees one without
-// the other. It returns whether a setting moved. Unlike RecordItem it waits for the database.
+// the other. It returns whether a setting moved. Unlike RecordItem it waits for the database,
+// but it is written after the entries queued before, so the ids of the feed follow the order
+// of the calls: an entry of a page in the section, recorded just before the move, follows it.
 func (s *Store) RecordSectionMove(oldPath string, newPath string, author string) (bool, error) {
 	moved := false
-	id, err := s.recordItem(KindMoved, wiki.TypeSection, newPath, oldPath, author, s.now(), func(tx *sql.Tx, _ int64) error {
-		var err error
-		moved, err = moveFeedAudiences(tx, oldPath, newPath)
-		return err
+	at := s.now()
+	var id int64
+	var recordErr error
+	err := s.inOrder(func() {
+		id, recordErr = s.recordItem(KindMoved, wiki.TypeSection, newPath, oldPath, author, at, func(tx *sql.Tx, _ int64) error {
+			var err error
+			moved, err = moveFeedAudiences(tx, oldPath, newPath)
+			return err
+		})
 	})
+	if err == nil {
+		err = recordErr
+	}
 	if err != nil {
 		return false, err
 	}
@@ -150,20 +160,28 @@ func moveFeedAudiences(tx *sql.Tx, oldPath string, newPath string) (bool, error)
 // RecordSectionDelete records the deletion of a section in the feed and keeps the feed
 // audiences of the section and the sections below it for the entries up to then, with the time
 // of the deleted entry. A new section at the same path starts without a setting. It returns
-// whether a setting was there. Unlike RecordItem it waits for the database.
+// whether a setting was there. Like RecordSectionMove it waits for the database, after the
+// entries queued before.
 func (s *Store) RecordSectionDelete(sectionPath string, author string) (bool, error) {
 	had := false
 	at := s.now()
-	id, err := s.recordItem(KindDeleted, wiki.TypeSection, sectionPath, "", author, at, func(tx *sql.Tx, _ int64) error {
-		res, err := tx.Exec(`UPDATE feed_audiences SET deleted_at = ? WHERE deleted_at = 0 AND (path = ? OR (path >= ? AND path < ?))`,
-			at.UnixMilli(), sectionPath, sectionPath+"/", sectionPath+"0")
-		if err != nil {
+	var id int64
+	var recordErr error
+	err := s.inOrder(func() {
+		id, recordErr = s.recordItem(KindDeleted, wiki.TypeSection, sectionPath, "", author, at, func(tx *sql.Tx, _ int64) error {
+			res, err := tx.Exec(`UPDATE feed_audiences SET deleted_at = ? WHERE deleted_at = 0 AND (path = ? OR (path >= ? AND path < ?))`,
+				at.UnixMilli(), sectionPath, sectionPath+"/", sectionPath+"0")
+			if err != nil {
+				return err
+			}
+			n, err := res.RowsAffected()
+			had = n > 0
 			return err
-		}
-		n, err := res.RowsAffected()
-		had = n > 0
-		return err
+		})
 	})
+	if err == nil {
+		err = recordErr
+	}
 	if err != nil {
 		return false, err
 	}

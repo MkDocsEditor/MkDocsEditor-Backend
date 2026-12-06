@@ -224,3 +224,25 @@ func TestFeedAudienceReusedPaths(t *testing.T) {
 		}
 	})
 }
+
+// A section move is written after the entries queued before it, so an entry of a page in the
+// section from the same millisecond follows the move
+func TestFeedAudienceMoveAfterQueuedEntries(t *testing.T) {
+	s, _ := newStore(t)
+	setAudience(t, s, "A", false, "markus")
+	release := make(chan struct{})
+	s.enqueue(func() { <-release })
+	s.RecordItem(KindCreated, "document", "A/new.md", "", "markus")
+	done := make(chan error)
+	go func() {
+		_, err := s.RecordSectionMove("A", "B", "markus")
+		done <- err
+	}()
+	close(release)
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if got := audienceFeed(t, s, "anna", true); got != "~A/new.md ~B" {
+		t.Errorf("anna: %q", got)
+	}
+}
