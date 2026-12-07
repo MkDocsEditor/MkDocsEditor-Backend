@@ -3527,9 +3527,10 @@ paths:
       summary: "Set who sees the feed entries of a section"
       description: |
         Editors and admins; readers get 403. `{"everyone": true}` opens the section up again
-        under a section with an audience, `{"accountIds": [...]}` (at least one) limits it to
-        these accounts. Unknown and deleted account ids are dropped; none left is a 400.
-        Sends `feed-audiences-changed` to everyone.
+        under a section with an audience, `{"accountIds": [...]}` limits it to these accounts,
+        `{"accountIds": []}` hides it from every account (nobody). Unknown and deleted account
+        ids are dropped; if none of the given ids is left, the answer is 400. Sends
+        `feed-audiences-changed` to everyone.
       operationId: putFeedAudience
       tags: [ Dashboard ]
       requestBody:
@@ -4098,15 +4099,62 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
 
+  /document/{documentId}/feed-audience/:
+    parameters:
+      - $ref: "#/components/parameters/documentId"
+    put:
+      summary: "Set who sees the feed entries of a document"
+      description: |
+        Like the feed audience of a section, for one document: its own setting wins over those
+        of the sections above it, `{"everyone": true}` opens it up under a section with an
+        audience, `{"accountIds": []}` hides it from every account (nobody). Editors and
+        admins; readers get 403. Unknown and deleted account ids are dropped; if none of the
+        given ids is left, the answer is 400. Sends `feed-audiences-changed` to everyone.
+        `features` of `GET /server-info/` contains `feed-audience-documents`.
+      operationId: putDocumentFeedAudience
+      tags: [ Dashboard ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/FeedAudienceRequest"
+      responses:
+        "200":
+          $ref: "#/components/responses/FeedAudiences"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+    delete:
+      summary: "Remove the feed audience of a document"
+      description: "Editors and admins. The document inherits the audience of its section again."
+      operationId: deleteDocumentFeedAudience
+      tags: [ Dashboard ]
+      responses:
+        "200":
+          $ref: "#/components/responses/FeedAudiences"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+
   /feed/audiences/:
     get:
-      summary: "Who sees the feed entries of which sections"
+      summary: "Who sees the feed entries of which sections and documents"
       description: |
-        The sections with a feed audience of their own; subsections inherit it, the nearest
-        setting wins. Not access control: the pages stay readable for everyone, only feed
+        The sections and documents with a feed audience of their own; subsections and documents
+        inherit it, the nearest setting wins, a document's own first. Not access control: the pages stay readable for everyone, only feed
         entries are left out (docs/dashboard.md). Every account. `accounts` lists the accounts
         an audience can have, for editors and admins; readers get an empty list.
-        `features` of `GET /server-info/` contains `feed-audience`.
+        `features` of `GET /server-info/` contains `feed-audience`, and
+        `feed-audience-documents` with `documents`.
       operationId: getFeedAudiences
       tags: [ Dashboard ]
       responses:
@@ -6492,19 +6540,41 @@ components:
           description: "Everyone sees the entries, also under a section with an audience"
         accountIds:
           type: array
-          description: "Without everyone: only these accounts see the entries"
+          description: "Without everyone: only these accounts see the entries; empty: nobody does"
+          items:
+            type: string
+
+    DocumentFeedAudience:
+      type: object
+      required: [ documentId, path, everyone, accountIds ]
+      properties:
+        documentId:
+          type: string
+        path:
+          type: string
+        everyone:
+          type: boolean
+          description: "Everyone sees the entries, also under a section with an audience"
+        accountIds:
+          type: array
+          description: "Without everyone: only these accounts see the entries; empty: nobody does"
           items:
             type: string
 
     FeedAudiences:
       type: object
-      required: [ audiences, accounts ]
+      required: [ audiences, documents, accounts ]
       properties:
         audiences:
           type: array
           description: "The sections with a setting of their own, by path"
           items:
             $ref: "#/components/schemas/FeedAudience"
+        documents:
+          type: array
+          description: "The documents with a setting of their own, by path (`feed-audience-documents`)"
+          items:
+            $ref: "#/components/schemas/DocumentFeedAudience"
         accounts:
           type: array
           description: "Active accounts an audience can have, for editors and admins; empty for readers"
@@ -6513,6 +6583,7 @@ components:
 
     FeedAudienceRequest:
       type: object
+      description: "`{\"everyone\": true}`, or `accountIds`: the accounts, `[]` for nobody. DELETE inherits again."
       properties:
         everyone:
           type: boolean

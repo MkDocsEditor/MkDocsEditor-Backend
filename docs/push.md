@@ -104,7 +104,7 @@ A push belongs to a feed entry. An account gets the push of an `edited`, `moved`
 
 `created` entries and sections are never pushed. Disabled and deleted accounts get nothing.
 
-The [feed audience](dashboard.md#feed-audience) of a section does not change this: pins and
+The [feed audience](dashboard.md#feed-audience) of a section or document does not change this: pins and
 own edits still push for pages in a section whose feed leaves the account out.
 
 The push of an entry goes out 1 minute after its last change. While an editing session

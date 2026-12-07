@@ -431,11 +431,7 @@ func (rs *RestService) itemDeletedBy(accountID string, itemType string, absPath 
 	if rel == "" || itemType == wiki.TypeResource {
 		return
 	}
-	if itemType == wiki.TypeSection {
-		rs.recordSectionDelete(rel, accountID)
-	} else {
-		rs.sync.Activity().RecordItem(activity.KindDeleted, itemType, rel, "", accountID)
-	}
+	rs.recordItemDelete(itemType, rel, accountID)
 	if err := rs.sync.Activity().DeleteSeen(rel); err != nil {
 		log.Printf("Unable to forget what was seen of %s: %v", rel, err)
 	}
@@ -455,11 +451,7 @@ func (rs *RestService) itemMoved(m *collab.CompletedMove) {
 	if m.User != nil {
 		author = m.User.ID
 	}
-	if m.ItemType == wiki.TypeSection {
-		rs.recordSectionMove(m.OldRel, m.NewRel, author)
-	} else {
-		rs.sync.Activity().RecordItem(activity.KindMoved, m.ItemType, m.NewRel, m.OldRel, author)
-	}
+	rs.recordItemMove(m.ItemType, m.OldRel, m.NewRel, author)
 	if err := rs.sync.Activity().MoveSeen(m.OldRel, m.NewRel); err != nil {
 		log.Printf("Unable to move what was seen of %s: %v", m.OldRel, err)
 	}

@@ -378,3 +378,52 @@ func TestRangesMigration(t *testing.T) {
 		t.Errorf("new entry = %+v", e.Summary)
 	}
 }
+
+// The feed audiences of a database from before documents had them stay those of sections
+func TestFeedAudienceDocumentsMigration(t *testing.T) {
+	dir := t.TempDir()
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(dir, DatabaseFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range migrations[:8] {
+		if _, err = db.Exec(m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deletedAt := time.Now().Add(-time.Hour).UnixMilli()
+	if _, err = db.Exec(`PRAGMA user_version = 8;
+		INSERT INTO feed_audiences (path, everyone, account_ids, deleted_at) VALUES ('Private', 0, '["markus"]', 0), ('Open', 1, '[]', 0), ('Private', 0, '["anna"]', ?)`,
+		deletedAt); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = s.Close() }()
+	all, err := s.allFeedAudiences()
+	if err != nil || len(all) != 3 {
+		t.Fatalf("all = %+v, %v", all, err)
+	}
+	for _, a := range all {
+		if a.ItemType != "section" {
+			t.Errorf("migrated %+v", a)
+		}
+	}
+	if !all[2].DeletedAt.Equal(time.UnixMilli(deletedAt).UTC()) || all[2].AccountIDs[0] != "anna" {
+		t.Errorf("tombstone %+v", all[2])
+	}
+	// the live setting is updated in place; a document at the same path is another one
+	if changed, err := s.SetFeedAudience("Private", true, nil); err != nil || !changed {
+		t.Fatalf("upsert: %v %v", changed, err)
+	}
+	if changed, err := s.SetItemFeedAudience("document", "Private", false, []string{"markus"}); err != nil || !changed {
+		t.Fatalf("document: %v %v", changed, err)
+	}
+	live, err := s.FeedAudiences()
+	if err != nil || len(live) != 3 || live[1].ItemType != "document" || live[2].Path != "Private" || !live[2].Everyone {
+		t.Errorf("live = %+v, %v", live, err)
+	}
+}
