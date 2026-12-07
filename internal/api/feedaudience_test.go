@@ -255,4 +255,21 @@ func TestFeedAudienceDocuments(t *testing.T) {
 	if got := e.feedPaths("bob", "?hidden=include"); !strings.Contains(got, "~created team/notes.md") || !strings.HasSuffix(got, "~moved crate, deleted crate/item.md, ~created crate/item.md") {
 		t.Errorf("bob with nobody and hidden=include: %s", got)
 	}
+
+	// a page whose accounts are all deleted reads as everyone, and its entries show
+	if _, err := e.ss.Activity().SetItemFeedAudience(wiki.TypeDocument, "team/plan.md", false, []string{"gone"}); err != nil {
+		t.Fatal(err)
+	}
+	got = e.feedAudiences(http.MethodGet, "/feed/audiences/", "carol", "", http.StatusOK)
+	if len(got.Documents) != 3 || got.Documents[2].Path != "team/plan.md" || !got.Documents[2].Everyone || len(got.Documents[2].AccountIDs) != 0 {
+		t.Errorf("all accounts gone: %+v", got.Documents)
+	}
+	if got := e.feedPaths("carol", ""); !strings.Contains(got, "created team/plan.md") {
+		t.Errorf("carol with the accounts gone: %s", got)
+	}
+	// everyone with an empty list is everyone
+	got = e.feedAudiences(http.MethodPut, "/document/"+e.docID("team/notes.md")+"/feed-audience/", "bob", `{"everyone":true,"accountIds":[]}`, http.StatusOK)
+	if got.Documents[1].Path != "team/notes.md" || !got.Documents[1].Everyone {
+		t.Errorf("everyone with []: %+v", got.Documents)
+	}
 }

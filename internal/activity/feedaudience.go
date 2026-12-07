@@ -118,6 +118,12 @@ func (s *Store) RecordSectionMove(oldPath string, newPath string, author string)
 // feed follow the order of the calls: an entry of a page in the section, recorded just before
 // the move, follows it.
 func (s *Store) RecordItemMove(itemType string, oldPath string, newPath string, author string) (bool, error) {
+	if quick, err := s.withoutSetting(itemType, oldPath); quick || err != nil {
+		if quick {
+			s.RecordItem(KindMoved, itemType, newPath, oldPath, author)
+		}
+		return false, err
+	}
 	moved := false
 	at := s.now()
 	var id int64
@@ -137,6 +143,26 @@ func (s *Store) RecordItemMove(itemType string, oldPath string, newPath string, 
 	}
 	s.feedChanged(id)
 	return moved, nil
+}
+
+// withoutSetting reports whether a move or deletion of a document or resource has no setting to
+// take along, so its entry can go through the queue like any other, without waiting for the
+// database: a move costs a transaction and an fsync less, which counts in batches of moves.
+// Sections always wait. The settings of documents change only under the lock the moves and
+// deletes of the API hold, so the answer stays true until the entry is queued, and the queue
+// keeps the order.
+func (s *Store) withoutSetting(itemType string, itemPath string) (bool, error) {
+	switch itemType {
+	case wiki.TypeSection:
+		return false, nil
+	case wiki.TypeDocument:
+		var n int
+		err := s.db.QueryRow(`SELECT count(*) FROM feed_audiences WHERE item_type = ? AND path = ? AND deleted_at = 0`, itemType, itemPath).Scan(&n)
+		return err == nil && n == 0, err
+	default:
+		// resources never have a setting
+		return true, nil
+	}
 }
 
 // itemRows is the condition for the settings of an item and, for a section, of the items below
@@ -197,6 +223,12 @@ func (s *Store) RecordSectionDelete(sectionPath string, author string) (bool, er
 // returns whether a setting was there. Like RecordItemMove it waits for the database, after the
 // entries queued before.
 func (s *Store) RecordItemDelete(itemType string, itemPath string, author string) (bool, error) {
+	if quick, err := s.withoutSetting(itemType, itemPath); quick || err != nil {
+		if quick {
+			s.RecordItem(KindDeleted, itemType, itemPath, "", author)
+		}
+		return false, err
+	}
 	had := false
 	at := s.now()
 	var id int64
