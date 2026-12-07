@@ -8,11 +8,16 @@ import (
 
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/activity"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/auth"
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
 	"github.com/labstack/echo/v5"
 )
 
-// FeatureFeedAudience means sections can have a feed audience, see docs/dashboard.md
-const FeatureFeedAudience = "feed-audience"
+const (
+	// FeatureFeedAudience means sections can have a feed audience, see docs/dashboard.md
+	FeatureFeedAudience = "feed-audience"
+	// FeatureFeedAudienceDocuments means documents can have a feed audience of their own too
+	FeatureFeedAudienceDocuments = "feed-audience-documents"
+)
 
 type (
 	// FeedAudienceResponse is the feed audience of a section
@@ -23,16 +28,26 @@ type (
 		AccountIDs []string `json:"accountIds"`
 	}
 
+	// DocumentFeedAudienceResponse is the feed audience of a document
+	DocumentFeedAudienceResponse struct {
+		DocumentID string   `json:"documentId"`
+		Path       string   `json:"path"`
+		Everyone   bool     `json:"everyone"`
+		AccountIDs []string `json:"accountIds"`
+	}
+
 	// FeedAudiencesResponse is the answer of GET /feed/audiences/ and of the changes
 	FeedAudiencesResponse struct {
 		// Audiences are the sections with a setting of their own
 		Audiences []FeedAudienceResponse `json:"audiences"`
+		// Documents are the documents with a setting of their own
+		Documents []DocumentFeedAudienceResponse `json:"documents"`
 		// Accounts are those an audience can have, for editors and admins; empty for readers
 		Accounts []Author `json:"accounts"`
 	}
 
-	// FeedAudienceRequest is the body of PUT /section/{id}/feed-audience/: everyone, or at
-	// least one account
+	// FeedAudienceRequest is the body of PUT /section/{id}/feed-audience/ and
+	// /document/{id}/feed-audience/: everyone, or the accounts, an empty list for nobody
 	FeedAudienceRequest struct {
 		Everyone   bool     `json:"everyone"`
 		AccountIDs []string `json:"accountIds"`
@@ -53,25 +68,38 @@ func (rs *RestService) getFeedAudiences(c *echo.Context) error {
 		return rs.ReturnError(c, err)
 	}
 	sections := map[string]string{}
+	documents := map[string]string{}
 	for s := range rs.treeManager.Root().Walk() {
 		sections[s.RelPath] = s.ID
+		for _, d := range s.Documents {
+			documents[d.RelPath] = d.ID
+		}
 	}
-	out := FeedAudiencesResponse{Audiences: []FeedAudienceResponse{}, Accounts: []Author{}}
+	out := FeedAudiencesResponse{Audiences: []FeedAudienceResponse{}, Documents: []DocumentFeedAudienceResponse{}, Accounts: []Author{}}
 	for _, a := range audiences {
-		id, ok := sections[a.Path]
+		byPath := sections
+		if a.ItemType == wiki.TypeDocument {
+			byPath = documents
+		}
+		id, ok := byPath[a.Path]
 		if !ok {
-			// the section went away outside the app
+			// the item went away outside the app
 			continue
 		}
-		r := FeedAudienceResponse{SectionID: id, Path: a.Path, Everyone: a.Everyone, AccountIDs: []string{}}
+		accountIDs := []string{}
 		for _, accountID := range a.AccountIDs {
 			if rs.feedAudienceAccount(accountID) {
-				r.AccountIDs = append(r.AccountIDs, accountID)
+				accountIDs = append(accountIDs, accountID)
 			}
 		}
-		// as the feed counts it: without anyone left it is everyone
-		r.Everyone = r.Everyone || len(r.AccountIDs) == 0
-		out.Audiences = append(out.Audiences, r)
+		// as the feed counts it: an empty list is nobody, but a list without anyone left is
+		// everyone
+		everyone := a.Everyone || (len(a.AccountIDs) > 0 && len(accountIDs) == 0)
+		if a.ItemType == wiki.TypeDocument {
+			out.Documents = append(out.Documents, DocumentFeedAudienceResponse{DocumentID: id, Path: a.Path, Everyone: everyone, AccountIDs: accountIDs})
+		} else {
+			out.Audiences = append(out.Audiences, FeedAudienceResponse{SectionID: id, Path: a.Path, Everyone: everyone, AccountIDs: accountIDs})
+		}
 	}
 	if UserFromContext(c).CanWrite() {
 		for _, u := range rs.authenticator.Users() {
@@ -87,17 +115,18 @@ func (rs *RestService) getFeedAudiences(c *echo.Context) error {
 }
 
 // changeFeedAudience answers PUT (set) and DELETE (inherit again) of /section/{id}/feed-audience/
-func (rs *RestService) changeFeedAudience(set bool) echo.HandlerFunc {
+// and /document/{id}/feed-audience/
+func (rs *RestService) changeFeedAudience(itemType string, set bool) echo.HandlerFunc {
 	return func(c *echo.Context) error {
 		if !UserFromContext(c).CanWrite() {
-			return apiError(c, http.StatusForbidden, CodeForbidden, "only editors and admins may change who sees the feed of a section", nil)
+			return apiError(c, http.StatusForbidden, CodeForbidden, "only editors and admins may change who sees the feed of a "+itemType, nil)
 		}
-		// a move or delete of the section must not run between finding its path and the write
+		// a move or delete of the item must not run between finding its path and the write
 		rs.sectionTreeMu.Lock()
 		defer rs.sectionTreeMu.Unlock()
 		id := c.Param(urlParamID)
-		section := rs.treeManager.GetSection(id)
-		if section == nil {
+		rel := rs.feedAudiencePath(itemType, id)
+		if rel == "" {
 			return rs.ReturnNotFound(c, id)
 		}
 		store := rs.sync.Activity()
@@ -112,12 +141,15 @@ func (rs *RestService) changeFeedAudience(set bool) echo.HandlerFunc {
 			switch {
 			case r.Everyone && len(r.AccountIDs) > 0:
 				return apiError(c, http.StatusBadRequest, CodeBadRequest, "either everyone or accountIds", nil)
-			case !r.Everyone && len(ids) == 0:
-				return apiError(c, http.StatusBadRequest, CodeBadRequest, "accountIds needs at least one account; everyone: true opens the section up, DELETE inherits again", nil)
+			case !r.Everyone && r.AccountIDs == nil:
+				return apiError(c, http.StatusBadRequest, CodeBadRequest, "the body must be {\"everyone\": true} or {\"accountIds\": [\"…\"]}, [] for nobody; DELETE inherits again", nil)
+			case len(r.AccountIDs) > 0 && len(ids) == 0:
+				// unknown accounts would otherwise turn into nobody
+				return apiError(c, http.StatusBadRequest, CodeBadRequest, "none of the accountIds is an account", nil)
 			}
-			changed, err = store.SetFeedAudience(section.RelPath, r.Everyone, ids)
+			changed, err = store.SetItemFeedAudience(itemType, rel, r.Everyone, ids)
 		} else {
-			changed, err = store.RemoveFeedAudience(section.RelPath)
+			changed, err = store.RemoveItemFeedAudience(itemType, rel)
 		}
 		if err != nil {
 			return rs.ReturnError(c, err)
@@ -129,10 +161,24 @@ func (rs *RestService) changeFeedAudience(set bool) echo.HandlerFunc {
 	}
 }
 
-// recordSectionMove records the move of a section in the feed and moves its feed audiences, in
-// one transaction
-func (rs *RestService) recordSectionMove(oldRel string, newRel string, author string) {
-	moved, err := rs.sync.Activity().RecordSectionMove(oldRel, newRel, author)
+// feedAudiencePath returns the path of the section or document with the id, "" if there is none
+func (rs *RestService) feedAudiencePath(itemType string, id string) string {
+	if itemType == wiki.TypeDocument {
+		if d := rs.treeManager.GetDocument(id); d != nil {
+			return d.RelPath
+		}
+		return ""
+	}
+	if s := rs.treeManager.GetSection(id); s != nil {
+		return s.RelPath
+	}
+	return ""
+}
+
+// recordItemMove records the move of a section or document in the feed and moves its feed
+// audiences, in one transaction
+func (rs *RestService) recordItemMove(itemType string, oldRel string, newRel string, author string) {
+	moved, err := rs.sync.Activity().RecordItemMove(itemType, oldRel, newRel, author)
 	if err != nil {
 		log.Printf("Unable to record the move of %s in the feed: %v", oldRel, err)
 	}
@@ -141,10 +187,10 @@ func (rs *RestService) recordSectionMove(oldRel string, newRel string, author st
 	}
 }
 
-// recordSectionDelete records the deletion of a section in the feed and keeps its feed audiences
-// for its older entries, in one transaction
-func (rs *RestService) recordSectionDelete(rel string, author string) {
-	had, err := rs.sync.Activity().RecordSectionDelete(rel, author)
+// recordItemDelete records the deletion of a section or document in the feed and keeps its feed
+// audiences for its older entries, in one transaction
+func (rs *RestService) recordItemDelete(itemType string, rel string, author string) {
+	had, err := rs.sync.Activity().RecordItemDelete(itemType, rel, author)
 	if err != nil {
 		log.Printf("Unable to record the deletion of %s in the feed: %v", rel, err)
 	}

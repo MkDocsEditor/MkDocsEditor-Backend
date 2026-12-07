@@ -84,8 +84,8 @@ type (
 	mcpFeedInput struct {
 		Limit  int    `json:"limit,omitempty" jsonschema:"maximum number of entries, 1 to 200, default 30"`
 		Before string `json:"before,omitempty" jsonschema:"cursor from the previous answer, for older entries"`
-		// IncludeHidden also lists the changes in sections whose feed audience leaves the person out
-		IncludeHidden bool `json:"includeHidden,omitempty" jsonschema:"also list changes in folders the person hid from their feed, marked (hidden folder)"`
+		// IncludeHidden also lists the changes in sections and documents whose feed audience leaves the person out
+		IncludeHidden bool `json:"includeHidden,omitempty" jsonschema:"also list changes in folders and pages the person hid from their feed, marked (hidden from feed)"`
 	}
 )
 
@@ -98,7 +98,7 @@ func (t *mcpTools) registerTreeTools(server *mcp.Server, readOnly *mcp.ToolAnnot
 		"instead of writing relative paths yourself."}, t.linkTo)
 	mcp.AddTool(server, &mcp.Tool{Name: "recent_changes", Annotations: readOnly, Description: "The change feed of the " +
 		"whole wiki, newest first: edits, created, moved and deleted pages and sections, with who and where. Like the " +
-		"person's feed it leaves out folders whose feed audience does not include them; includeHidden lists those too."}, t.recentChanges)
+		"person's feed it leaves out folders and pages whose feed audience does not include them; includeHidden lists those too."}, t.recentChanges)
 	if t.rs.git != nil {
 		mcp.AddTool(server, &mcp.Tool{Name: "blame", Annotations: readOnly, Description: "Who last changed each line of " +
 			"a page, as blocks of lines with commit, time, author and agents; uncommitted lines as pending."}, t.blame)
@@ -547,7 +547,7 @@ func (t *mcpTools) recentChanges(_ context.Context, _ *mcp.CallToolRequest, in m
 			fmt.Fprintf(&b, " by %s", strings.Join(who, ", "))
 		}
 		if e.Hidden {
-			b.WriteString(" (hidden folder)")
+			b.WriteString(" (hidden from feed)")
 		}
 		if s := e.Summary; s != nil {
 			fmt.Fprintf(&b, ": +%d -%d lines", s.LinesAdded, s.LinesRemoved)

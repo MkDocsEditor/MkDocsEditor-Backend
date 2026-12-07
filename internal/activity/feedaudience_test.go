@@ -28,17 +28,17 @@ func audienceFeed(t *testing.T, s *Store, viewer string, include bool) string {
 	return strings.Join(out, " ")
 }
 
-// record adds an entry a second after the one before. Sections move and are deleted with their
-// settings, as the API does it.
+// record adds an entry a second after the one before. Sections and documents move and are
+// deleted with their settings, as the API does it.
 func record(s *Store, c *clock, kind string, itemType string, path string, oldPath string) {
 	c.advance(time.Second)
 	switch {
-	case itemType == "section" && kind == KindMoved:
-		if _, err := s.RecordSectionMove(oldPath, path, "markus"); err != nil {
+	case itemType != "resource" && kind == KindMoved:
+		if _, err := s.RecordItemMove(itemType, oldPath, path, "markus"); err != nil {
 			panic(err)
 		}
-	case itemType == "section" && kind == KindDeleted:
-		if _, err := s.RecordSectionDelete(path, "markus"); err != nil {
+	case itemType != "resource" && kind == KindDeleted:
+		if _, err := s.RecordItemDelete(itemType, path, "markus"); err != nil {
 			panic(err)
 		}
 	default:
@@ -244,5 +244,88 @@ func TestFeedAudienceMoveAfterQueuedEntries(t *testing.T) {
 	}
 	if got := audienceFeed(t, s, "anna", true); got != "~A/new.md ~B" {
 		t.Errorf("anna: %q", got)
+	}
+}
+
+func setDocumentAudience(t *testing.T, s *Store, path string, everyone bool, ids ...string) {
+	t.Helper()
+	if _, err := s.SetItemFeedAudience("document", path, everyone, ids); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestFeedAudienceDocuments(t *testing.T) {
+	s, c := newStore(t)
+	record(s, c, KindCreated, "document", "Orga/plan.md", "")
+	record(s, c, KindCreated, "document", "Orga/notes.md", "")
+	record(s, c, KindCreated, "document", "Public/secret.md", "")
+	record(s, c, KindCreated, "document", "Public/open.md", "")
+	setAudience(t, s, "Orga", false, "markus")
+	// the page's own setting wins over its section's, both ways
+	setDocumentAudience(t, s, "Orga/plan.md", true)
+	setDocumentAudience(t, s, "Public/secret.md", false, "markus")
+	// a section at the same path as a page is another item
+	setAudience(t, s, "Public/open.md", false, "markus")
+
+	if got := audienceFeed(t, s, "anna", false); got != "Orga/plan.md Public/open.md" {
+		t.Errorf("anna sees %q", got)
+	}
+	if got := audienceFeed(t, s, "markus", false); got != "Orga/plan.md Orga/notes.md Public/secret.md Public/open.md" {
+		t.Errorf("markus sees %q", got)
+	}
+
+	// removed: the page inherits its section's again
+	if removed, err := s.RemoveItemFeedAudience("document", "Orga/plan.md"); err != nil || !removed {
+		t.Fatalf("remove: %v %v", removed, err)
+	}
+	if got := audienceFeed(t, s, "anna", false); got != "Public/open.md" {
+		t.Errorf("anna after the removal: %q", got)
+	}
+
+	// a rename and a move of its section carry the setting: the history stays hidden, and so do
+	// the moves, hidden at both places
+	record(s, c, KindMoved, "document", "Public/hidden.md", "Public/secret.md")
+	edit(s, c, "Public/hidden.md", "a")
+	record(s, c, KindMoved, "section", "Archive", "Public")
+	edit(s, c, "Archive/hidden.md", "b")
+	if got := audienceFeed(t, s, "anna", true); got != "~Orga/plan.md ~Orga/notes.md ~Public/secret.md Public/open.md ~Public/hidden.md ~Public/hidden.md Archive ~Archive/hidden.md" {
+		t.Errorf("anna after the moves: %q", got)
+	}
+	audiences, err := s.FeedAudiences()
+	if err != nil || len(audiences) != 3 || audiences[0].ItemType != "document" || audiences[0].Path != "Archive/hidden.md" {
+		t.Errorf("audiences = %+v, %v", audiences, err)
+	}
+
+	// deleting the page ends its setting; a new page at the same path starts as everyone
+	record(s, c, KindDeleted, "document", "Archive/hidden.md", "")
+	record(s, c, KindCreated, "document", "Archive/hidden.md", "")
+	edit(s, c, "Archive/hidden.md", "c")
+	if got := audienceFeed(t, s, "anna", false); got != "Public/open.md Archive Archive/hidden.md Archive/hidden.md" {
+		t.Errorf("anna after the deletion: %q", got)
+	}
+	if audiences, _ = s.FeedAudiences(); len(audiences) != 2 {
+		t.Errorf("audiences after the deletion = %+v", audiences)
+	}
+
+	// deleting a section ends the settings of its pages too
+	record(s, c, KindCreated, "document", "Gone/page.md", "")
+	setDocumentAudience(t, s, "Gone/page.md", false, "markus")
+	record(s, c, KindDeleted, "section", "Gone", "")
+	record(s, c, KindCreated, "document", "Gone/page.md", "")
+	if got := audienceFeed(t, s, "anna", true); !strings.HasSuffix(got, " ~Gone/page.md Gone Gone/page.md") {
+		t.Errorf("anna after the section deletion: %q", got)
+	}
+	if audiences, _ = s.FeedAudiences(); len(audiences) != 2 {
+		t.Errorf("audiences after the section deletion = %+v", audiences)
+	}
+
+	// nobody: an empty list hides from every account
+	record(s, c, KindCreated, "document", "Drafts/a.md", "")
+	setAudience(t, s, "Drafts", false)
+	if got := audienceFeed(t, s, "markus", true); !strings.HasSuffix(got, " ~Drafts/a.md") {
+		t.Errorf("markus with nobody: %q", got)
+	}
+	if audiences, _ = s.FeedAudiences(); len(audiences) != 3 || audiences[1].Path != "Drafts" || audiences[1].AccountIDs == nil || len(audiences[1].AccountIDs) != 0 {
+		t.Errorf("audiences with nobody = %+v", audiences)
 	}
 }

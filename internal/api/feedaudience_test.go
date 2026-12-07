@@ -70,7 +70,7 @@ func TestFeedAudience(t *testing.T) {
 	if got := e.feedAudiences(http.MethodGet, "/feed/audiences/", "carol", "", http.StatusOK); len(got.Audiences) != 0 || got.Accounts == nil || len(got.Accounts) != 0 {
 		t.Errorf("carol: %+v", got)
 	}
-	for _, body := range []string{`{}`, `{"accountIds":[]}`, `{"accountIds":["nobody"]}`, `{"everyone":true,"accountIds":["` + bob + `"]}`, `x`} {
+	for _, body := range []string{`{}`, `{"accountIds":["nobody"]}`, `{"everyone":true,"accountIds":["` + bob + `"]}`, `x`} {
 		e.feedAudiences(http.MethodPut, "/section/"+private+"/feed-audience/", "bob", body, http.StatusBadRequest)
 	}
 	e.feedAudiences(http.MethodPut, "/section/nope/feed-audience/", "bob", `{"everyone":true}`, http.StatusNotFound)
@@ -162,11 +162,97 @@ func TestFeedAudience(t *testing.T) {
 
 	// MCP: the agent of carol sees her feed
 	s := e.mcpSession(e.appToken("carol", "claude", auth.ScopeRead))
-	if out, failed := callTool(t, s, "recent_changes", map[string]any{}); failed || strings.Contains(out, "mine/shared") || strings.Contains(out, "hidden folder") {
+	if out, failed := callTool(t, s, "recent_changes", map[string]any{}); failed || strings.Contains(out, "mine/shared") || strings.Contains(out, "hidden from feed") {
 		t.Errorf("recent_changes = %s", out)
 	}
 	if out, failed := callTool(t, s, "recent_changes", map[string]any{"includeHidden": true}); failed ||
-		!strings.Contains(out, "created section private/shared by bob (hidden folder)") || !strings.Contains(out, "deleted section mine by bob (hidden folder)") {
+		!strings.Contains(out, "created section private/shared by bob (hidden from feed)") || !strings.Contains(out, "deleted section mine by bob (hidden from feed)") {
 		t.Errorf("recent_changes with includeHidden = %s", out)
+	}
+}
+
+func TestFeedAudienceDocuments(t *testing.T) {
+	e := newSyncEnv(t)
+	bob := e.authn.UserByUsername("bob").ID
+	carolEvents := dialEvents(t, e, "carol", false)
+
+	e.mustCreate("section", "root", "team")
+	team := e.docID("team")
+	e.mustCreate("document", team, "plan")
+	e.mustCreate("document", team, "notes")
+	e.mustCreate("document", "root", "open")
+	e.mustCreate("section", "root", "box")
+	e.mustCreate("document", e.docID("box"), "item")
+	plan := e.docID("team/plan.md")
+
+	// the rules of the section endpoints
+	e.feedAudiences(http.MethodPut, "/document/"+plan+"/feed-audience/", "carol", `{"everyone":true}`, http.StatusForbidden)
+	e.feedAudiences(http.MethodPut, "/document/"+plan+"/feed-audience/", "bob", `{"accountIds":["nobody"]}`, http.StatusBadRequest)
+	e.feedAudiences(http.MethodPut, "/document/nope/feed-audience/", "bob", `{"everyone":true}`, http.StatusNotFound)
+	// a section id is no document id
+	e.feedAudiences(http.MethodPut, "/document/"+team+"/feed-audience/", "bob", `{"everyone":true}`, http.StatusNotFound)
+
+	// a page's own setting wins over its section's, both ways
+	e.feedAudiences(http.MethodPut, "/section/"+team+"/feed-audience/", "bob", `{"accountIds":["`+bob+`"]}`, http.StatusOK)
+	e.feedAudiences(http.MethodPut, "/document/"+plan+"/feed-audience/", "bob", `{"everyone":true}`, http.StatusOK)
+	e.feedAudiences(http.MethodPut, "/document/"+e.docID("open.md")+"/feed-audience/", "bob", `{"accountIds":["`+bob+`"]}`, http.StatusOK)
+	got := e.feedAudiences(http.MethodPut, "/document/"+e.docID("box/item.md")+"/feed-audience/", "bob", `{"accountIds":["`+bob+`","nobody"]}`, http.StatusOK)
+	if len(got.Audiences) != 1 || got.Audiences[0].Path != "team" || len(got.Documents) != 3 ||
+		got.Documents[0].Path != "box/item.md" || got.Documents[0].DocumentID != e.docID("box/item.md") || strings.Join(got.Documents[0].AccountIDs, ",") != bob ||
+		got.Documents[1].Path != "open.md" || got.Documents[2].Path != "team/plan.md" || !got.Documents[2].Everyone {
+		t.Fatalf("after the PUTs: %+v", got)
+	}
+	eventually(t, "feed-audiences-changed", func() bool { return carolEvents.count(collab.MsgFeedAudiencesChanged) == 4 })
+	if got := e.feedPaths("carol", "?hidden=include"); got != "~created team, created team/plan.md, ~created team/notes.md, ~created open.md, created box, ~created box/item.md" {
+		t.Errorf("carol sees %s", got)
+	}
+
+	// DELETE: the page inherits its section's setting again
+	e.feedAudiences(http.MethodDelete, "/document/"+plan+"/feed-audience/", "bob", "", http.StatusOK)
+	if got := e.feedPaths("carol", ""); got != "created box" {
+		t.Errorf("carol after the DELETE: %s", got)
+	}
+
+	// a rename of the page and a move of its section carry the setting
+	e.postMove("bob", collab.MoveRequest{Type: wiki.TypeDocument, ID: e.docID("open.md"), Name: "secret"})
+	e.postMove("bob", collab.MoveRequest{Type: wiki.TypeSection, ID: e.docID("box"), Name: "crate"})
+	got = e.feedAudiences(http.MethodGet, "/feed/audiences/", "carol", "", http.StatusOK)
+	if len(got.Documents) != 2 || got.Documents[0].Path != "crate/item.md" || got.Documents[0].DocumentID != e.docID("crate/item.md") ||
+		got.Documents[1].Path != "secret.md" || got.Documents[1].DocumentID != e.docID("secret.md") {
+		t.Fatalf("after the moves: %+v", got.Documents)
+	}
+	if got := e.feedPaths("carol", ""); got != "created box, moved crate" {
+		t.Errorf("carol after the moves: %s", got)
+	}
+
+	// deleting the page ends its setting: a new page at its path starts as everyone
+	if rec := e.do(http.MethodDelete, "/document/"+e.docID("crate/item.md")+"/", "bob"); rec.Code != http.StatusOK {
+		t.Fatalf("delete: %d %s", rec.Code, rec.Body.String())
+	}
+	e.mustCreate("document", e.docID("crate"), "item")
+	if got := e.feedAudiences(http.MethodGet, "/feed/audiences/", "bob", "", http.StatusOK); len(got.Documents) != 1 || got.Documents[0].Path != "secret.md" {
+		t.Errorf("documents after the delete: %+v", got.Documents)
+	}
+	eventually(t, "the deletion in the feed", func() bool {
+		return strings.HasSuffix(e.feedPaths("bob", ""), "deleted crate/item.md, created crate/item.md")
+	})
+	if got := e.feedPaths("carol", ""); got != "created box, moved crate, created crate/item.md" {
+		t.Errorf("carol after the delete: %s", got)
+	}
+
+	// nobody: an empty list hides the entries from every account, also the one who set it. The
+	// deleted page keeps the setting it had then.
+	e.feedAudiences(http.MethodPut, "/document/"+e.docID("team/notes.md")+"/feed-audience/", "bob", `{"accountIds":[]}`, http.StatusOK)
+	got = e.feedAudiences(http.MethodPut, "/section/"+e.docID("crate")+"/feed-audience/", "bob", `{"accountIds":[]}`, http.StatusOK)
+	if len(got.Audiences) != 2 || got.Audiences[0].Path != "crate" || got.Audiences[0].Everyone || got.Audiences[0].AccountIDs == nil || len(got.Audiences[0].AccountIDs) != 0 ||
+		len(got.Documents) != 2 || got.Documents[1].Path != "team/notes.md" || got.Documents[1].Everyone || len(got.Documents[1].AccountIDs) != 0 {
+		t.Fatalf("nobody: %+v", got)
+	}
+	if got := e.feedPaths("bob", ""); strings.Contains(got, "notes") || strings.Contains(got, "moved crate") || strings.Contains(got, "created crate") ||
+		!strings.Contains(got, "created team/plan.md") {
+		t.Errorf("bob with nobody: %s", got)
+	}
+	if got := e.feedPaths("bob", "?hidden=include"); !strings.Contains(got, "~created team/notes.md") || !strings.HasSuffix(got, "~moved crate, deleted crate/item.md, ~created crate/item.md") {
+		t.Errorf("bob with nobody and hidden=include: %s", got)
 	}
 }

@@ -137,6 +137,12 @@ CREATE TABLE feed_audiences (
 );
 CREATE UNIQUE INDEX feed_audiences_live ON feed_audiences(path) WHERE deleted_at = 0;
 `,
+	// 9: documents have feed audiences too, so the settings are keyed by item type and path
+	`
+ALTER TABLE feed_audiences ADD COLUMN item_type TEXT NOT NULL DEFAULT 'section';
+DROP INDEX feed_audiences_live;
+CREATE UNIQUE INDEX feed_audiences_live ON feed_audiences(item_type, path) WHERE deleted_at = 0;
+`,
 }
 
 // Store is the activity database

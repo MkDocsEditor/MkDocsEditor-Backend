@@ -235,39 +235,55 @@ once per 10 seconds. Clients that are not connected can get a push message inste
 
 ## Feed audience
 
-`features` of `GET /server-info/` contains `feed-audience` on a server with this.
+`features` of `GET /server-info/` contains `feed-audience` on a server with this, and
+`feed-audience-documents` when documents can have a setting of their own too.
 
-A section can have a feed audience: everyone (the default) or a list of accounts. Then
-`GET /feed/` leaves out the entries of the section and everything below it for the accounts
-that are not in the list. So changes in "MIC Orga/Markus/Programming" show only in Markus'
-feed, because nobody else cares.
+A section or a document can have a feed audience. Then `GET /feed/` leaves out the entries of
+the item, and for a section of everything below it, for the accounts that are not in it. So
+changes in "MIC Orga/Markus/Programming" show only in Markus' feed, because nobody else
+cares. A setting is one of:
+
+| Setting | Body of the `PUT` | Who sees the entries |
+|---|---|---|
+| inherit (no setting) | `DELETE` instead | as the section above decides; at the top everyone |
+| everyone | `{"everyone": true}` | every account, also under a section with an audience |
+| accounts | `{"accountIds": ["…"]}` | only these accounts |
+| nobody | `{"accountIds": []}` | no account |
 
 **This is not access control.** The pages stay readable, searchable and linkable for
 everyone, and every account may ask for the hidden entries with `hidden=include` (for the
 toggle of a full activity screen). Only the feed leaves them out.
 
-- Subsections inherit the audience. The nearest setting wins, so a subsection inside a
-  section with an audience can be opened up again with "everyone".
+- Subsections and documents inherit the audience. The nearest setting wins, a document's own
+  first, so a subsection or a page inside a section with an audience can be opened up again
+  with "everyone", and a single page can be hidden in a section everyone sees.
 - The entry of a section itself (created, moved, deleted) belongs to its own audience.
 - A `moved` entry is shown if the account sees the old or the new place. At its old place
   the item keeps its own setting; above it decides the section it left. So moving a page
-  out of a hidden section shows the move, and moving a hidden section does not.
+  out of a hidden section shows the move, and moving a hidden section or page does not.
 - Entries keep the path they had. The server follows the later moves of the feed to their
-  path of today and checks that. A hidden section that is moved or renamed keeps its
-  history hidden; a page moved out of it is public with its history.
-- The setting follows moves and renames of the section, like pins. A deleted section ends
-  the path of its entries: they are judged by the settings as they were at the deletion,
-  including the `deleted` entry, until the feed forgets them (365 days). Above the deleted
-  section, the section that held it decides, wherever it is today. So a section created or
-  renamed later at the same path, with or without a setting, never changes the history of
-  the deleted one, and starts as everyone.
-- Unknown and deleted accounts in an audience are ignored; an audience with none left is
-  everyone. Disabled accounts stay in it.
+  path of today and checks that. A hidden section or page that is moved or renamed keeps its
+  history hidden; a page moved out of a hidden section is public with its history.
+- The setting follows moves and renames of the item, and of the sections above it, like pins:
+  every move through the API or MCP (`move_document`, `move_resources`, renames, folder
+  moves). A move or deletion outside the app, on disk or in git, is not tracked: the setting
+  stays at the old path, `GET /feed/audiences/` leaves it out while nothing is there, and
+  an item that appears there again has it again. The item at its new path has none.
+- A deleted item ends the path of its entries, and deleting a section ends those of
+  everything in it: they are judged by the settings as they were at the deletion, including
+  the `deleted` entry, until the feed forgets them (365 days). Above the deleted item, the
+  section that held it decides, wherever it is today. So a section or page created or renamed
+  later at the same path, with or without a setting, never changes the history of the deleted
+  one, and starts with no setting of its own.
+- Unknown and deleted accounts in an audience are ignored; an audience whose accounts are all
+  gone that way is everyone (not nobody: a feed that silently goes empty is worse than one
+  that shows a little too much, and this is not access control). Only an audience set to an
+  empty list is nobody. Disabled accounts stay in it.
 - Without authentication everyone is the same anonymous user, and nothing is hidden.
-- Pushes do not change: pins and own edits still push for pages in hidden sections, see
+- Pushes do not change: pins and own edits still push for hidden pages, see
   [push.md](push.md).
 
-The settings live in `activity.db` (table `feed_audiences`), keyed by section path.
+The settings live in `activity.db` (table `feed_audiences`), keyed by item type and path.
 
 `GET /feed/audiences/`, every account:
 
@@ -277,30 +293,34 @@ The settings live in `activity.db` (table `feed_audiences`), keyed by section pa
     { "sectionId": "…", "path": "MIC Orga/Markus", "everyone": false, "accountIds": [ "…" ] },
     { "sectionId": "…", "path": "MIC Orga/Markus/Shared", "everyone": true, "accountIds": [] }
   ],
+  "documents": [
+    { "documentId": "…", "path": "MIC Orga/Markus/Shared/gifts.md", "everyone": false, "accountIds": [] }
+  ],
   "accounts": [ { "accountId": "…", "username": "markus", "displayName": "Markus", "color": "#1971c2", "avatar": null } ]
 }
 ```
 
-`audiences` lists only the sections with a setting of their own, by path; clients compute
-the inheritance from the tree. The answer is normalized as the feed counts it: unknown and
-deleted accounts are left out of `accountIds`, and an audience with none left comes as
-`"everyone": true`. Disabled accounts stay in. `accounts` are the accounts an audience can have (active,
-not disabled or deleted, no kiosk accounts) in the shape of [authors](#authors), sorted by
-display name, for the picker of editors and admins. Readers get an empty list.
+`audiences` lists only the sections with a setting of their own, `documents` only the
+documents, by path; clients compute the inheritance from the tree. The answer is normalized
+as the feed counts it: unknown and deleted accounts are left out of `accountIds`, and an
+audience with none left comes as `"everyone": true`. Nobody comes as `"everyone": false`
+with an empty `accountIds`. Disabled accounts stay in. `accounts` are the accounts an
+audience can have (active, not disabled or deleted, no kiosk accounts) in the shape of
+[authors](#authors), sorted by display name, for the picker of editors and admins. Readers
+get an empty list.
 
-`PUT /section/{id}/feed-audience/`, editors and admins:
+`PUT /section/{id}/feed-audience/` and `PUT /document/{id}/feed-audience/`, editors and
+admins, with a body from the table above. Unknown and deleted ids in `accountIds` are
+dropped; if none of the given ids is left, the answer is 400 `bad-request`, so a typo never
+turns into nobody. `everyone` together with ids, or a body with neither, answers 400 too.
 
-- `{"accountIds": ["…"]}`: only these accounts see the entries. Unknown and deleted ids are
-  dropped; none left answers 400 `bad-request`.
-- `{"everyone": true}`: everyone sees them, also under a section with an audience.
-- Both, or neither, answer 400 `bad-request`.
+`DELETE /section/{id}/feed-audience/` and `DELETE /document/{id}/feed-audience/` remove the
+item's own setting: it inherits again.
 
-`DELETE /section/{id}/feed-audience/` removes the section's own setting: it inherits again.
-
-Both answer the body of `GET /feed/audiences/`. Readers get 403 `forbidden`, an unknown
-section 404. After a change the events websocket sends `{"type": "feed-audiences-changed"}`
-to everyone, followed by `feed-changed`. Moves and deletes of sections with a setting send
-them too.
+All answer the body of `GET /feed/audiences/`. Readers get 403 `forbidden`, an unknown
+section or document 404. After a change the events websocket sends
+`{"type": "feed-audiences-changed"}` to everyone, followed by `feed-changed`. Moves and
+deletes of items with a setting send them too.
 
 ## Authors
 
