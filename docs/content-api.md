@@ -31,6 +31,11 @@ the `ETag` header (in quotes). For an open document this is the live text, which
 newer than the file. Files that are not valid UTF-8 cannot be edited. They come back as
 they are, without an `ETag`.
 
+The text always has LF (`\n`) line endings, even when the file had CRLF. Content that is
+written or edited is normalized too: CRLF and a lone CR in `content`, `old` and `new` become
+LF, so an `old` copied with CRLF still matches. See the
+[document model](sync-protocol.md#4-document-model) for why.
+
 ## 3. Edits by search strings
 
 `POST /document/{id}/edits/`

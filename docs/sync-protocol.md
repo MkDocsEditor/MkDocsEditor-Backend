@@ -199,7 +199,13 @@ endpoints require authentication.
 
 - One Automerge document per markdown file.
 - The root map has exactly one key, `content`: a Text object (`ObjType.Text`) holding
-  the full file content (UTF-8, line endings kept as they are on disk).
+  the full file content (UTF-8). The text always has LF (`\n`) line endings, never `\r`:
+  CodeMirror counts `\r\n` as one character and Automerge as two, so every position after
+  a CRLF would be off by one. The server turns CRLF and a lone CR into LF wherever text
+  enters the document (the file on disk, the content API, MCP, restores). A `\r` that a
+  client syncs in, or that is in state saved by an older backend, is replaced by a server
+  change when the document loads and before every disk write, so clients converge on it.
+  Clients need no line ending handling.
 - The server creates the document when the file is first opened (actor **server**). The
   object is created once and never replaced. Clients must never create or reassign
   `content`; they only splice into it (`Automerge.splice` / `updateText`).
@@ -764,7 +770,8 @@ For every loaded document the server stores the **disk base**: the text it last 
 from or wrote to disk, and the Automerge heads that text corresponds to.
 
 When the file watcher reports a change, or a document is loaded from saved state, the
-server compares the file with the disk base. If they differ:
+server compares the file, with its line endings turned into LF, with the disk base. A
+file that differs only in its line endings has not changed. If they differ:
 
 1. Fork the document at the disk-base heads.
 2. Compute the diff from the disk-base text to the new file text (diff-match-patch,
@@ -822,7 +829,9 @@ The Automerge state lives outside the docs folder, in `mkdocs.stateDir` (default
 The server writes the document text to the markdown file at most every 2 seconds while
 it changes, and immediately when the last client leaves. The write is atomic (temporary
 file plus rename), so MkDocs and the wiki stay current. The server remembers the text it
-wrote, so the file watcher does not treat its own write as an external change.
+wrote, so the file watcher does not treat its own write as an external change. The text
+has LF line endings ([Document model](#4-document-model)), so a CRLF file becomes LF with
+its first write after an edit: that one commit changes every line of it.
 
 A write never overwrites text that is not in the document yet. Under the document's
 lock, the server first reads the file and compares it with the disk base. If the file

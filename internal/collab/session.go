@@ -123,6 +123,8 @@ func (s *SyncServer) openSession(relPath string, absPath string, docID string) (
 	if !utf8.ValidString(fileText) {
 		return nil, ErrNotUTF8
 	}
+	// the document holds LF only; a CRLF file is written back as LF with the next change
+	fileText = NormalizeLineEndings(fileText)
 
 	if _, err = s.store.RestoreDeleted(relPath); err != nil {
 		log.Printf("Unable to restore the state of deleted document %s: %v", relPath, err)
@@ -178,6 +180,13 @@ func (s *SyncServer) openSession(relPath string, absPath string, docID string) (
 			return nil, err
 		}
 		session.dirty = true
+	}
+	// saved before the text was normalized
+	if changed, err := session.normalizeLineEndingsLocked(); err != nil {
+		return nil, err
+	} else if changed {
+		session.dirty = true
+		session.scheduleFlushLocked()
 	}
 	// or the last write of the file failed
 	if text, err := session.text(); err == nil && text != session.diskBaseText {
@@ -252,6 +261,7 @@ func (ds *docSession) ingestExternalLocked(fileText string) (err error) {
 	if !utf8.ValidString(fileText) {
 		return ErrNotUTF8
 	}
+	fileText = NormalizeLineEndings(fileText)
 	fork, err := ds.forkForServerChangeLocked(ActorUserDisk, ds.diskBaseHeads...)
 	if err != nil {
 		return err
@@ -302,7 +312,8 @@ func (ds *docSession) checkDiskLocked() (bool, error) {
 		}
 		return true, err
 	}
-	if fileText := string(data); fileText != ds.diskBaseText {
+	// a file that differs only in its line endings has not changed
+	if fileText := NormalizeLineEndings(string(data)); fileText != ds.diskBaseText {
 		before := ds.diskBaseText
 		if err = ds.ingestExternalLocked(fileText); err != nil {
 			return true, err
@@ -356,6 +367,12 @@ func (ds *docSession) flushLocked() {
 	}
 	start := time.Now()
 	ds.fixMovedReferencesLocked()
+	// a client may still sync a "\r" in: it never reaches the file or the saved state
+	if changed, err := ds.normalizeLineEndingsLocked(); err != nil {
+		log.Printf("Unable to normalize the line endings of %s: %v", ds.meta.Path, err)
+	} else if changed {
+		ds.broadcastSyncLocked()
+	}
 	failed := false
 	if err := ds.writeToDiskLocked(); err != nil {
 		log.Printf("Unable to write %s: %v", ds.meta.Path, err)
@@ -647,6 +664,7 @@ func encodeBase64(b []byte) string {
 // ReplaceText changes the text of a document to text, as splices of a new server actor, so
 // connected clients merge it like any other change. The change counts for user in git.
 func (s *SyncServer) ReplaceText(d *wiki.Document, text string, user *auth.User, message string) error {
+	text = NormalizeLineEndings(text)
 	return s.withSession(d, func(ds *docSession) error {
 		current, err := ds.text()
 		if err != nil {

@@ -126,6 +126,8 @@ func (s *SyncServer) ReadContent(d *wiki.Document) (text string, revision string
 // of that revision, merged with everything that changed since. Either all edits apply or none.
 // It returns the new revision.
 func (s *SyncServer) ApplyEdits(d *wiki.Document, edits []TextEdit, baseRevision string, agent Agent, opts EditOptions) (string, error) {
+	// the text holds LF only: an old with CRLF still matches, and new brings no CR in
+	edits = normalizeEdits(edits)
 	var revision string
 	err := s.withSession(d, func(ds *docSession) error {
 		heads, err := ds.baseHeadsLocked(baseRevision)
@@ -167,6 +169,7 @@ func (s *SyncServer) WriteContent(d *wiki.Document, content string, baseRevision
 	if !utf8.ValidString(content) {
 		return "", ErrNotUTF8
 	}
+	content = NormalizeLineEndings(content)
 	var revision string
 	err := s.withSession(d, func(ds *docSession) error {
 		heads, err := ds.baseHeadsLocked(baseRevision)
@@ -333,6 +336,16 @@ func commonEnds(a, b string) (int, int) {
 		suffix += na
 	}
 	return prefix, suffix
+}
+
+// normalizeEdits returns the edits with the line endings of Old and New normalized, without
+// changing the slice of the caller
+func normalizeEdits(edits []TextEdit) []TextEdit {
+	out := make([]TextEdit, len(edits))
+	for i, e := range edits {
+		out[i] = TextEdit{Old: NormalizeLineEndings(e.Old), New: NormalizeLineEndings(e.New)}
+	}
+	return out
 }
 
 // placeEdits turns edits into splices. It works on a copy of the text, so it fails before
