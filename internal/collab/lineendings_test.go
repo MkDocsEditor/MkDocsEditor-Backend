@@ -101,24 +101,55 @@ func TestApplyNormalizedSplices(t *testing.T) {
 	}
 }
 
-// Edits and writes on a text with lone "\r", as ApplyEdits and WriteContent place them: a
-// splice that puts a "\n" right after a lone "\r" must not turn it into a CRLF, which would
-// shift the splices after it or run past the end of the text
+// Edits and writes on a base revision from before the migration, as ApplyEdits and
+// WriteContent place them, merged with the migration of the live document: the merged text is
+// what the agent wanted. A splice that puts a "\n" right after a lone "\r" must not shift the
+// splices after it, run past the end, or double the line break of the "\r".
 func TestNormalizedSplicesAcrossLoneCR(t *testing.T) {
-	apply := func(t *testing.T, raw string, splices []splice) string {
+	merged := func(t *testing.T, raw string, splicesOn func(normalized string) []splice) string {
 		t.Helper()
 		doc := automerge.New()
+		if err := doc.SetActorID("0a0a0a0a"); err != nil {
+			t.Fatal(err)
+		}
 		if err := doc.Path(ContentKey).Set(automerge.NewText(raw)); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := applyNormalizedSplices(doc.Path(ContentKey).Text(), raw, splices); err != nil {
+		if _, err := doc.Commit("base"); err != nil {
+			t.Fatal(err)
+		}
+		fork, err := doc.Fork()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err = fork.SetActorID("0c0c0c0c"); err != nil {
+			t.Fatal(err)
+		}
+		// the migration on the live document, by its own actor
+		if err = doc.SetActorID("0b0b0b0b"); err != nil {
+			t.Fatal(err)
+		}
+		if err = removeCarriageReturns(doc.Path(ContentKey).Text(), raw); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = doc.Commit("migration"); err != nil {
+			t.Fatal(err)
+		}
+		// the agent's change on the base
+		if _, err = applyNormalizedSplices(fork.Path(ContentKey).Text(), raw, splicesOn(wiki.NormalizeLineEndings(raw))); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = fork.Commit("agent"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err = doc.Merge(fork); err != nil {
 			t.Fatal(err)
 		}
 		got, err := ContentText(doc)
 		if err != nil {
 			t.Fatal(err)
 		}
-		return wiki.NormalizeLineEndings(got)
+		return got
 	}
 	for _, c := range []struct {
 		raw   string
@@ -126,23 +157,31 @@ func TestNormalizedSplicesAcrossLoneCR(t *testing.T) {
 		want  string
 	}{
 		{"a\rb cdef", []TextEdit{{"a\nb", "a\n\nb"}, {"cd", "cZ"}}, "a\n\nb cZef"},
+		{"\rstart", []TextEdit{{"\nstart", "\n\nstart"}}, "\n\nstart"},
+		{"x\ry\r\nz", []TextEdit{{"y", "\n"}, {"z", "Z"}}, "x\n\n\nZ"},
+		{"end\r", []TextEdit{{"end\n", "end\n\nmore"}}, "end\n\nmore"},
 		{"a\rX\ncdef", []TextEdit{{"X\nc", "\nc"}, {"de", "dZ"}}, "a\n\ncdZf"},
 		{"a\rX\ncd", []TextEdit{{"X", ""}, {"cd", "cZ"}}, "a\n\ncZ"},
 	} {
-		splices, err := placeEdits(wiki.NormalizeLineEndings(c.raw), c.edits)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if got := apply(t, c.raw, splices); got != c.want {
-			t.Errorf("edits %v on %q: %q, want %q", c.edits, c.raw, got, c.want)
+		got := merged(t, c.raw, func(normalized string) []splice {
+			splices, err := placeEdits(normalized, c.edits)
+			if err != nil {
+				t.Fatal(err)
+			}
+			return splices
+		})
+		if got != c.want {
+			t.Errorf("edits %q on %q: merged %q, want %q", c.edits, c.raw, got, c.want)
 		}
 	}
-	for _, c := range []struct{ base, content string }{
+	for _, c := range []struct{ raw, content string }{
 		{"a\rX\ncdef\n", "a\n\ncdeZf\n"},
 		{"line\rmiddle\nend of text", "line\n\nmiddle\nend of TEXT"},
+		{"\r\r", "\n\n\naba"},
 	} {
-		if got := apply(t, c.base, diffSplices(wiki.NormalizeLineEndings(c.base), c.content)); got != c.content {
-			t.Errorf("write %q on %q: %q", c.content, c.base, got)
+		got := merged(t, c.raw, func(normalized string) []splice { return diffSplices(normalized, c.content) })
+		if got != c.content {
+			t.Errorf("write %q on %q: merged %q", c.content, c.raw, got)
 		}
 	}
 }

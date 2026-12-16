@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"log"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
 	automerge "github.com/automerge/automerge-go"
@@ -122,10 +123,13 @@ func rawPositions(raw string) []int {
 //
 // The map from normalized to raw positions is made once from raw and then updated with every
 // splice, never derived again from the changed text: a splice can put a "\n" right after a
-// lone "\r", and the two would read as one CRLF. Such a lone "\r" is replaced by "\n" in the
-// same splice, so it stays a line break of its own. On a base revision from before the
-// migration, the migration replaced that "\r" too, so that one line break is doubled after the
-// merge: a known limit for a lone "\r" right before an edit on an old revision.
+// lone "\r", and the two would read as one CRLF. The lone "\r" itself is left alone: the
+// migration already replaced it with its own "\n" in the document, so replacing it here too
+// would double the line break after the merge.
+//
+// A known limit, with the same cause as for the disk base: a line break that is a lone "\r"
+// in the base and that the edit deletes comes back after the merge, because the migration
+// inserted its "\n" concurrently ("b\r" edited to "abb" merges to "abb\n").
 func applyNormalizedSplices(text *automerge.Text, raw string, splices []splice) ([]splice, error) {
 	if !strings.Contains(raw, "\r") {
 		for _, sp := range splices {
@@ -135,24 +139,11 @@ func applyNormalizedSplices(text *automerge.Text, raw string, splices []splice) 
 		}
 		return splices, nil
 	}
-	runes := []rune(raw)
 	m := rawPositions(raw)
 	out := make([]splice, 0, len(splices))
 	for _, sp := range splices {
 		if sp.pos < 0 || sp.del < 0 || sp.pos+sp.del > len(m)-1 {
 			return nil, fmt.Errorf("a splice at %d deleting %d is outside of the text of %d code points", sp.pos, sp.del, len(m)-1)
-		}
-		insert := []rune(sp.insert)
-		// the code point after the splice, in the text after it
-		next := rune(0)
-		if len(insert) > 0 {
-			next = insert[0]
-		} else if end := m[sp.pos+sp.del]; end < len(runes) {
-			next = runes[end]
-		}
-		if before := sp.pos - 1; before >= 0 && next == '\n' && m[sp.pos]-m[before] == 1 && runes[m[before]] == '\r' {
-			sp = splice{pos: before, del: sp.del + 1, insert: "\n" + sp.insert}
-			insert = append([]rune{'\n'}, insert...)
 		}
 		start, end := m[sp.pos], m[sp.pos+sp.del]
 		applied := splice{pos: start, del: end - start, insert: sp.insert}
@@ -161,11 +152,11 @@ func applyNormalizedSplices(text *automerge.Text, raw string, splices []splice) 
 		}
 		out = append(out, applied)
 
-		runes = append(append(append(make([]rune, 0, len(runes)-applied.del+len(insert)), runes[:start]...), insert...), runes[end:]...)
-		shift := len(insert) - applied.del
-		nm := make([]int, 0, len(m)-sp.del+len(insert))
+		n := utf8.RuneCountInString(sp.insert)
+		shift := n - applied.del
+		nm := make([]int, 0, len(m)-sp.del+n)
 		nm = append(nm, m[:sp.pos]...)
-		for i := range insert {
+		for i := range n {
 			nm = append(nm, start+i)
 		}
 		for _, p := range m[sp.pos+sp.del:] {

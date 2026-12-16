@@ -34,7 +34,10 @@ they are, without an `ETag`.
 The text always has LF (`\n`) line endings, even when the file had CRLF. Content that is
 written or edited is normalized too: CRLF and a lone CR in `content`, `old` and `new` become
 LF, so an `old` copied with CRLF still matches. A `baseRevision` from before the page was
-normalized works too: the edits are placed on its text as LF. Changes since an older revision
+normalized works too: the edits are placed on its text as LF. One limit there: a line break
+that was a lone CR (classic Mac line endings) in that revision and that the edit deletes comes
+back, because the normalization of the live page replaced the CR concurrently (`b\r` edited to
+`abb` gives `abb\n`). Read the page again and edit the current revision instead. Changes since an older revision
 compare its text as LF. The content of a git revision
 (`GET /document/{id}/history/{revision}/content/`, MCP `read_revision`) comes back as LF too,
 not byte for byte. See the
