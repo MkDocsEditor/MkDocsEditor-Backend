@@ -3679,7 +3679,8 @@ paths:
       description: |
         `.stl` files as they are (binary or ASCII STL), `.scad` files rendered by OpenSCAD.
         The tree field `model` says which resources have one; `.scad` files only while
-        OpenSCAD rendering is on. Renders are cached on the server and made again when the
+        OpenSCAD rendering is on. `features` of `GET /server-info/` contains `models` while
+        model rendering is on, and `models-scad` while `.scad` files are rendered. Renders are cached on the server and made again when the
         `.scad` file or a file it uses changes. See docs/models.md.
       operationId: getResourceModel
       tags: [ References ]
@@ -5582,7 +5583,7 @@ components:
           type: boolean
         features:
           type: array
-          description: "Optional API features of this server. Clients ignore names they do not know."
+          description: "Optional API features of this server. Clients ignore names they do not know. `models`: model rendering is on (docs/models.md); `models-scad`: `.scad` files are rendered by OpenSCAD."
           items:
             type: string
         push:

@@ -34,6 +34,11 @@ the `openscad` binary: without it at startup, the backend logs
 `.scad` files get `model: false` and `thumbnail: false`. Clients go by the fields, not by the
 extension.
 
+`features` of `GET /server-info/` contains `models` while model rendering is on (STL
+thumbnails work, `/resource/{id}/model/` exists), and also `models-scad` while `.scad` files
+are rendered by OpenSCAD. With `server.models.disabled`, neither is listed; `/model/` still
+returns `.stl` files then.
+
 ## Endpoints
 
 Both are `GET` and allowed for every role, like `/resource/{id}/content/`.

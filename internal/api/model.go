@@ -12,6 +12,15 @@ import (
 	"github.com/labstack/echo/v5"
 )
 
+// Features of GET /server-info/, see docs/models.md
+const (
+	// FeatureModels means model rendering is on: GET /resource/{id}/model/ and thumbnails of
+	// .stl files
+	FeatureModels = "models"
+	// FeatureModelsSCAD means .scad files are rendered by OpenSCAD
+	FeatureModelsSCAD = "models-scad"
+)
+
 // Error codes of model renders, see docs/models.md
 const (
 	CodeModelRenderFailed  = "model-render-failed"

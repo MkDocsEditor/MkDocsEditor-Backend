@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strconv"
 	"testing"
 	"time"
@@ -18,6 +19,27 @@ import (
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki/wikitest"
 )
+
+// server-info lists models while model rendering is on, models-scad while .scad files render
+func TestModelFeatures(t *testing.T) {
+	for _, c := range []struct {
+		name       string
+		models     configuration.ModelsConfiguration
+		want, scad bool
+	}{
+		{"with openscad", configuration.ModelsConfiguration{}, true, true},
+		{"without openscad", configuration.ModelsConfiguration{OpenSCAD: "/nonexistent/openscad"}, true, false},
+		{"disabled", configuration.ModelsConfiguration{Disabled: true}, false, false},
+	} {
+		e := newRestTestEnv(t, withModels(t, c.models))
+		rec := e.do(http.MethodGet, "/server-info/", nil, "")
+		expectStatus(t, rec, http.StatusOK)
+		f := decode[ServerInfoResponse](t, rec).Features
+		if slices.Contains(f, FeatureModels) != c.want || slices.Contains(f, FeatureModelsSCAD) != c.scad {
+			t.Errorf("%s: features %v", c.name, f)
+		}
+	}
+}
 
 // image references to models count like any image reference: backlinks find them, moves
 // rewrite them
