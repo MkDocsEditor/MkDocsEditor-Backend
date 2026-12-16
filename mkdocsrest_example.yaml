@@ -55,6 +55,8 @@ server:
   #  maxConcurrent: 2
   #  # Address space limit of openscad in MiB, -1 for none
   #  memoryLimit: 2048
+  #  # Largest STL in bytes that openscad may write and that gets a thumbnail (256 MiB)
+  #  maxModelBytes: 268435456
   #  # Folders outside the docs folder that .scad files may include, e.g. BOSL2
   #  libraryPaths:
   #    - "/opt/openscad-libraries"

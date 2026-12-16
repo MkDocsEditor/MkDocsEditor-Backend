@@ -62,34 +62,87 @@ func binarySTL(tris [][3]vec) []byte {
 	return b.Bytes()
 }
 
+// float32s converts triangles for renderPNG
+func float32s(tris [][3]vec) []triangle {
+	out := make([]triangle, len(tris))
+	for i, t := range tris {
+		for v := range 3 {
+			for c := range 3 {
+				out[i][v][c] = float32(t[v][c])
+			}
+		}
+	}
+	return out
+}
+
+func parseBytes(data []byte) ([]triangle, error) {
+	return parseSTL(bytes.NewReader(data), int64(len(data)))
+}
+
 func TestParseSTL(t *testing.T) {
 	cube := cubeTriangles(10)
 	for name, data := range map[string][]byte{"ascii": asciiSTL(cube), "binary": binarySTL(cube)} {
-		tris, err := parseSTL(data)
+		tris, err := parseBytes(data)
 		if err != nil {
 			t.Fatalf("%s: %v", name, err)
 		}
-		if len(tris) != 12 || tris[3] != cube[3] {
+		if len(tris) != 12 || tris[3] != float32s(cube)[3] {
 			t.Errorf("%s: got %d triangles, triangle 3 %v", name, len(tris), tris[3])
 		}
 	}
-	if _, err := parseSTL([]byte("no model")); !errors.Is(err, errInvalidSTL) {
+	if _, err := parseBytes([]byte("no model")); !errors.Is(err, errInvalidSTL) {
 		t.Errorf("garbage: %v", err)
 	}
-	if _, err := parseSTL([]byte("solid x\n vertex 1 2 nope\n")); !errors.Is(err, errInvalidSTL) {
+	if _, err := parseBytes([]byte("solid x\n vertex 1 2 nope\n")); !errors.Is(err, errInvalidSTL) {
 		t.Errorf("bad number: %v", err)
+	}
+	// malformed ASCII: an incomplete triangle
+	if _, err := parseBytes([]byte("solid x\n vertex 1 2 3\n vertex 1 2 4\nendsolid x\n")); !errors.Is(err, errInvalidSTL) {
+		t.Errorf("two vertices: %v", err)
+	}
+
+	// binary with a count that does not match the size
+	bin := binarySTL(cube)
+	bin[0] = 'x' // no "solid" header, so it is not taken for ASCII
+	if _, err := parseBytes(bin[:len(bin)-10]); !errors.Is(err, errInvalidSTL) {
+		t.Errorf("short binary: %v", err)
+	}
+	// a file that ends before its size says
+	if _, err := parseSTL(bytes.NewReader(bin[:len(bin)-10]), int64(len(bin))); !errors.Is(err, errInvalidSTL) {
+		t.Errorf("truncated binary: %v", err)
+	}
+	// the triangle cap, checked before anything is allocated
+	header := make([]byte, 84)
+	binary.LittleEndian.PutUint32(header[80:], maxTriangles+1)
+	if _, err := parseSTL(bytes.NewReader(header), 84+50*(maxTriangles+1)); !errors.Is(err, errModelTooLarge) {
+		t.Errorf("binary over the cap: %v", err)
+	}
+}
+
+func TestParseASCIITriangleCap(t *testing.T) {
+	if testing.Short() {
+		t.Skip("writes 3 million triangles")
+	}
+	var b bytes.Buffer
+	b.WriteString("solid big\n")
+	for range maxTriangles + 1 {
+		b.WriteString("vertex 0 0 0\nvertex 1 0 0\nvertex 0 1 0\n")
+	}
+	if _, err := parseBytes(b.Bytes()); !errors.Is(err, errModelTooLarge) {
+		t.Errorf("ASCII over the cap: %v", err)
 	}
 }
 
 func TestRenderPNG(t *testing.T) {
 	// a flat box, wider than high in the picture
-	tris := cubeTriangles(10)
-	for i := range tris {
-		for v := range tris[i] {
-			tris[i][v][2] *= 0.2
-			tris[i][v][0] *= 3
+	cube := cubeTriangles(10)
+	for i := range cube {
+		for v := range cube[i] {
+			cube[i][v][2] *= 0.2
+			cube[i][v][0] *= 3
 		}
 	}
+	tris := float32s(cube)
 	for _, size := range []int{64, 256, 512} {
 		data, err := renderPNG(tris, size)
 		if err != nil {
@@ -114,10 +167,10 @@ func TestRenderPNG(t *testing.T) {
 	if _, err := renderPNG(nil, 256); !errors.Is(err, errEmptyModel) {
 		t.Errorf("no triangles: %v", err)
 	}
-	if _, err := renderPNG([][3]vec{{{1, 1, 1}, {1, 1, 1}, {1, 1, 1}}}, 256); !errors.Is(err, errEmptyModel) {
+	if _, err := renderPNG(float32s([][3]vec{{{1, 1, 1}, {1, 1, 1}, {1, 1, 1}}}), 256); !errors.Is(err, errEmptyModel) {
 		t.Errorf("a point: %v", err)
 	}
-	if _, err := renderPNG([][3]vec{{{math.NaN(), 0, 0}, {1, 0, 0}, {0, 1, 0}}}, 256); !errors.Is(err, errInvalidSTL) {
+	if _, err := renderPNG(float32s([][3]vec{{{math.NaN(), 0, 0}, {1, 0, 0}, {0, 1, 0}}}), 256); !errors.Is(err, errInvalidSTL) {
 		t.Errorf("NaN: %v", err)
 	}
 }

@@ -8,16 +8,17 @@ import (
 	"fmt"
 	"image"
 	"image/png"
+	"io"
 	"math"
 	"strconv"
 )
 
 const (
-	// maxTriangles limits the models that get a thumbnail, 5 million triangles are a 250 MB
-	// binary STL file
-	maxTriangles = 5_000_000
-	// maxModelBytes limits the STL files that are read for a thumbnail
-	maxModelBytes = 256 << 20
+	// maxTriangles limits the models that get a thumbnail: 3 million triangles are a 150 MB
+	// binary STL file and take 108 MB of memory while the thumbnail is drawn
+	maxTriangles = 3_000_000
+	// defaultMaxModelBytes limits the STL files that are rendered and read for a thumbnail
+	defaultMaxModelBytes = 256 << 20
 )
 
 var (
@@ -47,34 +48,63 @@ func (a vec) normalize() vec {
 	return a.scale(1 / l)
 }
 
-// parseSTL returns the triangles of a binary or ASCII STL file, three vertices each
-func parseSTL(data []byte) ([][3]vec, error) {
-	if len(data) >= 84 {
-		n := binary.LittleEndian.Uint32(data[80:84])
-		if int64(len(data)) == 84+50*int64(n) {
-			if n > maxTriangles {
-				return nil, errModelTooLarge
-			}
-			tris := make([][3]vec, n)
-			for i := range tris {
-				off := 84 + 50*i + 12 // after the normal
-				for v := range 3 {
-					for c := range 3 {
-						bits := binary.LittleEndian.Uint32(data[off+12*v+4*c:])
-						tris[i][v][c] = float64(math.Float32frombits(bits))
-					}
-				}
-			}
-			return tris, nil
+// triangle is three vertices in single precision, like in binary STL files
+type triangle [3][3]float32
+
+func (t triangle) vertices() [3]vec {
+	var v [3]vec
+	for i := range 3 {
+		v[i] = vec{float64(t[i][0]), float64(t[i][1]), float64(t[i][2])}
+	}
+	return v
+}
+
+// parseSTL reads the triangles of a binary or ASCII STL file of the given size. It streams,
+// only the triangles are held in memory.
+func parseSTL(r io.Reader, size int64) ([]triangle, error) {
+	br := bufio.NewReaderSize(r, 64*1024)
+	header, err := br.Peek(84)
+	if err == nil {
+		n := int64(binary.LittleEndian.Uint32(header[80:84]))
+		if size == 84+50*n {
+			return parseBinarySTL(br, n)
 		}
 	}
-	if !bytes.HasPrefix(bytes.TrimLeft(data, " \t\r\n"), []byte("solid")) {
+	start, _ := br.Peek(512)
+	if !bytes.HasPrefix(bytes.TrimLeft(start, " \t\r\n"), []byte("solid")) {
 		return nil, errInvalidSTL
 	}
-	var tris [][3]vec
-	var cur [3]vec
+	return parseASCIISTL(br)
+}
+
+func parseBinarySTL(r io.Reader, n int64) ([]triangle, error) {
+	if n > maxTriangles {
+		return nil, errModelTooLarge
+	}
+	if _, err := io.CopyN(io.Discard, r, 84); err != nil {
+		return nil, errInvalidSTL
+	}
+	tris := make([]triangle, n)
+	var rec [50]byte
+	for i := range tris {
+		if _, err := io.ReadFull(r, rec[:]); err != nil {
+			return nil, errInvalidSTL
+		}
+		for v := range 3 {
+			for c := range 3 {
+				// after the normal
+				tris[i][v][c] = math.Float32frombits(binary.LittleEndian.Uint32(rec[12+12*v+4*c:]))
+			}
+		}
+	}
+	return tris, nil
+}
+
+func parseASCIISTL(r io.Reader) ([]triangle, error) {
+	var tris []triangle
+	var cur triangle
 	n := 0
-	sc := bufio.NewScanner(bytes.NewReader(data))
+	sc := bufio.NewScanner(r)
 	sc.Buffer(make([]byte, 64*1024), 1024*1024)
 	for sc.Scan() {
 		fields := bytes.Fields(sc.Bytes())
@@ -82,11 +112,11 @@ func parseSTL(data []byte) ([][3]vec, error) {
 			continue
 		}
 		for c := range 3 {
-			f, err := strconv.ParseFloat(string(fields[c+1]), 64)
+			f, err := strconv.ParseFloat(string(fields[c+1]), 32)
 			if err != nil {
 				return nil, errInvalidSTL
 			}
-			cur[n][c] = f
+			cur[n][c] = float32(f)
 		}
 		if n++; n == 3 {
 			if len(tris) >= maxTriangles {
@@ -96,7 +126,7 @@ func parseSTL(data []byte) ([][3]vec, error) {
 			n = 0
 		}
 	}
-	if err := sc.Err(); err != nil {
+	if sc.Err() != nil || n != 0 {
 		return nil, errInvalidSTL
 	}
 	return tris, nil
@@ -105,7 +135,7 @@ func parseSTL(data []byte) ([][3]vec, error) {
 // renderPNG draws the triangles of a model as a shaded PNG whose longer side is size pixels,
 // with a transparent background. The camera looks from the front right and above, with Z up,
 // like the default view of OpenSCAD and most slicers.
-func renderPNG(tris [][3]vec, size int) ([]byte, error) {
+func renderPNG(tris []triangle, size int) ([]byte, error) {
 	if len(tris) == 0 {
 		return nil, errEmptyModel
 	}
@@ -118,7 +148,8 @@ func renderPNG(tris [][3]vec, size int) ([]byte, error) {
 
 	minX, minY := math.Inf(1), math.Inf(1)
 	maxX, maxY := math.Inf(-1), math.Inf(-1)
-	for _, t := range tris {
+	for _, ft := range tris {
+		t := ft.vertices()
 		for _, v := range t {
 			x, y := v.dot(right), v.dot(up)
 			if math.IsNaN(x) || math.IsNaN(y) || math.IsInf(x, 0) || math.IsInf(y, 0) {
@@ -156,7 +187,8 @@ func renderPNG(tris [][3]vec, size int) ([]byte, error) {
 	}
 	img := image.NewRGBA(image.Rect(0, 0, width, height))
 
-	for _, t := range tris {
+	for _, ft := range tris {
+		t := ft.vertices()
 		n := t[1].sub(t[0]).cross(t[2].sub(t[0])).normalize()
 		if n == (vec{}) {
 			continue

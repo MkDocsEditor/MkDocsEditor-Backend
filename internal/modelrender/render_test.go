@@ -20,7 +20,9 @@ import (
 
 // fakeOpenSCAD is a stand-in for openscad that the tests control through the .scad file:
 // FAIL fails like a syntax error, SLEEP takes 30 s, SLOW 300 ms, "// dep: path" lines become
-// dependencies. Every run appends "start" and "end" to the log.
+// dependencies, TOUCH changes lib.scad next to the file during the run, BIG writes 2 MB. A
+// relative input fails, it could be taken for an option. Every run appends "start" and "end"
+// to the log.
 const fakeOpenSCAD = `#!/bin/sh
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -29,7 +31,18 @@ while [ $# -gt 0 ]; do
     *) in=$1; shift;;
   esac
 done
+case "$in" in
+  /*) ;;
+  *) echo "ERROR: relative input $in"; exit 1;;
+esac
 echo start >> "LOG"
+grep -q TOUCH "$in" && sleep 0.05 && touch "$(dirname "$in")/lib.scad"
+if grep -q BIG "$in"; then
+  head -c 2000000 /dev/zero > "$out"
+  printf '%s: \\\n\t%s\n' "$out" "$in" > "$deps"
+  echo end >> "LOG"
+  exit 0
+fi
 if grep -q FAIL "$in"; then
   echo "Geometries in cache: 1"
   echo "ERROR: Parser error: syntax error in file $in, line 1"
@@ -106,6 +119,113 @@ func (e *renderEnv) runs() int {
 	return strings.Count(string(data), "start")
 }
 
+// scadOf renders a .scad resource and returns the STL, cached or not
+func scadOf(r *Renderer, ctx context.Context, res *wiki.Resource) ([]byte, string, error) {
+	m, err := r.SCAD(ctx, res)
+	if err != nil || m.Path == "" {
+		return m.Data, m.Key, err
+	}
+	data, err := os.ReadFile(m.Path)
+	return data, m.Key, err
+}
+
+func TestRenderEditDuringRender(t *testing.T) {
+	e := newRenderEnv(t, nil)
+	e.write("lib.scad", "module x() {}\n")
+	// the fake openscad changes lib.scad while it runs
+	res := e.write("holder.scad", "include <lib.scad>\nTOUCH\n")
+	m, err := e.r.SCAD(t.Context(), res)
+	if err != nil || m.Path != "" || len(m.Data) == 0 {
+		t.Fatalf("model %+v, %v", m, err)
+	}
+	if _, err = os.Stat(filepath.Join(e.r.dir, sourceKey(res)+".deps")); !os.IsNotExist(err) {
+		t.Errorf("a render with a changed dependency was cached")
+	}
+	// it is served, but rendered again next time
+	if _, _, err = scadOf(e.r, t.Context(), res); err != nil || e.runs() != 2 {
+		t.Errorf("%d runs, %v", e.runs(), err)
+	}
+}
+
+func TestRenderTooLarge(t *testing.T) {
+	e := newRenderEnv(t, func(c *configuration.ModelsConfiguration) { c.MaxModelBytes = 1 << 20 })
+	res := e.write("big.scad", "BIG\n")
+	_, _, err := scadOf(e.r, t.Context(), res)
+	if msg := renderError(t, err).Message; !strings.Contains(msg, "more than 1 MiB") {
+		t.Errorf("message %q", msg)
+	}
+	big := e.write("big.stl", "solid x\n"+strings.Repeat(" ", 2<<20))
+	if _, _, err = e.r.PNG(t.Context(), big, 256); !strings.Contains(renderError(t, err).Message, "more than 1 MiB") {
+		t.Errorf("thumbnail: %v", err)
+	}
+}
+
+// with a relative docs folder, paths still reach openscad absolute: a file named "-x.scad"
+// is no option
+func TestRenderRelativeDocsRoot(t *testing.T) {
+	e := newRenderEnv(t, nil)
+	e.write("-x.scad", "cube(1);\n")
+	t.Chdir(e.docs)
+	r := New(configuration.ModelsConfiguration{OpenSCAD: e.r.binary}, ".", "../state-relative")
+	info, err := os.Stat("-x.scad")
+	if err != nil {
+		t.Fatal(err)
+	}
+	res := &wiki.Resource{Path: "-x.scad", RelPath: "-x.scad", Filesize: info.Size(), ModTime: info.ModTime(), MimeType: wiki.MimeTypeOpenSCAD}
+	if _, _, err = scadOf(r, t.Context(), res); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err = r.PNG(t.Context(), res, 256); err != nil {
+		t.Fatal(err)
+	}
+	if !filepath.IsAbs(r.dir) || !filepath.IsAbs(r.root) {
+		t.Errorf("dir %s, root %s", r.dir, r.root)
+	}
+}
+
+func TestDanglingSymlinks(t *testing.T) {
+	e := newRenderEnv(t, nil)
+	target := filepath.Join(filepath.Dir(e.docs), "later.stl")
+	for _, name := range []string{"dangling.stl", "dangling.scad"} {
+		if err := os.Symlink(target, filepath.Join(e.docs, name)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if e.r.allowed(filepath.Join(e.docs, "dangling.stl")) {
+		t.Error("a dangling link counts as inside")
+	}
+	if !e.r.allowed(filepath.Join(e.docs, "missing.stl")) {
+		t.Error("a missing file in the docs folder counts as outside")
+	}
+	for name, content := range map[string]string{
+		"import.scad":  "// dep: dangling.stl\n",
+		"include.scad": "include <dangling.scad>\n",
+	} {
+		_, _, err := scadOf(e.r, t.Context(), e.write(name, content))
+		renderError(t, err)
+	}
+}
+
+func TestRenderFailureTTL(t *testing.T) {
+	e := newRenderEnv(t, nil)
+	res := e.write("broken.scad", "FAIL\n")
+	_, _, _ = scadOf(e.r, t.Context(), res)
+	_, _, _ = scadOf(e.r, t.Context(), res)
+	if e.runs() != 1 {
+		t.Fatalf("%d runs", e.runs())
+	}
+	e.r.failMu.Lock()
+	for k, f := range e.r.failures {
+		f.time = f.time.Add(-failureTTL - time.Second)
+		e.r.failures[k] = f
+	}
+	e.r.failMu.Unlock()
+	_, _, _ = scadOf(e.r, t.Context(), res)
+	if e.runs() != 2 {
+		t.Errorf("%d runs after the TTL, want 2", e.runs())
+	}
+}
+
 func renderError(t *testing.T, err error) *RenderError {
 	t.Helper()
 	var failure *RenderError
@@ -119,28 +239,28 @@ func TestRenderSCADAndCache(t *testing.T) {
 	e := newRenderEnv(t, nil)
 	res := e.write("parts/holder.scad", "cube(1);\n")
 
-	stl, key, err := e.r.SCAD(t.Context(), res)
+	stl, key, err := scadOf(e.r, t.Context(), res)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if !bytes.HasPrefix(stl, []byte("solid")) || key == "" {
 		t.Fatalf("stl %q, key %q", stl, key)
 	}
-	stl2, key2, err := e.r.SCAD(t.Context(), res)
+	stl2, key2, err := scadOf(e.r, t.Context(), res)
 	if err != nil || key2 != key || !bytes.Equal(stl2, stl) || e.runs() != 1 {
 		t.Fatalf("second call: key %q, %d runs, %v", key2, e.runs(), err)
 	}
 
 	// a new renderer (a restart) uses the cache in the state folder
 	r2 := New(configuration.ModelsConfiguration{OpenSCAD: e.r.binary}, e.docs, filepath.Dir(e.r.dir))
-	if _, key3, err := r2.SCAD(t.Context(), res); err != nil || key3 != key || e.runs() != 1 {
+	if _, key3, err := scadOf(r2, t.Context(), res); err != nil || key3 != key || e.runs() != 1 {
 		t.Fatalf("after a restart: key %q, %d runs, %v", key3, e.runs(), err)
 	}
 
 	// a changed source renders again
 	time.Sleep(10 * time.Millisecond)
 	res = e.write("parts/holder.scad", "cube(2);\n")
-	if _, key4, err := e.r.SCAD(t.Context(), res); err != nil || key4 == key || e.runs() != 2 {
+	if _, key4, err := scadOf(e.r, t.Context(), res); err != nil || key4 == key || e.runs() != 2 {
 		t.Fatalf("after a change: key %q, %d runs, %v", key4, e.runs(), err)
 	}
 }
@@ -150,7 +270,7 @@ func TestRenderSCADDependencyChange(t *testing.T) {
 	e.write("parts/lib.scad", "module x() {}\n")
 	res := e.write("parts/holder.scad", "include <lib.scad>\n// dep: lib.scad\n// dep: ../missing.stl\nx();\n")
 
-	_, key, err := e.r.SCAD(t.Context(), res)
+	_, key, err := scadOf(e.r, t.Context(), res)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,7 +284,7 @@ func TestRenderSCADDependencyChange(t *testing.T) {
 	if err = os.Chtimes(filepath.Join(e.docs, "parts/lib.scad"), later, later); err != nil {
 		t.Fatal(err)
 	}
-	_, key2, err := e.r.SCAD(t.Context(), res)
+	_, key2, err := scadOf(e.r, t.Context(), res)
 	if err != nil || key2 == key || e.runs() != 2 {
 		t.Fatalf("after the dependency changed: key %q (was %q), %d runs, %v", key2, key, e.runs(), err)
 	}
@@ -178,7 +298,7 @@ func TestRenderSCADDependencyChange(t *testing.T) {
 
 	// a missing file that is added renders again
 	e.write("missing.stl", "solid x\nendsolid x\n")
-	if _, key3, err := e.r.SCAD(t.Context(), res); err != nil || key3 == key2 || e.runs() != 3 {
+	if _, key3, err := scadOf(e.r, t.Context(), res); err != nil || key3 == key2 || e.runs() != 3 {
 		t.Fatalf("after adding the missing file: %d runs, %v", e.runs(), err)
 	}
 }
@@ -187,7 +307,7 @@ func TestRenderSCADFailure(t *testing.T) {
 	e := newRenderEnv(t, nil)
 	res := e.write("broken.scad", "FAIL\n")
 
-	_, _, err := e.r.SCAD(t.Context(), res)
+	_, _, err := scadOf(e.r, t.Context(), res)
 	failure := renderError(t, err)
 	if failure.Timeout || !strings.Contains(failure.Message, "syntax error in file broken.scad, line 1") {
 		t.Errorf("message %q", failure.Message)
@@ -198,13 +318,13 @@ func TestRenderSCADFailure(t *testing.T) {
 		}
 	}
 	// the failure is remembered until the tree changes
-	_, _, err = e.r.SCAD(t.Context(), res)
+	_, _, err = scadOf(e.r, t.Context(), res)
 	renderError(t, err)
 	if _, _, err = e.r.PNG(t.Context(), res, 256); err == nil || e.runs() != 1 {
 		t.Fatalf("%d runs, %v", e.runs(), err)
 	}
 	e.r.TreeChanged(&wiki.Section{Resources: []*wiki.Resource{res}})
-	_, _, _ = e.r.SCAD(t.Context(), res)
+	_, _, _ = scadOf(e.r, t.Context(), res)
 	if e.runs() != 2 {
 		t.Errorf("%d runs after a tree change, want 2", e.runs())
 	}
@@ -214,7 +334,7 @@ func TestRenderSCADTimeout(t *testing.T) {
 	e := newRenderEnv(t, func(c *configuration.ModelsConfiguration) { c.Timeout = 200 * time.Millisecond })
 	res := e.write("slow.scad", "SLEEP\n")
 	start := time.Now()
-	_, _, err := e.r.SCAD(t.Context(), res)
+	_, _, err := scadOf(e.r, t.Context(), res)
 	if failure := renderError(t, err); !failure.Timeout || !strings.Contains(failure.Message, "200ms") {
 		t.Errorf("failure %+v", failure)
 	}
@@ -222,7 +342,7 @@ func TestRenderSCADTimeout(t *testing.T) {
 		t.Errorf("the timeout took %s: openscad was not killed", d)
 	}
 	// timeouts are not remembered
-	_, _, _ = e.r.SCAD(t.Context(), res)
+	_, _, _ = scadOf(e.r, t.Context(), res)
 	if e.runs() != 2 {
 		t.Errorf("%d runs, want 2", e.runs())
 	}
@@ -251,7 +371,7 @@ func TestRenderConcurrencyLimit(t *testing.T) {
 	for _, name := range []string{"a.scad", "b.scad", "c.scad"} {
 		res := e.write(name, "SLOW\n")
 		wg.Go(func() {
-			if _, _, err := e.r.SCAD(t.Context(), res); err != nil {
+			if _, _, err := scadOf(e.r, t.Context(), res); err != nil {
 				t.Error(err)
 			}
 		})
@@ -270,12 +390,12 @@ func TestRenderCancelledWhileWaiting(t *testing.T) {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		_, _, _ = e.r.SCAD(t.Context(), busy)
+		_, _, _ = scadOf(e.r, t.Context(), busy)
 	}()
 	time.Sleep(50 * time.Millisecond)
 	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
 	defer cancel()
-	if _, _, err := e.r.SCAD(ctx, waiting); !errors.Is(err, context.DeadlineExceeded) {
+	if _, _, err := scadOf(e.r, ctx, waiting); !errors.Is(err, context.DeadlineExceeded) {
 		t.Errorf("got %v, want the context error", err)
 	}
 	<-done
@@ -303,10 +423,12 @@ func TestRenderSCADOutsideTheDocsFolder(t *testing.T) {
 		"include-link.scad":     "include <link.scad>\n",
 		"include-missing.scad":  "include <nowhere.scad>\n",
 		"include-nested.scad":   "include <nested/inner.scad>\n",
+		// "//" in a string must not hide the include from the check
+		"include-after-string.scad": "x = \"//\"; include <../secret.scad>\n",
 	} {
 		res := e.write(name, content)
 		e.write("nested/inner.scad", "/* include <ok.scad> is a comment */ use <../../secret.scad>\n")
-		_, _, err := e.r.SCAD(t.Context(), res)
+		_, _, err := scadOf(e.r, t.Context(), res)
 		if msg := renderError(t, err).Message; !strings.Contains(msg, "outside the docs folder") && !strings.Contains(msg, "<nowhere.scad> is not in") {
 			t.Errorf("%s: message %q", name, msg)
 		}
@@ -322,7 +444,7 @@ func TestRenderSCADOutsideTheDocsFolder(t *testing.T) {
 		"import-link.scad":     "link.scad",
 	} {
 		res := e.write(name, "// dep: "+dep+"\n")
-		_, _, err := e.r.SCAD(t.Context(), res)
+		_, _, err := scadOf(e.r, t.Context(), res)
 		if msg := renderError(t, err).Message; !strings.Contains(msg, "outside the docs folder") {
 			t.Errorf("%s: message %q", name, msg)
 		}
@@ -332,7 +454,7 @@ func TestRenderSCADOutsideTheDocsFolder(t *testing.T) {
 	}
 
 	// the .scad file itself may not be a link out of the docs folder
-	if _, _, err := e.r.SCAD(t.Context(), e.resource("link.scad")); !strings.Contains(renderError(t, err).Message, "outside") {
+	if _, _, err := scadOf(e.r, t.Context(), e.resource("link.scad")); !strings.Contains(renderError(t, err).Message, "outside") {
 		t.Errorf("linked source: %v", err)
 	}
 }
@@ -344,10 +466,10 @@ func TestRenderLibraryPaths(t *testing.T) {
 	}
 	e := newRenderEnv(t, func(c *configuration.ModelsConfiguration) { c.LibraryPaths = []string{lib} })
 	res := e.write("gear.scad", "use <gears.scad>\n// dep: "+filepath.Join(lib, "gears.scad")+"\ngear();\n")
-	if _, _, err := e.r.SCAD(t.Context(), res); err != nil {
+	if _, _, err := scadOf(e.r, t.Context(), res); err != nil {
 		t.Fatal(err)
 	}
-	if env := strings.Join(e.r.environment("/h", "/t"), "\n"); !strings.Contains(env, "OPENSCADPATH="+resolve(lib)) {
+	if env := strings.Join(e.r.environment("/h", "/t"), "\n"); !strings.Contains(env, "OPENSCADPATH="+e.r.libraryPaths[0]) || !e.r.allowed(filepath.Join(lib, "gears.scad")) {
 		t.Errorf("environment %s", env)
 	}
 }
@@ -416,7 +538,7 @@ func TestRendererSettings(t *testing.T) {
 	if p := missing.Previews(); !p.Thumbnails || p.OpenSCAD {
 		t.Errorf("missing binary: %+v", p)
 	}
-	if _, _, err := missing.SCAD(t.Context(), &wiki.Resource{MimeType: wiki.MimeTypeOpenSCAD}); !errors.Is(err, ErrUnavailable) {
+	if _, _, err := scadOf(missing, t.Context(), &wiki.Resource{MimeType: wiki.MimeTypeOpenSCAD}); !errors.Is(err, ErrUnavailable) {
 		t.Errorf("missing binary: %v", err)
 	}
 }
@@ -448,11 +570,11 @@ func TestRealOpenSCAD(t *testing.T) {
 	e.write("parts/lib.scad", "module peg() { cylinder(h = 10, r = 2, $fn = 24); }\n")
 	res := e.write("parts/holder.scad", "include <lib.scad>\ndifference() { cube([20, 10, 4]); translate([5, 5, -1]) cylinder(h = 6, r = 2); }\ntranslate([15, 5, 4]) peg();\n")
 
-	stl, key, err := e.r.SCAD(t.Context(), res)
+	stl, key, err := scadOf(e.r, t.Context(), res)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if tris, err := parseSTL(stl); err != nil || len(tris) < 12 {
+	if tris, err := parseBytes(stl); err != nil || len(tris) < 12 {
 		t.Fatalf("%d triangles, %v", len(tris), err)
 	}
 	if _, _, err = e.r.PNG(t.Context(), res, 256); err != nil {
@@ -462,18 +584,18 @@ func TestRealOpenSCAD(t *testing.T) {
 	if err = os.Chtimes(filepath.Join(docs, "parts/lib.scad"), later, later); err != nil {
 		t.Fatal(err)
 	}
-	if _, key2, err := e.r.SCAD(t.Context(), res); err != nil || key2 == key {
+	if _, key2, err := scadOf(e.r, t.Context(), res); err != nil || key2 == key {
 		t.Errorf("after changing the include: key %q, %v", key2, err)
 	}
 
 	broken := e.write("broken.scad", "cube(;\n")
-	_, _, err = e.r.SCAD(t.Context(), broken)
+	_, _, err = scadOf(e.r, t.Context(), broken)
 	if msg := renderError(t, err).Message; !strings.Contains(msg, "broken.scad") || strings.Contains(msg, docs) {
 		t.Errorf("message %q", msg)
 	}
 
 	escape := e.write("escape.scad", "import(\"/etc/hostname.stl\");\ncube(1);\n")
-	_, _, err = e.r.SCAD(t.Context(), escape)
+	_, _, err = scadOf(e.r, t.Context(), escape)
 	if msg := renderError(t, err).Message; !strings.Contains(msg, "outside the docs folder") {
 		t.Errorf("import outside: %q", msg)
 	}

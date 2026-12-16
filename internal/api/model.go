@@ -38,23 +38,40 @@ func (rs *RestService) getResourceModel(c *echo.Context) error {
 	if !r.Model {
 		return apiError(c, http.StatusNotFound, CodeNotFound, modelrender.ErrUnavailable.Error(), nil)
 	}
-	c.Response().Header().Set(echo.HeaderContentType, wiki.MimeTypeSTL)
 	if r.MimeType == wiki.MimeTypeSTL {
 		// the file itself, with Last-Modified and ranges
+		c.Response().Header().Set(echo.HeaderContentType, wiki.MimeTypeSTL)
 		return c.FileFS(filepath.Base(r.Path), os.DirFS(filepath.Dir(r.Path)))
 	}
 
-	data, key, err := rs.models.SCAD(c.Request().Context(), r)
+	m, err := rs.models.SCAD(c.Request().Context(), r)
 	if err != nil {
 		return rs.modelError(c, err)
 	}
-	etag := `"` + key + `"`
+	etag := `"` + m.Key + `"`
 	c.Response().Header().Set("Cache-Control", "private, no-cache")
 	c.Response().Header().Set("ETag", etag)
-	if c.Request().Header.Get("If-None-Match") == etag {
-		return c.NoContent(http.StatusNotModified)
+	if m.Path == "" {
+		// a render that could not be cached, at most server.models.maxModelBytes
+		if c.Request().Header.Get("If-None-Match") == etag {
+			return c.NoContent(http.StatusNotModified)
+		}
+		return c.Blob(http.StatusOK, wiki.MimeTypeSTL, m.Data)
 	}
-	return c.Blob(http.StatusOK, wiki.MimeTypeSTL, data)
+	// streamed from the cache; ServeContent answers If-None-Match with the ETag set above
+	f, err := os.Open(m.Path)
+	if err != nil {
+		return rs.ReturnError(c, err)
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return rs.ReturnError(c, err)
+	}
+	// only now: an error answer before is JSON
+	c.Response().Header().Set(echo.HeaderContentType, wiki.MimeTypeSTL)
+	http.ServeContent(c.Response(), c.Request(), "model.stl", info.ModTime(), f)
+	return nil
 }
 
 // modelThumbnail answers GET /resource/:id/thumbnail/ for a model

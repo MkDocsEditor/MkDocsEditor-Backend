@@ -4439,7 +4439,8 @@ components:
     ModelRenderFailed:
       description: |
         The model cannot be rendered. `code` is `model-render-failed` (OpenSCAD failed, the
-        model uses files outside the docs folder, or it is not a readable STL file) or
+        model uses files outside the docs folder, the STL is larger than
+        `server.models.maxModelBytes`, or it is not a readable STL file) or
         `model-render-timeout` (the render took longer than the configured timeout).
         `message` is OpenSCAD's error output, trimmed, with paths relative to the docs folder.
       content:

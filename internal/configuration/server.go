@@ -44,6 +44,9 @@ type (
 		MaxConcurrent int `yaml:"maxConcurrent"`
 		// MemoryLimit is the address space limit of openscad in MiB (default 2048, -1: none)
 		MemoryLimit int `yaml:"memoryLimit"`
+		// MaxModelBytes is the largest STL that openscad may write and that gets a thumbnail
+		// (default 256 MiB)
+		MaxModelBytes int64 `yaml:"maxModelBytes"`
 		// LibraryPaths are folders outside the docs folder that .scad files may use, for
 		// libraries like BOSL2. They become OPENSCADPATH.
 		LibraryPaths []string `yaml:"libraryPaths"`

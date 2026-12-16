@@ -4,16 +4,17 @@
 package modelrender
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"log"
 	"os"
 	"os/exec"
 	"path/filepath"
-	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -32,6 +33,9 @@ const (
 	defaultTimeout       = 60 * time.Second
 	defaultMaxConcurrent = 2
 	defaultMemoryLimit   = 2048
+
+	// failureTTL is how long a failed render is remembered at most
+	failureTTL = 10 * time.Minute
 )
 
 // ErrUnavailable is returned for resources that this server does not render: no model, or
@@ -42,48 +46,75 @@ var ErrUnavailable = errors.New("this file is not rendered")
 type Renderer struct {
 	previews wiki.ModelPreviews
 
-	// binary is the absolute path of openscad, shell the absolute path of sh for the memory
-	// limit ("" without a limit)
+	// binary is the absolute path of openscad, shell the absolute path of sh for the limits
+	// ("" without limits)
 	binary         string
 	shell          string
 	memoryLimitKiB int
+	maxModelBytes  int64
 	timeout        time.Duration
-	// root is the docs folder, realRoot the same with symbolic links resolved
+	// root is the absolute docs folder, realRoot the same with symbolic links resolved
 	root     string
 	realRoot string
 	// libraryPaths are the folders outside the docs folder that .scad files may use, resolved
 	libraryPaths []string
-	// dir is the cache folder
+	// dir is the absolute cache folder
 	dir   string
 	slots chan struct{}
 
-	stlFlights flightGroup[stlResult]
+	stlFlights flightGroup[Model]
 	pngFlights flightGroup[[]byte]
 
-	// failures are the render errors per source version, until the next tree change. A
-	// broken model is not rendered again on every request, and a change to any file of the
-	// wiki (also a missing file that was added) tries again.
+	// failures are the render errors per source version, until the next tree change or for
+	// failureTTL. A broken model is not rendered again on every request, and a change to any
+	// file of the wiki (also a missing file that was added) tries again; a change in a library
+	// folder after failureTTL.
 	failMu   sync.Mutex
-	failures map[string]*RenderError
+	failures map[string]failure
 }
 
-type stlResult struct {
-	data []byte
-	// key names this version of the render: the source and its dependencies
-	key string
+type failure struct {
+	err  *RenderError
+	time time.Time
+}
+
+// Model is the STL render of a .scad file
+type Model struct {
+	// Path is the cached render. It is "" for a render that could not be cached, then Data
+	// has it.
+	Path string
+	Data []byte
+	// Key names this version of the render: the source and the files it read
+	Key string
 }
 
 // New creates a Renderer. It checks for the openscad binary and logs what is rendered.
 func New(conf configuration.ModelsConfiguration, docsRoot, stateDir string) *Renderer {
+	root, err := filepath.Abs(docsRoot)
+	if err != nil {
+		root = filepath.Clean(docsRoot)
+	}
+	state, err := filepath.Abs(stateDir)
+	if err != nil {
+		state = filepath.Clean(stateDir)
+	}
 	r := &Renderer{
-		root:     filepath.Clean(docsRoot),
-		realRoot: resolve(docsRoot),
-		dir:      filepath.Join(stateDir, cacheDir),
-		timeout:  conf.Timeout,
-		failures: map[string]*RenderError{},
+		root:          root,
+		dir:           filepath.Join(state, cacheDir),
+		timeout:       conf.Timeout,
+		maxModelBytes: conf.MaxModelBytes,
+		failures:      map[string]failure{},
+	}
+	if real, ok := resolve(root); ok {
+		r.realRoot = real
+	} else {
+		r.realRoot = root
 	}
 	if r.timeout <= 0 {
 		r.timeout = defaultTimeout
+	}
+	if r.maxModelBytes <= 0 {
+		r.maxModelBytes = defaultMaxModelBytes
 	}
 	maxConcurrent := conf.MaxConcurrent
 	if maxConcurrent <= 0 {
@@ -114,13 +145,15 @@ func New(conf configuration.ModelsConfiguration, docsRoot, stateDir string) *Ren
 	r.previews.OpenSCAD = true
 
 	for _, p := range conf.LibraryPaths {
-		if abs, err := filepath.Abs(p); err == nil {
-			r.libraryPaths = append(r.libraryPaths, resolve(abs))
+		if real, ok := resolve(p); ok {
+			r.libraryPaths = append(r.libraryPaths, real)
 		}
 	}
 	// the libraries that come with OpenSCAD (MCAD), public files
-	if bundled := resolve(filepath.Join(filepath.Dir(resolve(binary)), "..", "share", "openscad", "libraries")); isDir(bundled) {
-		r.libraryPaths = append(r.libraryPaths, bundled)
+	if real, ok := resolve(binary); ok {
+		if bundled, ok := resolve(filepath.Join(filepath.Dir(real), "..", "share", "openscad", "libraries")); ok && isDir(bundled) {
+			r.libraryPaths = append(r.libraryPaths, bundled)
+		}
 	}
 
 	memoryLimit := conf.MemoryLimit
@@ -144,14 +177,12 @@ func (r *Renderer) Previews() wiki.ModelPreviews {
 	return r.previews
 }
 
-// SCAD returns the STL render of a .scad resource and a key that changes with every version of
-// the file and of the files it uses
-func (r *Renderer) SCAD(ctx context.Context, res *wiki.Resource) ([]byte, string, error) {
+// SCAD returns the STL render of a .scad resource
+func (r *Renderer) SCAD(ctx context.Context, res *wiki.Resource) (Model, error) {
 	if res.MimeType != wiki.MimeTypeOpenSCAD || !r.previews.OpenSCAD {
-		return nil, "", ErrUnavailable
+		return Model{}, ErrUnavailable
 	}
-	s, err := r.scad(ctx, res)
-	return s.data, s.key, err
+	return r.scad(ctx, res)
 }
 
 // PNG returns the thumbnail of a model, a PNG whose longer side is size pixels, and a key that
@@ -161,7 +192,7 @@ func (r *Renderer) PNG(ctx context.Context, res *wiki.Resource, size int) ([]byt
 		return nil, "", ErrUnavailable
 	}
 	var key string
-	var stl []byte
+	var model Model
 	if res.MimeType == wiki.MimeTypeOpenSCAD {
 		// a cached thumbnail does not need the STL
 		if scadKey, ok := r.cachedSCADKey(sourceKey(res)); ok {
@@ -170,13 +201,14 @@ func (r *Renderer) PNG(ctx context.Context, res *wiki.Resource, size int) ([]byt
 				return data, key, nil
 			}
 		}
-		s, err := r.scad(ctx, res)
-		if err != nil {
+		var err error
+		if model, err = r.scad(ctx, res); err != nil {
 			return nil, "", err
 		}
-		key, stl = s.key, s.data
+		key = model.Key
 	} else {
 		key = sourceKey(res)
+		model.Path = res.Path
 	}
 	key += "-" + strconv.Itoa(size)
 	file := filepath.Join(r.dir, key+".png")
@@ -191,7 +223,7 @@ func (r *Renderer) PNG(ctx context.Context, res *wiki.Resource, size int) ([]byt
 			return nil, err
 		}
 		defer r.release()
-		png, err := makePNG(res.Path, stl, size)
+		png, err := r.makePNG(model, size)
 		var failure *RenderError
 		if errors.As(err, &failure) {
 			r.remember(key, failure)
@@ -199,100 +231,120 @@ func (r *Renderer) PNG(ctx context.Context, res *wiki.Resource, size int) ([]byt
 		if err != nil {
 			return nil, err
 		}
-		r.store(file, png)
+		if model.Path != "" {
+			// a render that could not be cached gets no cached thumbnail either
+			r.store(file, png)
+		}
 		return png, nil
 	})
 	return data, key, err
 }
 
 // scad returns the STL of a .scad file, from the cache or rendered
-func (r *Renderer) scad(ctx context.Context, res *wiki.Resource) (stlResult, error) {
+func (r *Renderer) scad(ctx context.Context, res *wiki.Resource) (Model, error) {
 	src := sourceKey(res)
-	if s, ok := r.cachedSCAD(src); ok {
-		return s, nil
+	if m, ok := r.cachedSCAD(src); ok {
+		return m, nil
 	}
 	if failure := r.failure(src); failure != nil {
-		return stlResult{}, failure
+		return Model{}, failure
 	}
-	return r.stlFlights.do(ctx, src, func(ctx context.Context) (stlResult, error) {
+	return r.stlFlights.do(ctx, src, func(ctx context.Context) (Model, error) {
 		if err := r.acquire(ctx); err != nil {
-			return stlResult{}, err
+			return Model{}, err
 		}
 		defer r.release()
 		// a request that waited for the slot may find the render of the request before it
-		if s, ok := r.cachedSCAD(src); ok {
-			return s, nil
+		if m, ok := r.cachedSCAD(src); ok {
+			return m, nil
 		}
-		s, err := r.renderSCAD(ctx, res, src)
+		m, err := r.renderSCAD(ctx, res, src)
 		var failure *RenderError
 		if errors.As(err, &failure) && !failure.Timeout {
 			// timeouts depend on the load too, so they are tried again
 			r.remember(src, failure)
 		}
-		return s, err
+		return m, err
 	})
 }
 
 // renderSCAD runs openscad and caches the result
-func (r *Renderer) renderSCAD(ctx context.Context, res *wiki.Resource, src string) (stlResult, error) {
-	if !r.allowed(res.Path) {
-		return stlResult{}, &RenderError{Message: "the file is outside the docs folder"}
+func (r *Renderer) renderSCAD(ctx context.Context, res *wiki.Resource, src string) (Model, error) {
+	path, err := filepath.Abs(res.Path)
+	if err != nil {
+		return Model{}, err
 	}
-	if err := os.MkdirAll(r.dir, 0o750); err != nil {
-		return stlResult{}, err
+	if !r.allowed(path) {
+		return Model{}, &RenderError{Message: "the file is outside the docs folder"}
+	}
+	if err = os.MkdirAll(r.dir, 0o750); err != nil {
+		return Model{}, err
 	}
 	tmp, err := os.MkdirTemp(r.dir, ".render-")
 	if err != nil {
-		return stlResult{}, err
+		return Model{}, err
 	}
 	defer func() { _ = os.RemoveAll(tmp) }()
 
-	data, deps, err := r.runSCAD(ctx, res.Path, tmp)
+	out, err := r.runSCAD(ctx, path, tmp, r.manifest(src).Deps)
 	if err != nil {
-		return stlResult{}, err
+		return Model{}, err
 	}
-	key := src + "-" + depsKey(deps)
-	manifest, err := json.Marshal(scadManifest{Deps: deps})
-	if err == nil {
-		// older renders of this version of the source are stale
-		r.removeMatching(func(name string) bool { return strings.HasPrefix(name, src+"-") })
-		r.store(filepath.Join(r.dir, key+".stl"), data)
-		r.store(filepath.Join(r.dir, src+".deps"), manifest)
+	key := src + "-" + depsKey(out.deps)
+	if !out.stable {
+		// a file changed during the render: the render may show the old version, so it is
+		// served once and rendered again on the next request
+		data, err := os.ReadFile(out.stl)
+		return Model{Data: data, Key: key}, err
 	}
-	return stlResult{data: data, key: key}, nil
+	manifest, err := json.Marshal(scadManifest{Deps: out.deps})
+	if err != nil {
+		return Model{}, err
+	}
+	// older renders of this version of the source are stale
+	r.removeMatching(func(name string) bool { return strings.HasPrefix(name, src+"-") })
+	cached := filepath.Join(r.dir, key+".stl")
+	if err = os.Rename(out.stl, cached); err != nil {
+		log.Printf("Unable to cache the model render %s: %v", filepath.Base(cached), err)
+		data, err := os.ReadFile(out.stl)
+		return Model{Data: data, Key: key}, err
+	}
+	r.store(filepath.Join(r.dir, src+".deps"), manifest)
+	return Model{Path: cached, Key: key}, nil
 }
 
-// scadManifest is the content of <source key>.deps: the files the last render read
+// scadManifest is the content of <source key>.deps: the files the last render read or looked
+// for
 type scadManifest struct {
 	Deps []string `json:"deps"`
 }
 
+func (r *Renderer) manifest(src string) scadManifest {
+	var m scadManifest
+	if data, err := os.ReadFile(filepath.Join(r.dir, src+".deps")); err == nil {
+		_ = json.Unmarshal(data, &m)
+	}
+	return m
+}
+
 // cachedSCAD finds the render of the current version of a .scad file and of the files it read
-func (r *Renderer) cachedSCAD(src string) (stlResult, bool) {
+func (r *Renderer) cachedSCAD(src string) (Model, bool) {
 	key, ok := r.cachedSCADKey(src)
 	if !ok {
-		return stlResult{}, false
+		return Model{}, false
 	}
-	stl, err := os.ReadFile(filepath.Join(r.dir, key+".stl"))
-	if err != nil {
-		return stlResult{}, false
-	}
-	return stlResult{data: stl, key: key}, true
+	return Model{Path: filepath.Join(r.dir, key+".stl"), Key: key}, true
 }
 
 // cachedSCADKey is the key of the cached render of the current version of a .scad file and of
 // the files it read, if there is one
 func (r *Renderer) cachedSCADKey(src string) (string, bool) {
-	data, err := os.ReadFile(filepath.Join(r.dir, src+".deps"))
-	if err != nil {
-		return "", false
-	}
-	var m scadManifest
-	if json.Unmarshal(data, &m) != nil {
+	m := r.manifest(src)
+	if m.Deps == nil {
 		return "", false
 	}
 	key := src + "-" + depsKey(m.Deps)
-	if _, err = os.Stat(filepath.Join(r.dir, key+".stl")); err != nil {
+	if _, err := os.Stat(filepath.Join(r.dir, key+".stl")); err != nil {
 		return "", false
 	}
 	return key, true
@@ -304,17 +356,11 @@ func sourceKey(res *wiki.Resource) string {
 }
 
 // depsKey names the versions of the files a render read: their paths, sizes and modification
-// times. A missing file counts too, so adding it renders again.
+// times. A missing file counts too, so adding it renders again. deps are sorted.
 func depsKey(deps []string) string {
-	sorted := slices.Clone(deps)
-	slices.Sort(sorted)
 	var b strings.Builder
-	for _, d := range sorted {
-		if info, err := os.Stat(d); err == nil {
-			fmt.Fprintf(&b, "%s|%d|%d\n", d, info.Size(), info.ModTime().UnixNano())
-		} else {
-			fmt.Fprintf(&b, "%s|-\n", d)
-		}
+	for _, d := range deps {
+		fmt.Fprintf(&b, "%s|%s\n", d, fileVersion(d))
 	}
 	return hash(b.String())
 }
@@ -386,13 +432,17 @@ func (r *Renderer) store(path string, data []byte) {
 func (r *Renderer) failure(key string) *RenderError {
 	r.failMu.Lock()
 	defer r.failMu.Unlock()
-	return r.failures[key]
+	f, ok := r.failures[key]
+	if !ok || time.Since(f.time) > failureTTL {
+		return nil
+	}
+	return f.err
 }
 
-func (r *Renderer) remember(key string, failure *RenderError) {
+func (r *Renderer) remember(key string, err *RenderError) {
 	r.failMu.Lock()
 	defer r.failMu.Unlock()
-	r.failures[key] = failure
+	r.failures[key] = failure{err: err, time: time.Now()}
 }
 
 // acquire waits for one of the limited render slots
@@ -409,22 +459,29 @@ func (r *Renderer) release() {
 	<-r.slots
 }
 
-// makePNG draws the thumbnail of an STL file, or of stl when it is not nil. Problems of the
+// makePNG draws the thumbnail of an STL file, or of m.Data without a path. Problems of the
 // model are *RenderError.
-func makePNG(path string, stl []byte, size int) ([]byte, error) {
-	if stl == nil {
-		info, err := os.Stat(path)
+func (r *Renderer) makePNG(m Model, size int) ([]byte, error) {
+	var src io.Reader
+	var n int64
+	if m.Path != "" {
+		f, err := os.Open(m.Path)
 		if err != nil {
 			return nil, err
 		}
-		if info.Size() > maxModelBytes {
-			return nil, &RenderError{Message: fmt.Sprintf("the model has more than %d MiB", maxModelBytes>>20)}
-		}
-		if stl, err = os.ReadFile(path); err != nil {
+		defer func() { _ = f.Close() }()
+		info, err := f.Stat()
+		if err != nil {
 			return nil, err
 		}
+		src, n = f, info.Size()
+	} else {
+		src, n = bytes.NewReader(m.Data), int64(len(m.Data))
 	}
-	tris, err := parseSTL(stl)
+	if n > r.maxModelBytes {
+		return nil, r.tooLargeError()
+	}
+	tris, err := parseSTL(src, n)
 	if err != nil {
 		return nil, &RenderError{Message: err.Error()}
 	}

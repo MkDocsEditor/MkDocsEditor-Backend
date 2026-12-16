@@ -5,10 +5,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io/fs"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -24,29 +26,51 @@ const (
 	maxIncludes = 1000
 )
 
-// runSCAD renders a .scad file to STL with openscad in tmp and returns the STL and the files
-// it read. It fails with a *RenderError when openscad fails, takes too long or used files
-// outside the allowed folders.
-func (r *Renderer) runSCAD(ctx context.Context, path, tmp string) ([]byte, []string, error) {
-	if err := r.checkIncludes(path); err != nil {
-		return nil, nil, err
+// renderOutput is a successful openscad run
+type renderOutput struct {
+	// stl is the path of the render in the work folder
+	stl string
+	// deps are the files the run read or looked for: the dependency file of openscad and the
+	// files of the include check, also the candidates it did not find
+	deps []string
+	// stable is false when one of deps changed while openscad ran; the render must not be
+	// cached then
+	stable bool
+}
+
+// runSCAD renders a .scad file to STL with openscad in tmp. It fails with a *RenderError when
+// openscad fails, takes too long, used files outside the allowed folders or wrote a too large
+// model. path must be absolute. known are the files of the previous render of this source,
+// whose versions are compared before and after the run like those of the include check.
+func (r *Renderer) runSCAD(ctx context.Context, path, tmp string, known []string) (renderOutput, error) {
+	scanned, err := r.checkIncludes(path)
+	if err != nil {
+		return renderOutput{}, err
 	}
 	out := filepath.Join(tmp, "model.stl")
 	depsFile := filepath.Join(tmp, "deps.d")
 	home := filepath.Join(tmp, "home")
-	if err := os.Mkdir(home, 0o700); err != nil {
-		return nil, nil, err
+	if err = os.Mkdir(home, 0o700); err != nil {
+		return renderOutput{}, err
 	}
+	before := map[string]string{}
+	for _, f := range append(slices.Clone(known), scanned...) {
+		before[f] = fileVersion(f)
+	}
+	start := time.Now()
 
 	ctx, cancel := context.WithTimeout(ctx, r.timeout)
 	defer cancel()
-	// every argument is a path the server made absolute, so none starts with "-"
+	// every argument is an absolute path made by the server, so none starts with "-"
 	args := []string{"-o", out, "-d", depsFile, path}
 	name := r.binary
 	if r.shell != "" {
-		// ulimit applies to the shell, exec hands it to openscad; $0 is the limit
+		// ulimit applies to the shell, exec hands it to openscad. $0 is the address space in
+		// KiB, $1 the file size in blocks of 512 bytes (POSIX; a shell that counts 1024 bytes
+		// allows twice that, the size check after the run still applies).
 		name = r.shell
-		args = append([]string{"-c", `ulimit -v "$0" && exec "$@"`, strconv.Itoa(r.memoryLimitKiB), r.binary}, args...)
+		args = append([]string{"-c", `ulimit -v "$0" && ulimit -f "$1" && shift && exec "$@"`,
+			strconv.Itoa(r.memoryLimitKiB), strconv.FormatInt(r.maxModelBytes/512+1, 10), r.binary}, args...)
 	}
 	// the binaries come from the configuration, the arguments are paths made by the server
 	cmd := exec.CommandContext(ctx, name, args...) //nolint:gosec // see above
@@ -58,37 +82,76 @@ func (r *Renderer) runSCAD(ctx context.Context, path, tmp string) ([]byte, []str
 	cmd.Stdout = output
 	cmd.Stderr = output
 
-	if err := cmd.Run(); err != nil {
+	if err = cmd.Run(); err != nil {
 		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
-			return nil, nil, &RenderError{Timeout: true, Message: fmt.Sprintf("rendering took longer than %s", r.timeout)}
+			return renderOutput{}, &RenderError{Timeout: true, Message: fmt.Sprintf("rendering took longer than %s", r.timeout)}
 		}
 		if ctx.Err() != nil {
-			return nil, nil, ctx.Err()
+			return renderOutput{}, ctx.Err()
+		}
+		if size(out) >= r.maxModelBytes {
+			// the file size limit stopped openscad
+			return renderOutput{}, r.tooLargeError()
 		}
 		var exit *exec.ExitError
 		if !errors.As(err, &exit) {
-			return nil, nil, fmt.Errorf("unable to run openscad: %w", err)
+			return renderOutput{}, fmt.Errorf("unable to run openscad: %w", err)
 		}
-		return nil, nil, &RenderError{Message: r.cleanMessage(output.String(), tmp, exit.ExitCode())}
+		return renderOutput{}, &RenderError{Message: r.cleanMessage(output.String(), tmp, exit.ExitCode())}
 	}
 
 	deps, err := readDeps(depsFile, cmd.Dir)
 	if err != nil {
-		return nil, nil, fmt.Errorf("unable to read the dependencies of %s: %w", path, err)
+		return renderOutput{}, fmt.Errorf("unable to read the dependencies of %s: %w", path, err)
 	}
 	for _, d := range deps {
 		if !r.allowed(d) {
-			return nil, nil, &RenderError{Message: fmt.Sprintf("the model uses %s, which is outside the docs folder", r.shortPath(d))}
+			// without the path, it would show the server's file system
+			return renderOutput{}, &RenderError{Message: "the model uses a file outside the docs folder"}
 		}
 	}
-	data, err := os.ReadFile(out)
+	switch n := size(out); {
+	case n < 0:
+		return renderOutput{}, fmt.Errorf("openscad wrote no render of %s", path)
+	case n == 0:
+		return renderOutput{}, &RenderError{Message: errEmptyModel.Error()}
+	case n > r.maxModelBytes:
+		return renderOutput{}, r.tooLargeError()
+	}
+
+	all := slices.Compact(slices.Sorted(slices.Values(append(deps, scanned...))))
+	stable := true
+	for _, f := range all {
+		if v, ok := before[f]; ok {
+			stable = stable && v == fileVersion(f)
+		} else if info, err := os.Stat(f); err == nil && !info.ModTime().Before(start) {
+			// a file only openscad knew about, changed since the run started
+			stable = false
+		}
+	}
+	return renderOutput{stl: out, deps: all, stable: stable}, nil
+}
+
+func (r *Renderer) tooLargeError() *RenderError {
+	return &RenderError{Message: fmt.Sprintf("the model has more than %d MiB", r.maxModelBytes>>20)}
+}
+
+// size is the size of a file, -1 when it is missing
+func size(path string) int64 {
+	info, err := os.Stat(path)
 	if err != nil {
-		return nil, nil, fmt.Errorf("unable to read the render of %s: %w", path, err)
+		return -1
 	}
-	if len(data) == 0 {
-		return nil, nil, &RenderError{Message: errEmptyModel.Error()}
+	return info.Size()
+}
+
+// fileVersion is the size and modification time of a file, "-" when it is missing
+func fileVersion(path string) string {
+	info, err := os.Stat(path)
+	if err != nil {
+		return "-"
 	}
-	return data, deps, nil
+	return fmt.Sprintf("%d|%d", info.Size(), info.ModTime().UnixNano())
 }
 
 // environment is all that openscad gets from the environment: none of the server's variables
@@ -173,12 +236,28 @@ var (
 	commentPattern = regexp.MustCompile(`(?s)/\*.*?\*/|//[^\n]*`)
 )
 
+// includeNames returns the names of the include and use statements of a source. Stripping the
+// comments does not know string literals, so "//" in a string could hide a statement: the
+// statements of the raw source count too, also those in comments (fail closed).
+func includeNames(src []byte) []string {
+	var names []string
+	for _, text := range [][]byte{commentPattern.ReplaceAll(src, nil), src} {
+		for _, m := range includePattern.FindAllSubmatch(text, -1) {
+			names = append(names, string(m[1]))
+		}
+	}
+	return slices.Compact(slices.Sorted(slices.Values(names)))
+}
+
 // checkIncludes refuses a .scad file whose include and use statements, also in the files they
 // include, name files outside the docs folder and the library folders. It runs before
 // openscad, so openscad does not even parse such files. import() and surface() take
-// expressions, those files are checked after the render in the dependencies.
-func (r *Renderer) checkIncludes(path string) error {
+// expressions, those files are checked after the render in the dependencies. It returns the
+// files it found and the candidates it looked for in vain: a file added there later changes
+// the render.
+func (r *Renderer) checkIncludes(path string) ([]string, error) {
 	seen := map[string]bool{}
+	var files []string
 	queue := []string{path}
 	for len(queue) > 0 {
 		file := queue[0]
@@ -187,30 +266,34 @@ func (r *Renderer) checkIncludes(path string) error {
 			continue
 		}
 		seen[file] = true
+		files = append(files, file)
 		if len(seen) > maxIncludes {
-			return &RenderError{Message: fmt.Sprintf("the model includes more than %d files", maxIncludes)}
+			return nil, &RenderError{Message: fmt.Sprintf("the model includes more than %d files", maxIncludes)}
 		}
 		src, err := os.ReadFile(file)
 		if err != nil {
-			return fmt.Errorf("unable to read %s: %w", file, err)
+			return nil, fmt.Errorf("unable to read %s: %w", file, err)
 		}
-		for _, m := range includePattern.FindAllSubmatch(commentPattern.ReplaceAll(src, nil), -1) {
-			name := string(m[1])
-			found, err := r.findInclude(filepath.Dir(file), name)
+		for _, name := range includeNames(src) {
+			found, missing, err := r.findInclude(filepath.Dir(file), name)
 			if err != nil {
-				return err
+				return nil, err
 			}
+			files = append(files, missing...)
 			if strings.EqualFold(filepath.Ext(found), ".scad") {
 				queue = append(queue, found)
+			} else {
+				files = append(files, found)
 			}
 		}
 	}
-	return nil
+	return files, nil
 }
 
 // findInclude finds the file of "include <name>" like openscad: next to the including file,
-// then in the library folders. Only files in the allowed folders count.
-func (r *Renderer) findInclude(dir, name string) (string, error) {
+// then in the library folders. Only files in the allowed folders count. It also returns the
+// candidates before the file that do not exist.
+func (r *Renderer) findInclude(dir, name string) (string, []string, error) {
 	candidates := []string{name}
 	if !filepath.IsAbs(name) {
 		candidates = []string{filepath.Join(dir, name)}
@@ -218,23 +301,31 @@ func (r *Renderer) findInclude(dir, name string) (string, error) {
 			candidates = append(candidates, filepath.Join(lib, name))
 		}
 	}
+	var missing []string
 	for _, c := range candidates {
+		c = filepath.Clean(c)
 		info, err := os.Stat(c) //nolint:gosec // only stat, the path is checked right after
 		if err != nil || info.IsDir() {
+			if r.allowed(c) {
+				missing = append(missing, c)
+			}
 			continue
 		}
 		if !r.allowed(c) {
-			return "", &RenderError{Message: fmt.Sprintf("<%s> is outside the docs folder", name)}
+			return "", nil, &RenderError{Message: fmt.Sprintf("<%s> is outside the docs folder", name)}
 		}
-		return c, nil
+		return c, missing, nil
 	}
-	return "", &RenderError{Message: fmt.Sprintf("<%s> is not in the docs folder or a library folder", name)}
+	return "", nil, &RenderError{Message: fmt.Sprintf("<%s> is not in the docs folder or a library folder", name)}
 }
 
 // allowed reports whether a path, with its symbolic links resolved, is inside the docs folder
 // or a library folder
 func (r *Renderer) allowed(path string) bool {
-	real := resolve(path)
+	real, ok := resolve(path)
+	if !ok {
+		return false
+	}
 	for _, root := range append([]string{r.realRoot}, r.libraryPaths...) {
 		if rel, err := filepath.Rel(root, real); err == nil && (rel == "." || filepath.IsLocal(rel)) {
 			return true
@@ -243,26 +334,25 @@ func (r *Renderer) allowed(path string) bool {
 	return false
 }
 
-// resolve resolves the symbolic links of a path. Of a missing file, it resolves the folder.
-func resolve(path string) string {
-	path = filepath.Clean(path)
+// resolve makes a path absolute and resolves its symbolic links. Of a missing file, it
+// resolves the folder. A symbolic link that points nowhere is not resolved (false): it may
+// point out of the docs folder once its target exists.
+func resolve(path string) (string, bool) {
+	path, err := filepath.Abs(path)
+	if err != nil {
+		return "", false
+	}
 	if real, err := filepath.EvalSymlinks(path); err == nil {
-		return real
+		return real, true
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+		// it exists, so it is a link that points nowhere, or it cannot be checked
+		return "", false
 	}
 	if real, err := filepath.EvalSymlinks(filepath.Dir(path)); err == nil {
-		return filepath.Join(real, filepath.Base(path))
+		return filepath.Join(real, filepath.Base(path)), true
 	}
-	return path
-}
-
-// shortPath shows a path relative to the docs folder when it is in there
-func (r *Renderer) shortPath(path string) string {
-	for _, root := range []string{r.root, r.realRoot} {
-		if rel, err := filepath.Rel(root, path); err == nil && filepath.IsLocal(rel) {
-			return filepath.ToSlash(rel)
-		}
-	}
-	return path
+	return "", false
 }
 
 // noise are the openscad lines that say nothing about an error

@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"slices"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -190,7 +191,7 @@ func TestModelEndpoints(t *testing.T) {
 	for name, code := range map[string]string{"broken.scad": CodeModelRenderFailed, "slow.scad": CodeModelRenderTimeout} {
 		for _, path := range []string{"/model/", "/thumbnail/?size=256"} {
 			rec = e.do(http.MethodGet, "/resource/"+e.resource(name).ID+path, nil, "")
-			expectStatus(t, rec, http.StatusUnprocessableEntity)
+			expectJSONError(t, rec, http.StatusUnprocessableEntity)
 			if got := decode[ErrorResult](t, rec); got.Code != code || got.Message == "" {
 				t.Errorf("%s %s: %+v", name, path, got)
 			}
@@ -202,7 +203,18 @@ func TestModelEndpoints(t *testing.T) {
 	}
 
 	// other resources have no model
-	expectStatus(t, e.do(http.MethodGet, "/resource/unknown/model/", nil, ""), http.StatusNotFound)
+	expectJSONError(t, e.do(http.MethodGet, "/resource/unknown/model/", nil, ""), http.StatusNotFound)
+	expectJSONError(t, e.do(http.MethodGet, "/resource/unknown/thumbnail/", nil, ""), http.StatusNotFound)
+}
+
+// expectJSONError checks the status and that an error answer is JSON, not the content type of
+// a model or thumbnail
+func expectJSONError(t *testing.T, rec *httptest.ResponseRecorder, status int) {
+	t.Helper()
+	expectStatus(t, rec, status)
+	if ct := rec.Header().Get("Content-Type"); !strings.HasPrefix(ct, "application/json") {
+		t.Errorf("Content-Type %q of a %d, want application/json", ct, status)
+	}
 }
 
 func TestModelRenderingDisabled(t *testing.T) {
@@ -212,9 +224,9 @@ func TestModelRenderingDisabled(t *testing.T) {
 		t.Errorf("box %+v, holder %+v", box, holder)
 	}
 	expectStatus(t, e.do(http.MethodGet, "/resource/"+box.ID+"/model/", nil, ""), http.StatusOK)
-	expectStatus(t, e.do(http.MethodGet, "/resource/"+box.ID+"/thumbnail/", nil, ""), http.StatusNotFound)
-	expectStatus(t, e.do(http.MethodGet, "/resource/"+holder.ID+"/model/", nil, ""), http.StatusNotFound)
-	expectStatus(t, e.do(http.MethodGet, "/resource/"+holder.ID+"/thumbnail/", nil, ""), http.StatusNotFound)
+	expectJSONError(t, e.do(http.MethodGet, "/resource/"+box.ID+"/thumbnail/", nil, ""), http.StatusNotFound)
+	expectJSONError(t, e.do(http.MethodGet, "/resource/"+holder.ID+"/model/", nil, ""), http.StatusNotFound)
+	expectJSONError(t, e.do(http.MethodGet, "/resource/"+holder.ID+"/thumbnail/", nil, ""), http.StatusNotFound)
 }
 
 func TestModelWithoutOpenSCAD(t *testing.T) {
@@ -224,5 +236,5 @@ func TestModelWithoutOpenSCAD(t *testing.T) {
 		t.Errorf("box %+v, holder %+v", box, holder)
 	}
 	expectStatus(t, e.do(http.MethodGet, "/resource/"+box.ID+"/thumbnail/", nil, ""), http.StatusOK)
-	expectStatus(t, e.do(http.MethodGet, "/resource/"+holder.ID+"/model/", nil, ""), http.StatusNotFound)
+	expectJSONError(t, e.do(http.MethodGet, "/resource/"+holder.ID+"/model/", nil, ""), http.StatusNotFound)
 }
