@@ -135,6 +135,8 @@ func (rs *RestService) getDocumentChanges(c *echo.Context) error {
 		if base, since, err = rs.sync.ReadContentAt(d, s); err != nil {
 			return rs.revisionError(c, err)
 		}
+		// a revision from before the text was normalized: the live text has LF
+		base = wiki.NormalizeLineEndings(base)
 		resp.Since = &ChangesSince{Time: formatTime(since), SeenToken: s}
 		sinceToken = s
 	}

@@ -4,6 +4,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
 	automerge "github.com/automerge/automerge-go"
 )
 
@@ -97,5 +98,61 @@ func TestApplyNormalizedSplices(t *testing.T) {
 	}
 	if want := []splice{{pos: 3, del: 5}, {pos: 10, insert: "!"}}; !slices.Equal(applied, want) {
 		t.Errorf("applied %+v, want %+v", applied, want)
+	}
+}
+
+// Edits and writes on a text with lone "\r", as ApplyEdits and WriteContent place them: a
+// splice that puts a "\n" right after a lone "\r" must not turn it into a CRLF, which would
+// shift the splices after it or run past the end of the text
+func TestNormalizedSplicesAcrossLoneCR(t *testing.T) {
+	apply := func(t *testing.T, raw string, splices []splice) string {
+		t.Helper()
+		doc := automerge.New()
+		if err := doc.Path(ContentKey).Set(automerge.NewText(raw)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := applyNormalizedSplices(doc.Path(ContentKey).Text(), raw, splices); err != nil {
+			t.Fatal(err)
+		}
+		got, err := ContentText(doc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return wiki.NormalizeLineEndings(got)
+	}
+	for _, c := range []struct {
+		raw   string
+		edits []TextEdit
+		want  string
+	}{
+		{"a\rb cdef", []TextEdit{{"a\nb", "a\n\nb"}, {"cd", "cZ"}}, "a\n\nb cZef"},
+		{"a\rX\ncdef", []TextEdit{{"X\nc", "\nc"}, {"de", "dZ"}}, "a\n\ncdZf"},
+		{"a\rX\ncd", []TextEdit{{"X", ""}, {"cd", "cZ"}}, "a\n\ncZ"},
+	} {
+		splices, err := placeEdits(wiki.NormalizeLineEndings(c.raw), c.edits)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := apply(t, c.raw, splices); got != c.want {
+			t.Errorf("edits %v on %q: %q, want %q", c.edits, c.raw, got, c.want)
+		}
+	}
+	for _, c := range []struct{ base, content string }{
+		{"a\rX\ncdef\n", "a\n\ncdeZf\n"},
+		{"line\rmiddle\nend of text", "line\n\nmiddle\nend of TEXT"},
+	} {
+		if got := apply(t, c.base, diffSplices(wiki.NormalizeLineEndings(c.base), c.content)); got != c.content {
+			t.Errorf("write %q on %q: %q", c.content, c.base, got)
+		}
+	}
+}
+
+func TestNormalizedSplicesOutOfRange(t *testing.T) {
+	doc := automerge.New()
+	if err := doc.Path(ContentKey).Set(automerge.NewText("a\rb")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := applyNormalizedSplices(doc.Path(ContentKey).Text(), "a\rb", []splice{{pos: 2, del: 5}}); err == nil {
+		t.Error("a splice past the end applied")
 	}
 }

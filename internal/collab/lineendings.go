@@ -1,6 +1,7 @@
 package collab
 
 import (
+	"fmt"
 	"log"
 	"strings"
 
@@ -80,6 +81,10 @@ func (ds *docSession) normalizeLineEndingsLocked() (bool, error) {
 // backend, so a file that differs from it only in its line endings is no external change, and
 // an external change is diffed against LF text. The new disk base is the normalization
 // change. It reports whether it changed the document. Caller holds mu.
+//
+// A known limit: a lone "\r" at the disk base gets its "\n" even when a change after the base
+// deleted the "\r" (joined the two lines), so those lines are split again. Lone "\r" are rare
+// (classic Mac files), and the change only runs once per document.
 func (ds *docSession) normalizeDiskBaseLocked() (bool, error) {
 	if !strings.Contains(ds.diskBaseText, "\r") {
 		return false, nil
@@ -114,20 +119,59 @@ func rawPositions(raw string) []int {
 // can still hold "\r". It returns the splices as applied, in the positions of text. A deleted
 // line break takes its whole CRLF along. The inserts have no "\r", and the "\r" left are
 // removed by the normalization change the edit merges with.
+//
+// The map from normalized to raw positions is made once from raw and then updated with every
+// splice, never derived again from the changed text: a splice can put a "\n" right after a
+// lone "\r", and the two would read as one CRLF. Such a lone "\r" is replaced by "\n" in the
+// same splice, so it stays a line break of its own. On a base revision from before the
+// migration, the migration replaced that "\r" too, so that one line break is doubled after the
+// merge: a known limit for a lone "\r" right before an edit on an old revision.
 func applyNormalizedSplices(text *automerge.Text, raw string, splices []splice) ([]splice, error) {
-	hasCR := strings.Contains(raw, "\r")
+	if !strings.Contains(raw, "\r") {
+		for _, sp := range splices {
+			if err := text.Splice(sp.pos, sp.del, sp.insert); err != nil {
+				return nil, err
+			}
+		}
+		return splices, nil
+	}
+	runes := []rune(raw)
+	m := rawPositions(raw)
 	out := make([]splice, 0, len(splices))
 	for _, sp := range splices {
-		if hasCR {
-			m := rawPositions(raw)
-			sp = splice{pos: m[sp.pos], del: m[sp.pos+sp.del] - m[sp.pos], insert: sp.insert}
-			runes := []rune(raw)
-			raw = string(runes[:sp.pos]) + sp.insert + string(runes[sp.pos+sp.del:])
+		if sp.pos < 0 || sp.del < 0 || sp.pos+sp.del > len(m)-1 {
+			return nil, fmt.Errorf("a splice at %d deleting %d is outside of the text of %d code points", sp.pos, sp.del, len(m)-1)
 		}
-		if err := text.Splice(sp.pos, sp.del, sp.insert); err != nil {
+		insert := []rune(sp.insert)
+		// the code point after the splice, in the text after it
+		next := rune(0)
+		if len(insert) > 0 {
+			next = insert[0]
+		} else if end := m[sp.pos+sp.del]; end < len(runes) {
+			next = runes[end]
+		}
+		if before := sp.pos - 1; before >= 0 && next == '\n' && m[sp.pos]-m[before] == 1 && runes[m[before]] == '\r' {
+			sp = splice{pos: before, del: sp.del + 1, insert: "\n" + sp.insert}
+			insert = append([]rune{'\n'}, insert...)
+		}
+		start, end := m[sp.pos], m[sp.pos+sp.del]
+		applied := splice{pos: start, del: end - start, insert: sp.insert}
+		if err := text.Splice(applied.pos, applied.del, applied.insert); err != nil {
 			return nil, err
 		}
-		out = append(out, sp)
+		out = append(out, applied)
+
+		runes = append(append(append(make([]rune, 0, len(runes)-applied.del+len(insert)), runes[:start]...), insert...), runes[end:]...)
+		shift := len(insert) - applied.del
+		nm := make([]int, 0, len(m)-sp.del+len(insert))
+		nm = append(nm, m[:sp.pos]...)
+		for i := range insert {
+			nm = append(nm, start+i)
+		}
+		for _, p := range m[sp.pos+sp.del:] {
+			nm = append(nm, p+shift)
+		}
+		m = nm
 	}
 	return out, nil
 }

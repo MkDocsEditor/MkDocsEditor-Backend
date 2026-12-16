@@ -998,7 +998,7 @@ Based on the git history of each file. Requires `git.enabled`.
 | Method | Path | Description |
 |---|---|---|
 | `GET` | `/document/{id}/history/?limit=100` | Commits that touched the file, newest first: `[{"revision","time","author","coAuthors":[…],"message","path","appTokens","agents","summary"}]`, details below. |
-| `GET` | `/document/{id}/history/{revision}/content/` | The file content at that revision (`text/plain`) |
+| `GET` | `/document/{id}/history/{revision}/content/` | The file content at that revision (`text/plain`), with LF line endings like the live text: a commit with CRLF comes back as LF, not byte for byte |
 | `GET` | `/document/{id}/history/diff/?from={rev}&to={rev}` | Unified diff between two revisions (`text/plain`, empty if equal). `to` defaults to `current`, the live text; `from` may be `current` too. With `&format=json`: the structured diff below. |
 | `POST` | `/document/{id}/history/{revision}/restore/` | Editors and admins only. The server sets the live document to the content of that revision. With a body `{"heading", "headingOccurrence"}` only that section, details below. |
 | `GET` | `/document/{id}/blame/` | Who last changed each line, details below. |

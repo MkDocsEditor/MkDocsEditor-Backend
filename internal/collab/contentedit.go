@@ -407,8 +407,6 @@ func (s *SyncServer) ReadContentAt(d *wiki.Document, revision string) (text stri
 			return err
 		}
 		text, err = ContentText(fork)
-		// a revision from before the document was normalized, compared with the LF text
-		text = wiki.NormalizeLineEndings(text)
 		return err
 	})
 	return text, at, err

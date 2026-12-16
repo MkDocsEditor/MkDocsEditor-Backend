@@ -186,6 +186,9 @@ func (t *mcpTools) changesSince(_ context.Context, _ *mcp.CallToolRequest, in mc
 		since, base, sinceTime = seen.Token, wiki.NormalizeLineEndings(seen.Text), seen.Time
 	} else if base, sinceTime, err = t.rs.sync.ReadContentAt(d, since); err != nil {
 		return nil, nil, contentToolError(err)
+	} else {
+		// a revision from before the text was normalized: the live text has LF
+		base = wiki.NormalizeLineEndings(base)
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "path: %s\n%ssince: %s\nrevision: %s", d.RelPath, urlLine(t.documentURL(d)), since, revision)
