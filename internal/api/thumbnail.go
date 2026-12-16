@@ -69,8 +69,11 @@ func (rs *RestService) getResourceThumbnail(c *echo.Context) error {
 	if err != nil {
 		return apiError(c, http.StatusBadRequest, CodeBadRequest, err.Error(), map[string]any{"field": "size"})
 	}
-	if !wiki.HasThumbnail(r.MimeType) {
+	if !r.Thumbnail {
 		return apiError(c, http.StatusNotFound, CodeNotFound, errNoThumbnail.Error(), nil)
+	}
+	if wiki.IsModel(r.MimeType) {
+		return rs.modelThumbnail(c, r, size)
 	}
 	key := thumbnailKey(r, size)
 	etag := `"` + key + `"`

@@ -41,6 +41,23 @@ server:
   #  # Default: backendUrl, else wikiUrl
   #  subject: "mailto:admin@example.com"
   #  disabled: false
+  # (optional) 3D models: .scad renders with OpenSCAD and PNG thumbnails of .stl and .scad
+  # files, see docs/models.md. On by default; .scad files need the openscad binary (in the
+  # Docker image). Defaults shown.
+  #models:
+  #  # No .scad renders and no model thumbnails; GET /resource/{id}/model/ still returns .stl
+  #  disabled: false
+  #  # The openscad binary, a name in PATH or a path
+  #  openscad: "openscad"
+  #  # A render that takes longer fails with 422 model-render-timeout
+  #  timeout: "60s"
+  #  # Renders (openscad and thumbnails) that run at the same time
+  #  maxConcurrent: 2
+  #  # Address space limit of openscad in MiB, -1 for none
+  #  memoryLimit: 2048
+  #  # Folders outside the docs folder that .scad files may include, e.g. BOSL2
+  #  libraryPaths:
+  #    - "/opt/openscad-libraries"
   # (optional) Accounts and login, see docs/auth.md. Accounts live in <stateDir>/auth.db.
   # Without any account, the backend starts in setup mode and prints a setup link for the
   # first admin (again with: mkdocsrest setup-link). Further users join by invite links.

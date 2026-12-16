@@ -17,6 +17,9 @@ const (
 	ResourceKindOther   = "other"
 
 	MimeTypeUnknown = "application/octet-stream"
+	// MimeTypeSTL and MimeTypeOpenSCAD are the 3D models, see docs/models.md
+	MimeTypeSTL      = "model/stl"
+	MimeTypeOpenSCAD = "application/x-openscad"
 )
 
 // MIME types of common wiki files. The system's mime.types differs between hosts and is often
@@ -49,7 +52,8 @@ var mimeTypes = map[string]string{
 	".opus": "audio/opus",
 	".wav":  "audio/wav",
 	".pdf":  "application/pdf",
-	".stl":  "model/stl",
+	".stl":  MimeTypeSTL,
+	".scad": MimeTypeOpenSCAD,
 	".csv":  "text/csv",
 	".css":  "text/css",
 	".htm":  "text/html",
@@ -107,7 +111,7 @@ func ResourceKind(mimeType string) string {
 	case mimeType == "application/pdf":
 		return ResourceKindPDF
 	case strings.HasPrefix(mimeType, "text/"), mimeType == "application/json", mimeType == "application/xml",
-		mimeType == "application/yaml", mimeType == "application/toml":
+		mimeType == "application/yaml", mimeType == "application/toml", mimeType == MimeTypeOpenSCAD:
 		return ResourceKindText
 	case mimeType == "application/zip", mimeType == "application/gzip", mimeType == "application/x-tar",
 		mimeType == "application/x-7z-compressed", mimeType == "application/vnd.rar":
@@ -119,7 +123,32 @@ func ResourceKind(mimeType string) string {
 // thumbnailMimeTypes are the image types that get thumbnails
 var thumbnailMimeTypes = map[string]bool{"image/png": true, "image/jpeg": true, "image/gif": true, "image/webp": true}
 
-// HasThumbnail reports whether GET /resource/{id}/thumbnail/ works for a MIME type
+// HasThumbnail reports whether GET /resource/{id}/thumbnail/ works for an image MIME type.
+// 3D models get thumbnails too when model rendering is on, see ModelPreviews.
 func HasThumbnail(mimeType string) bool {
 	return thumbnailMimeTypes[mimeType]
+}
+
+// IsModel reports whether a MIME type is a 3D model: STL or OpenSCAD, see docs/models.md
+func IsModel(mimeType string) bool {
+	return mimeType == MimeTypeSTL || mimeType == MimeTypeOpenSCAD
+}
+
+// ModelPreviews says which model features work, it depends on the configuration and on
+// whether the openscad binary is installed
+type ModelPreviews struct {
+	// Thumbnails renders PNG stills of models
+	Thumbnails bool
+	// OpenSCAD renders .scad files to STL
+	OpenSCAD bool
+}
+
+// HasModel reports whether GET /resource/{id}/model/ works for a MIME type
+func (p ModelPreviews) HasModel(mimeType string) bool {
+	return mimeType == MimeTypeSTL || mimeType == MimeTypeOpenSCAD && p.OpenSCAD
+}
+
+// HasThumbnail reports whether GET /resource/{id}/thumbnail/ works for a MIME type
+func (p ModelPreviews) HasThumbnail(mimeType string) bool {
+	return HasThumbnail(mimeType) || p.Thumbnails && p.HasModel(mimeType)
 }

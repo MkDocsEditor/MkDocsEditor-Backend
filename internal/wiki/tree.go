@@ -83,6 +83,9 @@ type (
 		Kind     string    `json:"kind"`
 		// Thumbnail is true when GET /resource/{id}/thumbnail/ works for the resource
 		Thumbnail bool `json:"thumbnail"`
+		// Model is true when GET /resource/{id}/model/ returns the resource as STL, see
+		// docs/models.md
+		Model bool `json:"model"`
 	}
 )
 
@@ -131,6 +134,8 @@ type TreeManager struct {
 	// meta caches the front matter of the documents; build counts the tree builds
 	meta  metaCache
 	build uint64
+	// models says which 3D model features work, guarded by buildLock
+	models ModelPreviews
 }
 
 // NewTreeManager creates a TreeManager for the configured docs path and builds the initial tree
@@ -141,6 +146,18 @@ func NewTreeManager(mkdocs configuration.MkDocsConfiguration) *TreeManager {
 	}
 	treeManager.CreateItemTree()
 	return treeManager
+}
+
+// SetModelPreviews sets which 3D model features work and rebuilds the tree when that changes,
+// so the fields model and thumbnail of the resources match
+func (tm *TreeManager) SetModelPreviews(p ModelPreviews) {
+	tm.buildLock.Lock()
+	changed := tm.models != p
+	tm.models = p
+	tm.buildLock.Unlock()
+	if changed {
+		tm.CreateItemTree()
+	}
 }
 
 // LockFS serializes a change of the docs folder with the changes made through the TreeManager
@@ -360,7 +377,8 @@ func (tm *TreeManager) createResourceForTree(parentFolderPath string, f os.FileI
 		ModTime:   f.ModTime(),
 		MimeType:  mimeType,
 		Kind:      ResourceKind(mimeType),
-		Thumbnail: HasThumbnail(mimeType),
+		Thumbnail: tm.models.HasThumbnail(mimeType),
+		Model:     tm.models.HasModel(mimeType),
 	}
 }
 
