@@ -33,7 +33,9 @@ they are, without an `ETag`.
 
 The text always has LF (`\n`) line endings, even when the file had CRLF. Content that is
 written or edited is normalized too: CRLF and a lone CR in `content`, `old` and `new` become
-LF, so an `old` copied with CRLF still matches. See the
+LF, so an `old` copied with CRLF still matches. A `baseRevision` from before the page was
+normalized works too: the edits are placed on its text as LF. The text of an older revision
+(changes since it) is returned as LF. See the
 [document model](sync-protocol.md#4-document-model) for why.
 
 ## 3. Edits by search strings

@@ -9,6 +9,7 @@ import (
 
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/auth"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/collab"
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/gitstore"
 	automerge "github.com/automerge/automerge-go"
 )
 
@@ -166,8 +167,11 @@ func TestSyncSavedCarriageReturnsAreNormalized(t *testing.T) {
 	if err = store.Save(meta, doc.Save()); err != nil {
 		t.Fatal(err)
 	}
+	oldRevision := collab.FormatRevision(doc.Heads())
 	e.writeFile("guide/setup.md", crlf)
 	e.start()
+	eventLog := &lockedBuffer{}
+	e.ss.SetEventLog(eventLog)
 
 	want := setupText + "first\nsecond"
 	a.connect(id)
@@ -182,6 +186,31 @@ func TestSyncSavedCarriageReturnsAreNormalized(t *testing.T) {
 	}
 	eventually(t, "the file written as LF", func() bool { return e.readFile("guide/setup.md") == want })
 
+	// a change of the server, no external change, and nothing in the feed
+	for _, ev := range syncEvents(t, eventLog) {
+		if ev.Kind == collab.SyncEventExternalChange {
+			t.Errorf("the migration logged an external change: %+v", ev)
+		}
+	}
+	for actor, user := range a.actors {
+		if user == collab.ActorUserDisk {
+			t.Errorf("the migration made a change of the disk actor %s", actor)
+		}
+	}
+	time.Sleep(3 * e.ss.FlushDelay)
+	if feed := e.feed("alice", ""); len(feed.Entries) != 0 {
+		t.Errorf("the migration made feed entries: %+v", feed.Entries)
+	}
+
+	// the changes since a revision from before the migration: none, the old text is compared as LF
+	var changes ChangesResponse
+	if err = json.Unmarshal(e.do(http.MethodGet, "/document/"+id+"/changes/?since="+oldRevision, "alice").bytes(), &changes); err != nil {
+		t.Fatal(err)
+	}
+	if len(changes.Hunks) != 0 {
+		t.Errorf("changes since the old revision %+v", changes.Hunks)
+	}
+
 	// a further restart changes nothing
 	a.disconnect()
 	b.disconnect()
@@ -195,6 +224,23 @@ func TestSyncSavedCarriageReturnsAreNormalized(t *testing.T) {
 	if got := e.readFile("guide/setup.md"); got != want {
 		t.Fatalf("file after another restart %q", got)
 	}
+
+	// edits based on a revision from before the migration are placed on its LF text
+	token := e.appToken("bob", "claude", auth.ScopeWrite)
+	expectCode(t, e.doToken(http.MethodPost, "/document/"+id+"/edits/", token, map[string]any{
+		"baseRevision": oldRevision,
+		"edits":        []map[string]string{{"old": "Some text.\nfirst\nsecond", "new": "Some text.\nfirst\nsecond\nthird"}},
+	}), http.StatusOK, "")
+	want += "\nthird"
+	if got := e.serverText("guide/setup.md"); got != want {
+		t.Fatalf("text after the edit on an old revision %q", got)
+	}
+	// and so is a whole text written on it: the lone "\r" does not become two line breaks
+	expectCode(t, e.doToken(http.MethodPut, "/document/"+id+"/content/", token, map[string]any{
+		"baseRevision": oldRevision, "content": strings.Replace(setupText, "# Setup", "# Setup X", 1) + "first\nsecond",
+	}), http.StatusOK, "")
+	want = strings.Replace(want, "# Setup", "# Setup X", 1)
+	a.waitFor("the write on an old revision", func() bool { return a.textLocked() == want })
 }
 
 // A client that syncs a "\r" in gets it replaced before the text reaches the file
@@ -214,5 +260,82 @@ func TestRevertOfCRLFCommit(t *testing.T) {
 	got, err := revertedText("a\nB\nc\n", "a\r\nb\r\nc\r\n", "a\r\nB\r\nc\r\n")
 	if err != nil || got != "a\nb\nc\n" {
 		t.Fatalf("revertedText = %q, %v", got, err)
+	}
+}
+
+// A page committed with CRLF: opening it changes neither the file nor git, and blame, the diff
+// to the current text and the changes since a CRLF text compare it as LF
+func TestCRLFCommittedPage(t *testing.T) {
+	e := newGitEnv(t, gitstore.CommitterOptions{AfterLeave: 50 * time.Millisecond})
+	rel := "guide/setup.md"
+	id := e.docID(rel)
+	crlf := strings.ReplaceAll(setupText, "\n", "\r\n")
+	e.writeFile(rel, crlf)
+	e.git0("commit", "-q", "-am", "CRLF")
+
+	a := newTestClient(t, e, "alice")
+	a.connect(id)
+	if a.text() != setupText {
+		t.Fatalf("text %q", a.text())
+	}
+	a.disconnect()
+	eventually(t, "the document to be unloaded", func() bool { return e.ss.Stats().LoadedDocuments == 0 })
+	time.Sleep(200 * time.Millisecond)
+	if got := e.readFile(rel); got != crlf {
+		t.Errorf("opening the page changed the file: %q", got)
+	}
+	if got := e.commits(); got[0] != "CRLF" {
+		t.Errorf("opening the page made a commit: %v", got)
+	}
+
+	// blame: every line is committed
+	r := e.do(http.MethodGet, "/document/"+id+"/blame/", "carol")
+	var blame BlameResponse
+	if err := json.Unmarshal(r.bytes(), &blame); err != nil || r.Code != http.StatusOK {
+		t.Fatalf("blame %d %s", r.Code, r.Body.String())
+	}
+	if len(blame.Blocks) == 0 {
+		t.Fatal("blame has no blocks")
+	}
+	for _, b := range blame.Blocks {
+		if b.Pending {
+			t.Errorf("blame: lines %d-%d pending", b.Start, b.End)
+		}
+	}
+
+	// the diff of the CRLF commit to the current text is empty
+	h := e.history(id)
+	r = e.do(http.MethodGet, "/document/"+id+"/history/diff/?format=json&from="+h[0].Revision, "carol")
+	var diff HistoryDiffResponse
+	if err := json.Unmarshal(r.bytes(), &diff); err != nil || r.Code != http.StatusOK {
+		t.Fatalf("diff %d %s", r.Code, r.Body.String())
+	}
+	if len(diff.Hunks) != 0 {
+		t.Errorf("diff to current %+v", diff.Hunks)
+	}
+
+	// seen as CRLF before the text was normalized: no changes, over REST and MCP
+	_, revision := e.readContent(id, e.appToken("alice", "reader", auth.ScopeRead))
+	alice := e.authn.UserByUsername("alice")
+	if _, err := e.ss.Activity().SetSeen(alice.ID, rel, revision, crlf); err != nil {
+		t.Fatal(err)
+	}
+	var changes ChangesResponse
+	if err := json.Unmarshal(e.do(http.MethodGet, "/document/"+id+"/changes/", "alice").bytes(), &changes); err != nil {
+		t.Fatal(err)
+	}
+	if changes.Since == nil || len(changes.Hunks) != 0 {
+		t.Errorf("changes since a CRLF text: %+v", changes)
+	}
+	tok, token, err := e.authn.CreateAppToken(alice, "claude", auth.ScopeRead, 0, auth.RequestInfo{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = e.ss.Activity().SetSeen("token:"+tok.ID, rel, revision, crlf); err != nil {
+		t.Fatal(err)
+	}
+	out, failed := callTool(t, e.mcpSession(token), "changes_since", map[string]any{"document": rel})
+	if failed || !strings.HasSuffix(out, "no changes") {
+		t.Errorf("changes_since = %q", out)
 	}
 }

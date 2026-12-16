@@ -3,48 +3,131 @@ package collab
 import (
 	"log"
 	"strings"
+
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
+	automerge "github.com/automerge/automerge-go"
 )
 
-// NormalizeLineEndings turns CRLF ("\r\n") and lone CR ("\r") into LF ("\n").
-//
-// The text of a sync document never holds "\r": CodeMirror in the web editor counts "\r\n" as
-// one character where Automerge counts two, so every position after a CRLF would be off by
-// one. Every way text gets into a document (the file on disk, the content API, MCP, restores)
-// goes through this function. It is for the text of markdown documents only, never for
-// resources.
-func NormalizeLineEndings(s string) string {
-	if !strings.Contains(s, "\r") {
-		return s
+// The text of a sync document never holds "\r" (wiki.NormalizeLineEndings says why). Text that
+// enters a document is normalized before; a "\r" that is in a document anyway (saved by an older
+// backend, or synced in by a client) is removed by a change of a new server actor, so clients
+// converge on it.
+
+// removeCarriageReturns changes text, whose content is current, to its normalized form with
+// splices of exactly the "\r": the "\r" of a CRLF is deleted, a lone "\r" is replaced by "\n".
+// Nothing else is deleted or inserted again, so concurrent deletes are not undone and the
+// authorship of the other characters stays. Positions are code points.
+func removeCarriageReturns(text *automerge.Text, current string) error {
+	runes := []rune(current)
+	var positions []int
+	for i, r := range runes {
+		if r == '\r' {
+			positions = append(positions, i)
+		}
 	}
-	return strings.ReplaceAll(strings.ReplaceAll(s, "\r\n", "\n"), "\r", "\n")
+	// a CRLF is a "\r" whose next code point is "\n"
+	// from the end, so the positions before stay valid
+	for i := len(positions) - 1; i >= 0; i-- {
+		p := positions[i]
+		var err error
+		if p+1 < len(runes) && runes[p+1] == '\n' {
+			err = text.Delete(p, 1)
+		} else {
+			err = text.Splice(p, 1, "\n")
+		}
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
-// normalizeLineEndingsLocked removes "\r" from a document that already holds it: the saved
-// state of a session from before the text was normalized. It is a change of a new server actor
-// like any other, so connected clients converge on it. It reports whether it changed the
-// document. Caller holds mu.
-func (ds *docSession) normalizeLineEndingsLocked() (bool, error) {
-	current, err := ds.text()
+// removeCarriageReturnsLocked removes the "\r" from the text at heads (nil: the current heads),
+// which is text, as a change of a new server actor on a fork there, and merges it. It returns
+// the heads of that change, whose text is the normalized text. Caller holds mu.
+func (ds *docSession) removeCarriageReturnsLocked(heads []automerge.ChangeHash, text string) ([]automerge.ChangeHash, error) {
+	fork, err := ds.forkForServerChangeLocked(ActorUserServer, heads...)
 	if err != nil {
-		return false, err
+		return nil, err
 	}
-	normalized := NormalizeLineEndings(current)
-	if normalized == current {
-		return false, nil
-	}
-	fork, err := ds.forkForServerChangeLocked(ActorUserServer)
-	if err != nil {
-		return false, err
-	}
-	if err = SpliceDiff(fork.Path(ContentKey).Text(), current, normalized); err != nil {
-		return false, err
+	if err = removeCarriageReturns(fork.Path(ContentKey).Text(), text); err != nil {
+		return nil, err
 	}
 	if _, err = fork.Commit("normalize line endings"); err != nil {
-		return false, err
+		return nil, err
 	}
 	if _, err = ds.doc.Merge(fork); err != nil {
-		return false, err
+		return nil, err
 	}
 	log.Printf("Normalized the line endings of %s", ds.meta.Path)
+	return fork.Heads(), nil
+}
+
+// normalizeLineEndingsLocked removes "\r" from the current text, if it has any. It reports
+// whether it changed the document. Caller holds mu.
+func (ds *docSession) normalizeLineEndingsLocked() (bool, error) {
+	current, err := ds.text()
+	if err != nil || !strings.Contains(current, "\r") {
+		return false, err
+	}
+	if _, err = ds.removeCarriageReturnsLocked(nil, current); err != nil {
+		return false, err
+	}
 	return true, nil
+}
+
+// normalizeDiskBaseLocked removes "\r" from the disk base of a document saved by an older
+// backend, so a file that differs from it only in its line endings is no external change, and
+// an external change is diffed against LF text. The new disk base is the normalization
+// change. It reports whether it changed the document. Caller holds mu.
+func (ds *docSession) normalizeDiskBaseLocked() (bool, error) {
+	if !strings.Contains(ds.diskBaseText, "\r") {
+		return false, nil
+	}
+	heads, err := ds.removeCarriageReturnsLocked(ds.diskBaseHeads, ds.diskBaseText)
+	if err != nil {
+		return false, err
+	}
+	ds.diskBaseText = wiki.NormalizeLineEndings(ds.diskBaseText)
+	ds.diskBaseHeads = heads
+	ds.meta.DiskBaseHeads = formatHeads(heads)
+	return true, nil
+}
+
+// rawPositions maps the positions in wiki.NormalizeLineEndings(raw) to positions in raw, in code
+// points: index k is where the k-th code point of the normalized text starts in raw (a CRLF is
+// one code point there), and the last index is the length of raw.
+func rawPositions(raw string) []int {
+	runes := []rune(raw)
+	out := make([]int, 0, len(runes)+1)
+	for r := 0; r < len(runes); r++ {
+		out = append(out, r)
+		if runes[r] == '\r' && r+1 < len(runes) && runes[r+1] == '\n' {
+			r++
+		}
+	}
+	return append(out, len(runes))
+}
+
+// applyNormalizedSplices applies splices that were placed on wiki.NormalizeLineEndings(raw) to
+// text, whose content is raw: a text at a revision from before the document was normalized
+// can still hold "\r". It returns the splices as applied, in the positions of text. A deleted
+// line break takes its whole CRLF along. The inserts have no "\r", and the "\r" left are
+// removed by the normalization change the edit merges with.
+func applyNormalizedSplices(text *automerge.Text, raw string, splices []splice) ([]splice, error) {
+	hasCR := strings.Contains(raw, "\r")
+	out := make([]splice, 0, len(splices))
+	for _, sp := range splices {
+		if hasCR {
+			m := rawPositions(raw)
+			sp = splice{pos: m[sp.pos], del: m[sp.pos+sp.del] - m[sp.pos], insert: sp.insert}
+			runes := []rune(raw)
+			raw = string(runes[:sp.pos]) + sp.insert + string(runes[sp.pos+sp.del:])
+		}
+		if err := text.Splice(sp.pos, sp.del, sp.insert); err != nil {
+			return nil, err
+		}
+		out = append(out, sp)
+	}
+	return out, nil
 }

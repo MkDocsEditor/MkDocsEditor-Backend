@@ -205,7 +205,10 @@ endpoints require authentication.
   enters the document (the file on disk, the content API, MCP, restores). A `\r` that a
   client syncs in, or that is in state saved by an older backend, is replaced by a server
   change when the document loads and before every disk write, so clients converge on it.
-  Clients need no line ending handling.
+  That change touches only the `\r` (the `\r` of a CRLF is deleted, a lone `\r` becomes
+  `\n`), so concurrent edits and the authorship of the other characters stay. Texts from
+  git, the disk or the seen marks that are compared with the live text (history diffs,
+  blame, changes since) are compared as LF too. Clients need no line ending handling.
 - The server creates the document when the file is first opened (actor **server**). The
   object is created once and never replaced. Clients must never create or reassign
   `content`; they only splice into it (`Automerge.splice` / `updateText`).

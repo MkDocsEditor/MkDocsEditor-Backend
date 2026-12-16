@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
 	"github.com/sergi/go-diff/diffmatchpatch"
 )
 
@@ -393,7 +394,28 @@ func (g *Repo) blameHead(head string, path string) (*committedBlame, error) {
 	if want := len(strings.Split(strings.TrimSuffix(text, "\n"), "\n")); text != "" && len(lines) != want {
 		return nil, fmt.Errorf("git blame of %s returned %d lines for %d", path, len(lines), want)
 	}
+	text, lines = normalizeBlame(text, lines)
 	return &committedBlame{text: text, lines: lines}, nil
+}
+
+// normalizeBlame turns the committed text into LF, like the live text it is diffed with, and
+// keeps a blame line for every line of it: a lone "\r" splits a line of git into two, both with
+// the commit of the line.
+func normalizeBlame(text string, lines []BlameLine) (string, []BlameLine) {
+	if !strings.Contains(text, "\r") {
+		return text, lines
+	}
+	gitLines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
+	out := make([]BlameLine, 0, len(lines))
+	for i, l := range gitLines {
+		if i >= len(lines) {
+			break
+		}
+		for range strings.Count(strings.TrimSuffix(l, "\r"), "\r") + 1 {
+			out = append(out, lines[i])
+		}
+	}
+	return wiki.NormalizeLineEndings(text), out
 }
 
 func isHex(s string) bool {

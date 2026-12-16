@@ -18,8 +18,19 @@ func SpliceDiff(text *automerge.Text, oldText string, newText string) error {
 
 // spliceDiff is SpliceDiff, and returns the splices it applied, in order
 func spliceDiff(text *automerge.Text, oldText string, newText string) ([]splice, error) {
+	splices := diffSplices(oldText, newText)
+	for _, sp := range splices {
+		if err := text.Splice(sp.pos, sp.del, sp.insert); err != nil {
+			return nil, err
+		}
+	}
+	return splices, nil
+}
+
+// diffSplices returns the splices that change oldText to newText, in the order they apply
+func diffSplices(oldText string, newText string) []splice {
 	if oldText == newText {
-		return nil, nil
+		return nil
 	}
 	diffs := dmp.DiffMain(oldText, newText, false)
 	diffs = dmp.DiffCleanupSemantic(diffs)
@@ -32,19 +43,13 @@ func spliceDiff(text *automerge.Text, oldText string, newText string) ([]splice,
 		case diffmatchpatch.DiffEqual:
 			pos += n
 		case diffmatchpatch.DiffDelete:
-			if err := text.Delete(pos, n); err != nil {
-				return nil, err
-			}
 			out = append(out, splice{pos: pos, del: n})
 		case diffmatchpatch.DiffInsert:
-			if err := text.Insert(pos, d.Text); err != nil {
-				return nil, err
-			}
 			out = append(out, splice{pos: pos, insert: d.Text})
 			pos += n
 		}
 	}
-	return out, nil
+	return out
 }
 
 // focusOfSplices is where a change of splices leaves the agent, in the text after all of them:

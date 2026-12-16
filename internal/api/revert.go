@@ -110,7 +110,7 @@ func (e *revertError) Error() string {
 // errNothingToRevert or a *revertError
 func revertedText(live, before, after string) (string, error) {
 	// the live text holds LF only, a commit from before may have CRLF
-	before, after = collab.NormalizeLineEndings(before), collab.NormalizeLineEndings(after)
+	before, after = wiki.NormalizeLineEndings(before), wiki.NormalizeLineEndings(after)
 	merged, conflicts := activity.RevertChange(live, before, after)
 	if len(conflicts) > 0 {
 		// the change could be made again: it is not in the document anymore

@@ -266,14 +266,15 @@ func (rs *RestService) revisionText(d *wiki.Document, rel string, repo *gitstore
 			return text, rel, nil
 		}
 		data, err := os.ReadFile(d.Path)
-		return string(data), rel, err
+		return wiki.NormalizeLineEndings(string(data)), rel, err
 	}
 	commit, err := findRevision(repo, rel, revision)
 	if err != nil {
 		return "", "", err
 	}
 	data, err := repo.FileAt(commit.Revision, commit.Path)
-	return string(data), commit.Path, err
+	// compared with the live text, which has LF; a commit may have CRLF
+	return wiki.NormalizeLineEndings(string(data)), commit.Path, err
 }
 
 // GET /document/:id/history/:revision/content/
@@ -389,8 +390,6 @@ const CodeSectionNotFound = "section-not-found"
 // restoreSection replaces a section of the live text by the section at a revision
 func (rs *RestService) restoreSection(c *echo.Context, d *wiki.Document, rel, revision, old string, r RestoreSectionRequest) error {
 	heading := strings.TrimSpace(*r.Heading)
-	// the live text holds LF only, the revision may have CRLF
-	old = collab.NormalizeLineEndings(old)
 	if r.HeadingOccurrence == 0 {
 		r.HeadingOccurrence = 1
 	}

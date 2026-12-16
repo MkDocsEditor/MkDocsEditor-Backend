@@ -140,18 +140,17 @@ func (s *SyncServer) ApplyEdits(d *wiki.Document, edits []TextEdit, baseRevision
 		}
 		forkBase := FormatRevision(fork.Heads())
 		text := fork.Path(ContentKey).Text()
-		current, err := text.Get()
+		raw, err := text.Get()
 		if err != nil {
 			return err
 		}
-		splices, err := placeEdits(current, edits)
+		// a base revision from before the document was normalized: placed on its LF text
+		splices, err := placeEdits(wiki.NormalizeLineEndings(raw), edits)
 		if err != nil {
 			return err
 		}
-		for _, sp := range splices {
-			if err = text.Splice(sp.pos, sp.del, sp.insert); err != nil {
-				return err
-			}
+		if splices, err = applyNormalizedSplices(text, raw, splices); err != nil {
+			return err
 		}
 		if err = ds.commitAgentForkLocked(fork, forkBase, agent, fmt.Sprintf("%d edits", len(edits)), splices, opts); err != nil {
 			return err
@@ -169,7 +168,7 @@ func (s *SyncServer) WriteContent(d *wiki.Document, content string, baseRevision
 	if !utf8.ValidString(content) {
 		return "", ErrNotUTF8
 	}
-	content = NormalizeLineEndings(content)
+	content = wiki.NormalizeLineEndings(content)
 	var revision string
 	err := s.withSession(d, func(ds *docSession) error {
 		heads, err := ds.baseHeadsLocked(baseRevision)
@@ -185,7 +184,10 @@ func (s *SyncServer) WriteContent(d *wiki.Document, content string, baseRevision
 		if err != nil {
 			return err
 		}
-		splices, err := spliceDiff(fork.Path(ContentKey).Text(), base, content)
+		// a base revision from before the document was normalized: diffed as LF text, so the
+		// "\r" are left to the normalization change and a lone one does not become two "\n"
+		splices, err := applyNormalizedSplices(fork.Path(ContentKey).Text(), base,
+			diffSplices(wiki.NormalizeLineEndings(base), content))
 		if err != nil {
 			return err
 		}
@@ -343,7 +345,7 @@ func commonEnds(a, b string) (int, int) {
 func normalizeEdits(edits []TextEdit) []TextEdit {
 	out := make([]TextEdit, len(edits))
 	for i, e := range edits {
-		out[i] = TextEdit{Old: NormalizeLineEndings(e.Old), New: NormalizeLineEndings(e.New)}
+		out[i] = TextEdit{Old: wiki.NormalizeLineEndings(e.Old), New: wiki.NormalizeLineEndings(e.New)}
 	}
 	return out
 }
@@ -405,6 +407,8 @@ func (s *SyncServer) ReadContentAt(d *wiki.Document, revision string) (text stri
 			return err
 		}
 		text, err = ContentText(fork)
+		// a revision from before the document was normalized, compared with the LF text
+		text = wiki.NormalizeLineEndings(text)
 		return err
 	})
 	return text, at, err
