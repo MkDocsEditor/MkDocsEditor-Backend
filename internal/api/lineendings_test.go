@@ -192,11 +192,13 @@ func TestSyncSavedCarriageReturnsAreNormalized(t *testing.T) {
 			t.Errorf("the migration logged an external change: %+v", ev)
 		}
 	}
+	a.mu.Lock()
 	for actor, user := range a.actors {
 		if user == collab.ActorUserDisk {
 			t.Errorf("the migration made a change of the disk actor %s", actor)
 		}
 	}
+	a.mu.Unlock()
 	time.Sleep(3 * e.ss.FlushDelay)
 	if feed := e.feed("alice", ""); len(feed.Entries) != 0 {
 		t.Errorf("the migration made feed entries: %+v", feed.Entries)
