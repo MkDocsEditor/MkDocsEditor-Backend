@@ -128,12 +128,15 @@ func (rs *RestService) getDocumentChanges(c *echo.Context) error {
 		if seen == nil {
 			return c.JSONPretty(http.StatusOK, resp, jsonIndent)
 		}
-		base, since, sinceToken = seen.Text, seen.Time, seen.Token
+		// seen before the text was normalized: the live text has LF
+		base, since, sinceToken = wiki.NormalizeLineEndings(seen.Text), seen.Time, seen.Token
 		resp.Since = &ChangesSince{Time: formatTime(seen.Time), SeenToken: seen.Token}
 	default:
 		if base, since, err = rs.sync.ReadContentAt(d, s); err != nil {
 			return rs.revisionError(c, err)
 		}
+		// a revision from before the text was normalized: the live text has LF
+		base = wiki.NormalizeLineEndings(base)
 		resp.Since = &ChangesSince{Time: formatTime(since), SeenToken: s}
 		sinceToken = s
 	}

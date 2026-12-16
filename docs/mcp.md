@@ -112,6 +112,10 @@ Without it, answers have no `url`; the server never builds one from the `Host` o
 | `order_pins` | yes | Orders `list`: the listed pages first, like `PUT /pins/{list}/order/` |
 | `revert_change` | yes | Undoes a commit made with the caller's own app token, keeping later edits, like `POST /document/{id}/history/{revision}/revert/`. Only with git and an app token |
 
+Page text always has LF line endings. `write_document`, `edit_document` and `create_document`
+turn CRLF and a lone CR in what they get into LF, `old` included, so an `old` with CRLF still
+matches ([content-api.md](content-api.md#2-reading)).
+
 `read_resource` takes the file's path relative to the wiki root, its id, or a link destination
 as written in a page together with that page as `document` (`img/photo%201.jpg` from
 `guide/setup.md` is `guide/img/photo 1.jpg`):

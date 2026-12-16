@@ -266,14 +266,15 @@ func (rs *RestService) revisionText(d *wiki.Document, rel string, repo *gitstore
 			return text, rel, nil
 		}
 		data, err := os.ReadFile(d.Path)
-		return string(data), rel, err
+		return wiki.NormalizeLineEndings(string(data)), rel, err
 	}
 	commit, err := findRevision(repo, rel, revision)
 	if err != nil {
 		return "", "", err
 	}
 	data, err := repo.FileAt(commit.Revision, commit.Path)
-	return string(data), commit.Path, err
+	// compared with the live text, which has LF; a commit may have CRLF
+	return wiki.NormalizeLineEndings(string(data)), commit.Path, err
 }
 
 // GET /document/:id/history/:revision/content/
