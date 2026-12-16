@@ -407,12 +407,10 @@ func normalizeBlame(text string, lines []BlameLine) (string, []BlameLine) {
 	}
 	gitLines := strings.Split(strings.TrimSuffix(text, "\n"), "\n")
 	out := make([]BlameLine, 0, len(lines))
-	for i, l := range gitLines {
-		if i >= len(lines) {
-			break
-		}
-		for range strings.Count(strings.TrimSuffix(l, "\r"), "\r") + 1 {
-			out = append(out, lines[i])
+	for i := 0; i < len(gitLines) && i < len(lines); i++ {
+		line := lines[i]
+		for range strings.Count(strings.TrimSuffix(gitLines[i], "\r"), "\r") + 1 {
+			out = append(out, line)
 		}
 	}
 	return wiki.NormalizeLineEndings(text), out
