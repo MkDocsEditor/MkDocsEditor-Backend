@@ -147,6 +147,12 @@ func (rs *RestService) serverInfo(c *echo.Context) error {
 	if rs.push != nil {
 		features = append(features, FeaturePush)
 	}
+	if previews := rs.models.Previews(); previews.Thumbnails {
+		features = append(features, FeatureModels)
+		if previews.OpenSCAD {
+			features = append(features, FeatureModelsSCAD)
+		}
+	}
 	if enabled {
 		features = append(features, FeatureOAuth, FeatureKioskSwitch)
 	}

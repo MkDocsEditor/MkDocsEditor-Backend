@@ -24,6 +24,7 @@ import (
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/configuration"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/gitremote"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/gitstore"
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/modelrender"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/push"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/references"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
@@ -93,6 +94,8 @@ type RestService struct {
 	knownRoutes map[string]struct{}
 	// thumbnailSlots limits concurrent image decoding
 	thumbnailSlots chan struct{}
+	// models renders .scad files and model thumbnails, see docs/models.md
+	models *modelrender.Renderer
 	// uploads are the open one-time upload URLs of agents
 	uploads uploadTickets
 }
@@ -116,8 +119,14 @@ func NewRestService(
 		trustedProxies: trusted,
 		refs:           references.NewReferenceIndex(treeManager, syncServer),
 		thumbnailSlots: make(chan struct{}, maxConcurrentThumbnails),
+		models:         modelrender.New(server.Models, treeManager.RootPath(), syncServer.StateDir()),
 	}
-	treeManager.AddTreeChangeListener(func(_, newTree *wiki.Section) { rs.pruneThumbnails(newTree) })
+	treeManager.AddTreeChangeListener(func(_, newTree *wiki.Section) {
+		rs.pruneThumbnails(newTree)
+		rs.models.TreeChanged(newTree)
+	})
+	// the resources say whether models get thumbnails and STL renders
+	treeManager.SetModelPreviews(rs.models.Previews())
 	rs.watchQRCodes()
 	rs.echoRest = rs.createRestService()
 	rs.httpServer = &http.Server{
@@ -404,6 +413,7 @@ func (rs *RestService) registerContentRoutes(echoRest *echo.Echo) {
 	groupResources.GET("/:"+urlParamID+"/content/", rs.getResourceContent)
 	groupResources.GET("/:"+urlParamID+"/backlinks/", rs.getResourceBacklinks)
 	groupResources.GET("/:"+urlParamID+"/thumbnail/", rs.getResourceThumbnail)
+	groupResources.GET("/:"+urlParamID+"/model/", rs.getResourceModel)
 	groupResources.POST("/:"+urlParamParentID+"/:"+urlParamName+"/", rs.uploadNewResource)
 	groupResources.PUT("/:"+urlParamID+"/", rs.renameItem(wiki.TypeResource))
 	groupResources.DELETE("/:"+urlParamID+"/", rs.deleteItem(wiki.TypeResource))

@@ -17,6 +17,8 @@ import (
 func TestServerInfo(t *testing.T) {
 	e := newAccountEnv(t, func(c *configuration.Configuration) {
 		c.Server.WikiURL = "https://wiki.example.com/"
+		// models and models-scad are tested in model_test.go, they depend on the installed openscad
+		c.Server.Models.Disabled = true
 		c.Server.BackendURL = "https://api.example.com"
 	})
 	r := e.app().do(http.MethodGet, "/server-info/", nil)

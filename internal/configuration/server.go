@@ -27,6 +27,29 @@ type (
 		CORS CorsConfiguration `yaml:"cors"`
 		// Push configures Web Push, see docs/push.md
 		Push PushConfiguration `yaml:"push"`
+		// Models configures the rendering of 3D models, see docs/models.md
+		Models ModelsConfiguration `yaml:"models"`
+	}
+
+	ModelsConfiguration struct {
+		// Disabled turns model rendering off: no .scad renders and no model thumbnails.
+		// GET /resource/{id}/model/ still returns .stl files.
+		Disabled bool `yaml:"disabled"`
+		// OpenSCAD is the openscad binary, a name in PATH or a path (default "openscad").
+		// Without it, .scad files are not rendered.
+		OpenSCAD string `yaml:"openscad"`
+		// Timeout ends a render that takes longer (default 60s)
+		Timeout time.Duration `yaml:"timeout"`
+		// MaxConcurrent is the number of renders that run at the same time (default 2)
+		MaxConcurrent int `yaml:"maxConcurrent"`
+		// MemoryLimit is the address space limit of openscad in MiB (default 2048, -1: none)
+		MemoryLimit int `yaml:"memoryLimit"`
+		// MaxModelBytes is the largest STL that openscad may write and that gets a thumbnail
+		// (default 256 MiB)
+		MaxModelBytes int64 `yaml:"maxModelBytes"`
+		// LibraryPaths are folders outside the docs folder that .scad files may use, for
+		// libraries like BOSL2. They become OPENSCADPATH.
+		LibraryPaths []string `yaml:"libraryPaths"`
 	}
 
 	PushConfiguration struct {

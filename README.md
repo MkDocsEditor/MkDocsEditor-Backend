@@ -149,7 +149,8 @@ The pinned documents and the change feed of the dashboard are specified in
 [docs/dashboard.md](docs/dashboard.md), push notifications (Web Push, UnifiedPush) in
 [docs/push.md](docs/push.md), page metadata (front matter) and the renderer settings of
 mkdocs.yml in [docs/page-meta.md](docs/page-meta.md), QR codes that open a page in
-[docs/qr.md](docs/qr.md). Scripts and agents edit and search pages over REST as described in
+[docs/qr.md](docs/qr.md), 3D models (STL, OpenSCAD) and their thumbnails in
+[docs/models.md](docs/models.md). Scripts and agents edit and search pages over REST as described in
 [docs/content-api.md](docs/content-api.md). LLM agents such as Claude Code connect to the MCP
 server at `/api/mcp`, see [docs/mcp.md](docs/mcp.md); they log in with OAuth, see
 [docs/oauth.md](docs/oauth.md).

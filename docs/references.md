@@ -649,6 +649,7 @@ The tree objects (`GET /section/`, `GET /section/{id}/`, `GET /document/{id}/`,
 | Resource | `mimeType` | from the file extension, `application/octet-stream` when unknown |
 | Resource | `kind` | `image`, `video`, `audio`, `pdf`, `text`, `archive` or `other`, for icons and pickers |
 | Resource | `thumbnail` | true when `GET /resource/{id}/thumbnail/` works for it |
+| Resource | `model` | true when `GET /resource/{id}/model/` returns it as STL, see [models.md](models.md) |
 
 Existing fields (`filesize`, `modtime`, `url` of documents) stay.
 
@@ -657,7 +658,8 @@ Existing fields (`filesize`, `modtime`, `url` of documents) stay.
 `application/yaml` and `application/toml` `text`, `application/zip`, `application/gzip`, `application/x-tar`,
 `application/x-7z-compressed` and `application/vnd.rar` `archive`, everything else
 `other`. A few types matter for previews although their kind is `other`: `model/stl` for `.stl`
-files (clients show a 3D preview by the MIME type).
+files. `.scad` files are `application/x-openscad` with kind `text`, so they stay editable.
+Clients decide on 3D previews by the field `model`, see [models.md](models.md).
 
 `GET /resource/{id}/thumbnail/?size=256` (readers too) returns a JPEG (PNG for images
 with transparency) whose longer side is at most `size` pixels (64 to 1024, default 256,
@@ -667,7 +669,8 @@ themselves (re-encoded, not upscaled). Thumbnails are cached in `<stateDir>/thum
 by path, size and modification time, and removed when the tree no longer has that version of
 the resource (it was deleted, moved or changed, also outside the server); the answer has
 `Cache-Control: private, max-age=86400` and an `ETag`. SVG images get `thumbnail: false`: clients show them directly from
-`/resource/{id}/content/`.
+`/resource/{id}/content/`. 3D models get PNG thumbnails too, cached in `<stateDir>/models/`, see
+[models.md](models.md).
 
 ## 10. Git, audit log and permissions
 

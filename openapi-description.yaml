@@ -3610,12 +3610,19 @@ paths:
     parameters:
       - $ref: "#/components/parameters/resourceId"
     get:
-      summary: "A thumbnail of an image resource"
+      summary: "A thumbnail of an image or 3D model resource"
       description: |
-        JPEG, or PNG for images with transparency, whose longer side is at most `size` pixels.
-        Works for PNG, JPEG, GIF (first frame) and WebP images up to 50 megapixels; the tree
-        field `thumbnail` says which. Smaller images are not upscaled. JPEG orientation from
-        EXIF is applied. Thumbnails are cached on the server.
+        Images: JPEG, or PNG for images with transparency, whose longer side is at most `size`
+        pixels. Works for PNG, JPEG, GIF (first frame) and WebP images up to 50 megapixels.
+        Smaller images are not upscaled. JPEG orientation from EXIF is applied.
+
+        3D models (`.stl`, and `.scad` rendered by OpenSCAD): a shaded PNG still with a
+        transparent background whose longer side is `size` pixels, see docs/models.md. These
+        answers have `Cache-Control: private, no-cache` and an `ETag` that changes with the
+        model and, for `.scad`, with every file it uses.
+
+        The tree field `thumbnail` says which resources have one. Thumbnails are cached on the
+        server.
       operationId: getResourceThumbnail
       tags: [ References ]
       parameters:
@@ -3661,6 +3668,48 @@ paths:
           $ref: "#/components/responses/Unauthorized"
         "404":
           $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ModelRenderFailed"
+
+  /resource/{resourceId}/model/:
+    parameters:
+      - $ref: "#/components/parameters/resourceId"
+    get:
+      summary: "A 3D model as STL"
+      description: |
+        `.stl` files as they are (binary or ASCII STL), `.scad` files rendered by OpenSCAD.
+        The tree field `model` says which resources have one; `.scad` files only while
+        OpenSCAD rendering is on. `features` of `GET /server-info/` contains `models` while
+        model rendering is on, and `models-scad` while `.scad` files are rendered. Renders are cached on the server and made again when the
+        `.scad` file or a file it uses changes. See docs/models.md.
+      operationId: getResourceModel
+      tags: [ References ]
+      parameters:
+        - name: If-None-Match
+          in: header
+          required: false
+          schema:
+            type: string
+      responses:
+        "200":
+          description: "The model. `.scad` renders have an `ETag` and `Cache-Control: private, no-cache`."
+          headers:
+            ETag:
+              schema:
+                type: string
+          content:
+            model/stl:
+              schema:
+                type: string
+                format: binary
+        "304":
+          description: "The ETag matches"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "422":
+          $ref: "#/components/responses/ModelRenderFailed"
 
   /references/broken/:
     get:
@@ -4387,6 +4436,17 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/Error"
+    ModelRenderFailed:
+      description: |
+        The model cannot be rendered. `code` is `model-render-failed` (OpenSCAD failed, the
+        model uses files outside the docs folder, the STL is larger than
+        `server.models.maxModelBytes`, or it is not a readable STL file) or
+        `model-render-timeout` (the render took longer than the configured timeout).
+        `message` is OpenSCAD's error output, trimmed, with paths relative to the docs folder.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
     NotFound:
       description: "No item with this id"
       content:
@@ -4703,7 +4763,10 @@ components:
           enum: [ image, video, audio, pdf, text, archive, other ]
         thumbnail:
           type: boolean
-          description: "True when `GET /resource/{resourceId}/thumbnail/` works for the resource (PNG, JPEG, GIF and WebP)"
+          description: "True when `GET /resource/{resourceId}/thumbnail/` works for the resource (PNG, JPEG, GIF and WebP images, and 3D models while model rendering is on)"
+        model:
+          type: boolean
+          description: "True when `GET /resource/{resourceId}/model/` returns the resource as STL: `.stl` files, and `.scad` files while OpenSCAD rendering is on"
 
     ItemRef:
       type: object
@@ -5521,7 +5584,7 @@ components:
           type: boolean
         features:
           type: array
-          description: "Optional API features of this server. Clients ignore names they do not know."
+          description: "Optional API features of this server. Clients ignore names they do not know. `models`: model rendering is on (docs/models.md); `models-scad`: `.scad` files are rendered by OpenSCAD."
           items:
             type: string
         push:

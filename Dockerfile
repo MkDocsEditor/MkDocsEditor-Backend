@@ -66,7 +66,13 @@ RUN go build \
 # Runtime stage
 FROM alpine:3.24
 
+# OpenSCAD renders .scad files to STL (docs/models.md). It only exports STL, which needs no
+# display or OpenGL; the PNG thumbnails are drawn by the backend itself. It adds about 400 MB:
+# build with --build-arg OPENSCAD=false to leave it out, .scad files are then not rendered.
+ARG OPENSCAD=true
+
 RUN apk add --no-cache ca-certificates git git-lfs tzdata \
+ && if [ "$OPENSCAD" = "true" ]; then apk add --no-cache openscad && openscad --version; fi \
  && addgroup -g 1000 -S mkdocs \
  && adduser -u 1000 -S -G mkdocs -h /app mkdocs
 
