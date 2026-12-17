@@ -12,9 +12,11 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -71,6 +73,20 @@ type Renderer struct {
 	// folder after failureTTL.
 	failMu   sync.Mutex
 	failures map[string]failure
+
+	// revisions are the files whose versions make the revision of each .scad version (source
+	// key), see Revision. revGen counts the renders that change them, so a revision computed
+	// during a render is not cached.
+	revMu     sync.Mutex
+	revisions map[string]revision
+	revGen    uint64
+}
+
+// revision is the cached revision of a .scad version: the files of the last render and of the
+// include check, and depsKey of them when they were found
+type revision struct {
+	deps []string
+	key  string
 }
 
 type failure struct {
@@ -104,6 +120,7 @@ func New(conf configuration.ModelsConfiguration, docsRoot, stateDir string) *Ren
 		timeout:       conf.Timeout,
 		maxModelBytes: conf.MaxModelBytes,
 		failures:      map[string]failure{},
+		revisions:     map[string]revision{},
 	}
 	if real, ok := resolve(root); ok {
 		r.realRoot = real
@@ -310,7 +327,63 @@ func (r *Renderer) renderSCAD(ctx context.Context, res *wiki.Resource, src strin
 		return Model{Data: data, Key: key}, err
 	}
 	r.store(filepath.Join(r.dir, src+".deps"), manifest)
+	// the render may have found files the include check does not see (import(), surface())
+	r.revMu.Lock()
+	r.revGen++
+	delete(r.revisions, src)
+	r.revMu.Unlock()
 	return Model{Path: cached, Key: key}, nil
+}
+
+// Revision names the version of a model resource: the ETag of GET /resource/{id}/model/
+// without quotes, "" for resources without a model. It changes whenever the model or its
+// thumbnail would change. Of an .stl file, it is the source key. Of a .scad file, it is the
+// source key and depsKey of the files of the last render and those the include check finds
+// now, so it equals the key of the render when the files are the same (always after a render,
+// usually before the first one too). The files are cached per source version, so a call stats
+// them and only reads files when one of them changed. The tree calls it on every build.
+func (r *Renderer) Revision(res *wiki.Resource) string {
+	switch {
+	case res.MimeType == wiki.MimeTypeSTL:
+		return sourceKey(res)
+	case res.MimeType == wiki.MimeTypeOpenSCAD && r.previews.OpenSCAD:
+		return r.scadRevision(res)
+	}
+	return ""
+}
+
+func (r *Renderer) scadRevision(res *wiki.Resource) string {
+	src := sourceKey(res)
+	r.revMu.Lock()
+	cached, ok := r.revisions[src]
+	gen := r.revGen
+	r.revMu.Unlock()
+	if ok {
+		if key := depsKey(cached.deps); key == cached.key {
+			return src + "-" + key
+		}
+	}
+	// first call or a file changed: it may include other files now
+	deps := r.revisionDeps(res, src)
+	key := depsKey(deps)
+	r.revMu.Lock()
+	if r.revGen == gen {
+		r.revisions[src] = revision{deps: deps, key: key}
+	}
+	r.revMu.Unlock()
+	return src + "-" + key
+}
+
+// revisionDeps are the files that the next render of a .scad file is expected to read: those
+// of the last render and those the include check finds now, sorted
+func (r *Renderer) revisionDeps(res *wiki.Resource, src string) []string {
+	deps := r.manifest(src).Deps
+	if path, err := filepath.Abs(res.Path); err == nil && r.allowed(path) {
+		// with a refused include, the files found before it still count
+		scanned, _ := r.checkIncludes(path)
+		deps = append(deps, scanned...)
+	}
+	return slices.Compact(slices.Sorted(slices.Values(deps)))
 }
 
 // scadManifest is the content of <source key>.deps: the files the last render read or looked
@@ -384,6 +457,9 @@ func (r *Renderer) TreeChanged(root *wiki.Section) {
 			}
 		}
 	}
+	r.revMu.Lock()
+	maps.DeleteFunc(r.revisions, func(src string, _ revision) bool { return !keep[src] })
+	r.revMu.Unlock()
 	r.removeMatching(func(name string) bool {
 		src, _, _ := strings.Cut(strings.TrimSuffix(name, filepath.Ext(name)), "-")
 		return !keep[src]

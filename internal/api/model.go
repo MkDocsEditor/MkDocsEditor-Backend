@@ -39,8 +39,12 @@ func (rs *RestService) getResourceModel(c *echo.Context) error {
 		return apiError(c, http.StatusNotFound, CodeNotFound, modelrender.ErrUnavailable.Error(), nil)
 	}
 	if r.MimeType == wiki.MimeTypeSTL {
-		// the file itself, with Last-Modified and ranges
+		// the file itself, with Last-Modified and ranges. The ETag is the modelRevision of the
+		// tree; ServeContent answers If-None-Match with it.
 		c.Response().Header().Set(echo.HeaderContentType, wiki.MimeTypeSTL)
+		if r.ModelRevision != "" {
+			c.Response().Header().Set("ETag", `"`+r.ModelRevision+`"`)
+		}
 		return c.FileFS(filepath.Base(r.Path), os.DirFS(filepath.Dir(r.Path)))
 	}
 

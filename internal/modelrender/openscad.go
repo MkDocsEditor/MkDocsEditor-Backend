@@ -254,7 +254,7 @@ func includeNames(src []byte) []string {
 // openscad, so openscad does not even parse such files. import() and surface() take
 // expressions, those files are checked after the render in the dependencies. It returns the
 // files it found and the candidates it looked for in vain: a file added there later changes
-// the render.
+// the render. With an error, it returns the files found before it.
 func (r *Renderer) checkIncludes(path string) ([]string, error) {
 	seen := map[string]bool{}
 	var files []string
@@ -268,16 +268,20 @@ func (r *Renderer) checkIncludes(path string) ([]string, error) {
 		seen[file] = true
 		files = append(files, file)
 		if len(seen) > maxIncludes {
-			return nil, &RenderError{Message: fmt.Sprintf("the model includes more than %d files", maxIncludes)}
+			return files, &RenderError{Message: fmt.Sprintf("the model includes more than %d files", maxIncludes)}
+		}
+		// a FIFO or device would block the read, also the tree build that computes the revision
+		if info, err := os.Stat(file); err == nil && !info.Mode().IsRegular() {
+			return files, &RenderError{Message: fmt.Sprintf("%s is no regular file", filepath.Base(file))}
 		}
 		src, err := os.ReadFile(file)
 		if err != nil {
-			return nil, fmt.Errorf("unable to read %s: %w", file, err)
+			return files, fmt.Errorf("unable to read %s: %w", file, err)
 		}
 		for _, name := range includeNames(src) {
 			found, missing, err := r.findInclude(filepath.Dir(file), name)
 			if err != nil {
-				return nil, err
+				return files, err
 			}
 			files = append(files, missing...)
 			switch {

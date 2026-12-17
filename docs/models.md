@@ -20,19 +20,57 @@ details are in the [OpenAPI file](../openapi-description.yaml).
 | `.stl` | `model/stl` | `other` |
 | `.scad` | `application/x-openscad` | `text`, so clients keep it editable as text |
 
-Two fields of the resource objects in the tree say what works
+Three fields of the resource objects in the tree say what works
 ([references.md](references.md) section 9):
 
 | Field | `.stl` | `.scad` |
 |---|---|---|
 | `model` | always true | true while OpenSCAD rendering is on |
 | `thumbnail` | true while model rendering is on | true while OpenSCAD rendering is on |
+| `modelRevision` | always | while OpenSCAD rendering is on (only with `model: true`) |
 
 Model rendering is on unless `server.models.disabled` is set. OpenSCAD rendering also needs
 the `openscad` binary: without it at startup, the backend logs
 `OpenSCAD not found (...): .scad files are not rendered, STL thumbnails still work` and
 `.scad` files get `model: false` and `thumbnail: false`. Clients go by the fields, not by the
 extension.
+
+## Live reload
+
+`modelRevision` is an opaque string that changes whenever `GET /resource/{id}/model/` and the
+thumbnails of the resource would change. An open viewer reloads the model, keeping its camera,
+when the tree it fetched after `tree-changed` has a new `modelRevision` for its resource;
+inline stills reload too. Clients compare it for equality only and do not parse it.
+
+- `.stl`: it changes with the size and modification time of the file.
+- `.scad`: it changes with the file itself and with every file of the last render and of the
+  `include`/`use` statements the backend finds now: included and used files, files of
+  `import()` and `surface()` (known from the last render), and the places where an include
+  was looked for in vain, so creating such a file changes it too.
+
+It is the `ETag` of `/model/` without quotes (`"<modelRevision>"`), and the thumbnails have the
+`ETag` `"<modelRevision>-<size>"`. For a `.scad` file this holds when the files of the render
+are the files the backend expected: always once the model is rendered, and before the first
+render unless the model uses `import()` or `surface()`. Then the first render finds more files
+than the `include` check, and the tree carries the matching value from its next build on (one
+extra reload for open viewers). After a failed render, it still changes with the files the
+`include` statements name, so a fix in an included file reloads the viewer, which then shows
+the render or the new error.
+
+Every change in the docs folder sends `tree-changed`: the file watcher rebuilds the tree on
+every write, creation, removal and rename (also when only the content changed and the size
+stayed the same), and changes made through the API rebuild it as well. Files whose name starts
+with a dot are not watched, and neither are the folders of `server.models.libraryPaths` and
+the libraries that come with OpenSCAD: a change there changes `modelRevision` with the next
+tree build (any change in the docs folder), not right away. The thumbnail and `/model/`
+requests see it at once, since they check the files on every request.
+
+Cost: the tree computes `modelRevision` when it is built, not when it is listed, so listing the
+tree costs nothing extra. For each `.scad` version the backend keeps the list of its files in
+memory; a tree build checks their sizes and modification times (one `stat` per file) and only
+reads files (the `.deps` file and the `include` statements) when one of them changed, or for a
+`.scad` file it has not seen yet. A render forgets the list of its `.scad` version, so the next
+build takes the files the render found.
 
 `features` of `GET /server-info/` contains `models` while model rendering is on (STL
 thumbnails work, `/resource/{id}/model/` exists), and also `models-scad` while `.scad` files
@@ -45,9 +83,12 @@ Both are `GET` and allowed for every role, like `/resource/{id}/content/`.
 
 `GET /resource/{id}/model/` returns the model with `Content-Type: model/stl`:
 
-- `.stl`: the file itself, binary or ASCII STL, with `Last-Modified` and ranges.
+- `.stl`: the file itself, binary or ASCII STL, with `Last-Modified`, ranges and the
+  `modelRevision` of the tree as `ETag`.
 - `.scad`: the render, as OpenSCAD writes it (ASCII STL in OpenSCAD 2021), with an `ETag` and
-  `Cache-Control: private, no-cache`. `If-None-Match` with the `ETag` answers `304`.
+  `Cache-Control: private, no-cache`.
+
+`If-None-Match` with the `ETag` answers `304`.
 
 `GET /resource/{id}/thumbnail/?size=256` returns a PNG with a transparent background whose
 longer side is `size` pixels (64 to 1024, default 256, rounded up to 64, 128, 256, 512 or
@@ -188,7 +229,9 @@ What is not protected:
   dependencies only when OpenSCAD has read them. The content never leaves the backend (the
   render is discarded), but reading has side effects: a device or FIFO can block until the
   timeout, a huge file costs memory up to the limit. The `include` check before the run cannot
-  see the computed paths of `import()` and `surface()`.
+  see the computed paths of `import()` and `surface()`. The `include` check itself only reads
+  regular files and refuses the model (422) when an included `.scad` file is a FIFO or a
+  device, since it also runs during tree builds for `modelRevision`.
 - **There is no kernel sandbox.** OpenSCAD runs as the backend's user with its permissions; it
   could write files where the backend may write, if a future OpenSCAD version gets a function
   for it. Its network access is not restricted either; OpenSCAD 2021 has no network

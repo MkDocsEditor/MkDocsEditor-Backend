@@ -125,8 +125,8 @@ func NewRestService(
 		rs.pruneThumbnails(newTree)
 		rs.models.TreeChanged(newTree)
 	})
-	// the resources say whether models get thumbnails and STL renders
-	treeManager.SetModelPreviews(rs.models.Previews())
+	// the resources say whether models get thumbnails and STL renders, and their revision
+	treeManager.SetModelPreviews(rs.models.Previews(), rs.models.Revision)
 	rs.watchQRCodes()
 	rs.echoRest = rs.createRestService()
 	rs.httpServer = &http.Server{

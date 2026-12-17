@@ -696,7 +696,9 @@ Every role may connect. The server then sends:
   document or changes their profile (collected for 100 ms). Each message is the complete list, so the client
   replaces its copy.
 - `{"type": "tree-changed"}`: the tree changed (create, rename, delete, upload, or a
-  change on disk). The client fetches the tree (`GET /section/`) again. Events can be lost
+  change on disk, also of the content of a file). The client fetches the tree
+  (`GET /section/`) again; open 3D model viewers reload when the `modelRevision` of their
+  resource changed ([models.md](models.md)). Events can be lost
   while a client is disconnected, so the client also fetches the tree after every
   (re)connect.
 - `{"type": "items-moved", "moves": [{"type", "oldId", "newId", "oldPath", "newPath"}]}`:
