@@ -280,9 +280,11 @@ func (r *Renderer) checkIncludes(path string) ([]string, error) {
 				return nil, err
 			}
 			files = append(files, missing...)
-			if strings.EqualFold(filepath.Ext(found), ".scad") {
+			switch {
+			case found == "":
+			case strings.EqualFold(filepath.Ext(found), ".scad"):
 				queue = append(queue, found)
-			} else {
+			default:
 				files = append(files, found)
 			}
 		}
@@ -308,6 +310,9 @@ func (r *Renderer) findInclude(dir, name string) (string, []string, error) {
 		if err != nil || info.IsDir() {
 			if r.allowed(c) {
 				missing = append(missing, c)
+			} else if _, lerr := os.Lstat(c); lerr == nil {
+				// a link that points nowhere, maybe out of the docs folder later
+				return "", nil, &RenderError{Message: fmt.Sprintf("<%s> is outside the docs folder", name)}
 			}
 			continue
 		}
@@ -316,7 +321,10 @@ func (r *Renderer) findInclude(dir, name string) (string, []string, error) {
 		}
 		return c, missing, nil
 	}
-	return "", nil, &RenderError{Message: fmt.Sprintf("<%s> is not in the docs folder or a library folder", name)}
+	// not found: openscad only warns about a missing include, and the name may be in a
+	// comment. The candidates count as missing files, so adding one renders again; a file
+	// that openscad finds elsewhere is refused by the check of the dependencies.
+	return "", missing, nil
 }
 
 // allowed reports whether a path, with its symbolic links resolved, is inside the docs folder
@@ -334,25 +342,30 @@ func (r *Renderer) allowed(path string) bool {
 	return false
 }
 
-// resolve makes a path absolute and resolves its symbolic links. Of a missing file, it
-// resolves the folder. A symbolic link that points nowhere is not resolved (false): it may
-// point out of the docs folder once its target exists.
+// resolve makes a path absolute and resolves its symbolic links. Of a missing path, it
+// resolves the deepest folder that exists. A symbolic link that points nowhere is not
+// resolved (false): it may point out of the docs folder once its target exists.
 func resolve(path string) (string, bool) {
 	path, err := filepath.Abs(path)
 	if err != nil {
 		return "", false
 	}
-	if real, err := filepath.EvalSymlinks(path); err == nil {
-		return real, true
+	rest := ""
+	for {
+		if real, err := filepath.EvalSymlinks(path); err == nil {
+			return filepath.Join(real, rest), true
+		}
+		if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
+			// it exists, so it is a link that points nowhere, or it cannot be checked
+			return "", false
+		}
+		parent := filepath.Dir(path)
+		if parent == path {
+			return "", false
+		}
+		rest = filepath.Join(filepath.Base(path), rest)
+		path = parent
 	}
-	if _, err := os.Lstat(path); !errors.Is(err, fs.ErrNotExist) {
-		// it exists, so it is a link that points nowhere, or it cannot be checked
-		return "", false
-	}
-	if real, err := filepath.EvalSymlinks(filepath.Dir(path)); err == nil {
-		return filepath.Join(real, filepath.Base(path)), true
-	}
-	return "", false
 }
 
 // noise are the openscad lines that say nothing about an error

@@ -152,9 +152,12 @@ What is protected:
 - **Files outside the docs folder are refused.** Before OpenSCAD runs, the backend follows the
   `include` and `use` statements of the `.scad` file and of the `.scad` files they include
   (found with comments stripped and, since stripping does not know string literals, also in
-  the raw text, so `x = "//"; include <…>` cannot hide one), resolves them like OpenSCAD (next to the including file, then in the library folders) with
-  symbolic links resolved, and refuses the file with 422 when one is outside the docs folder
-  and the library folders, or is not found in them. After the run, every file in the
+  the raw text, so `x = "//"; include <…>` cannot hide one, and commented-out statements
+  count as well), resolves them like OpenSCAD (next to the including file, then in the
+  library folders) with symbolic links resolved, and refuses the file with 422 when one is an
+  existing file outside the docs folder and the library folders. A name that is not found
+  anywhere is no error, as in OpenSCAD, which only warns: its candidates are recorded as
+  missing files, so adding one renders again. After the run, every file in the
   dependency file of `openscad -d` (that covers `import()` and `surface()` with computed
   paths, also files that do not exist) is checked the same way; with one outside, the render
   is thrown away, not cached and answered with 422; the message says "the model uses a file

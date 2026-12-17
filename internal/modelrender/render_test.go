@@ -406,6 +406,31 @@ func TestRenderCancelledWhileWaiting(t *testing.T) {
 	}
 }
 
+// an include of a missing file is no error: openscad only warns, and it may be commented out.
+// Adding the file renders again.
+func TestRenderMissingInclude(t *testing.T) {
+	e := newRenderEnv(t, nil)
+	for name, content := range map[string]string{
+		"commented.scad": "// include <old.scad>\ncube(1);\n",
+		"real.scad":      "include <parts/new.scad>\ncube(1);\n",
+	} {
+		res := e.write(name, content)
+		_, key, err := scadOf(e.r, t.Context(), res)
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if name == "real.scad" {
+			e.write("parts/new.scad", "module n() {}\n")
+			if _, key2, err := scadOf(e.r, t.Context(), res); err != nil || key2 == key {
+				t.Errorf("after adding the include: key %q (was %q), %v", key2, key, err)
+			}
+		}
+	}
+	if e.runs() != 3 {
+		t.Errorf("%d runs, want 3", e.runs())
+	}
+}
+
 func TestRenderSCADOutsideTheDocsFolder(t *testing.T) {
 	e := newRenderEnv(t, nil)
 	outside := filepath.Join(filepath.Dir(e.docs), "secret.scad")
@@ -421,15 +446,16 @@ func TestRenderSCADOutsideTheDocsFolder(t *testing.T) {
 		"include-absolute.scad": "include <" + outside + ">\n",
 		"use-relative.scad":     "use <../secret.scad>\n",
 		"include-link.scad":     "include <link.scad>\n",
-		"include-missing.scad":  "include <nowhere.scad>\n",
-		"include-nested.scad":   "include <nested/inner.scad>\n",
+		// a commented-out include of an existing outside file is refused too (fail closed)
+		"include-commented.scad": "// include <../secret.scad>\ncube(1);\n",
+		"include-nested.scad":    "include <nested/inner.scad>\n",
 		// "//" in a string must not hide the include from the check
 		"include-after-string.scad": "x = \"//\"; include <../secret.scad>\n",
 	} {
 		res := e.write(name, content)
 		e.write("nested/inner.scad", "/* include <ok.scad> is a comment */ use <../../secret.scad>\n")
 		_, _, err := scadOf(e.r, t.Context(), res)
-		if msg := renderError(t, err).Message; !strings.Contains(msg, "outside the docs folder") && !strings.Contains(msg, "<nowhere.scad> is not in") {
+		if msg := renderError(t, err).Message; !strings.Contains(msg, "outside the docs folder") {
 			t.Errorf("%s: message %q", name, msg)
 		}
 	}
