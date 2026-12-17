@@ -125,8 +125,10 @@ func NewRestService(
 		rs.pruneThumbnails(newTree)
 		rs.models.TreeChanged(newTree)
 	})
-	// the resources say whether models get thumbnails and STL renders
-	treeManager.SetModelPreviews(rs.models.Previews())
+	// the resources say whether models get thumbnails and STL renders, and their revision
+	treeManager.SetModelPreviews(rs.models.Previews(), rs.models.Revision)
+	// a render newer than the tree (import(), library files) rebuilds it, with tree-changed
+	rs.models.OnStaleRevision(treeManager.CreateItemTree)
 	rs.watchQRCodes()
 	rs.echoRest = rs.createRestService()
 	rs.httpServer = &http.Server{
@@ -456,6 +458,7 @@ func (rs *RestService) Start() error {
 
 // Shutdown stops the REST service gracefully
 func (rs *RestService) Shutdown(ctx context.Context) {
+	rs.models.Close()
 	if err := rs.httpServer.Shutdown(ctx); err != nil {
 		log.Printf("Shutdown: %v", err)
 	}

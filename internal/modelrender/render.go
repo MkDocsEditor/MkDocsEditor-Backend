@@ -12,9 +12,11 @@ import (
 	"io"
 	"io/fs"
 	"log"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -36,6 +38,14 @@ const (
 
 	// failureTTL is how long a failed render is remembered at most
 	failureTTL = 10 * time.Minute
+
+	// rebuildDelay collects the stale revisions of several requests into one tree rebuild
+	rebuildDelay = 200 * time.Millisecond
+	// maxStaleSeen limits the remembered stale revisions
+	maxStaleSeen = 10000
+
+	// maxScanBytes is the largest .scad file whose includes the revision follows
+	maxScanBytes = 4 << 20
 )
 
 // ErrUnavailable is returned for resources that this server does not render: no model, or
@@ -71,6 +81,31 @@ type Renderer struct {
 	// folder after failureTTL.
 	failMu   sync.Mutex
 	failures map[string]failure
+
+	// revisions are the files whose versions make the revision of each .scad version (source
+	// key), see Revision. revGen counts the renders that change them, so a revision computed
+	// during a render is not cached.
+	revMu     sync.Mutex
+	revisions map[string]revision
+	revGen    uint64
+	// lastDeps are the files of the last successful render per .scad file (path), across
+	// versions of the file: a version that does not render yet still counts its imports
+	lastDeps map[string][]string
+
+	// rebuild rebuilds the tree, see CheckRevision. staleSeen are the resource versions
+	// (source key) and render keys it was called for, staleTimer the pending call.
+	staleMu    sync.Mutex
+	rebuild    func()
+	staleSeen  map[string]string
+	staleTimer *time.Timer
+	closed     bool
+}
+
+// revision is the cached revision of a .scad version: the files of the last render and of the
+// include check, and depsKey of them when they were found
+type revision struct {
+	deps []string
+	key  string
 }
 
 type failure struct {
@@ -104,6 +139,9 @@ func New(conf configuration.ModelsConfiguration, docsRoot, stateDir string) *Ren
 		timeout:       conf.Timeout,
 		maxModelBytes: conf.MaxModelBytes,
 		failures:      map[string]failure{},
+		revisions:     map[string]revision{},
+		lastDeps:      map[string][]string{},
+		staleSeen:     map[string]string{},
 	}
 	if real, ok := resolve(root); ok {
 		r.realRoot = real
@@ -310,7 +348,127 @@ func (r *Renderer) renderSCAD(ctx context.Context, res *wiki.Resource, src strin
 		return Model{Data: data, Key: key}, err
 	}
 	r.store(filepath.Join(r.dir, src+".deps"), manifest)
+	// the render may have found files the include check does not see (import(), surface())
+	r.revMu.Lock()
+	r.revGen++
+	delete(r.revisions, src)
+	r.lastDeps[res.Path] = out.deps
+	r.revMu.Unlock()
 	return Model{Path: cached, Key: key}, nil
+}
+
+// Revision names the version of a model resource: the ETag of GET /resource/{id}/model/
+// without quotes, "" for resources without a model. It changes whenever the model or its
+// thumbnail would change. Of an .stl file, it is the source key. Of a .scad file, it is the
+// source key and depsKey of the files of the last render and those the include check finds
+// now, so it equals the key of the render when the files are the same (always after a render,
+// usually before the first one too). The files are cached per source version, so a call stats
+// them and only reads files when one of them changed. The tree calls it on every build.
+func (r *Renderer) Revision(res *wiki.Resource) string {
+	switch {
+	case res.MimeType == wiki.MimeTypeSTL:
+		return sourceKey(res)
+	case res.MimeType == wiki.MimeTypeOpenSCAD && r.previews.OpenSCAD:
+		return r.scadRevision(res)
+	}
+	return ""
+}
+
+func (r *Renderer) scadRevision(res *wiki.Resource) string {
+	src := sourceKey(res)
+	r.revMu.Lock()
+	cached, ok := r.revisions[src]
+	gen := r.revGen
+	r.revMu.Unlock()
+	if ok {
+		if key := depsKey(cached.deps); key == cached.key {
+			return src + "-" + key
+		}
+	}
+	// first call or a file changed: it may include other files now
+	deps := r.revisionDeps(res, src)
+	key := depsKey(deps)
+	r.revMu.Lock()
+	if r.revGen == gen {
+		r.revisions[src] = revision{deps: deps, key: key}
+	}
+	r.revMu.Unlock()
+	return src + "-" + key
+}
+
+// OnStaleRevision sets the function that rebuilds the tree when a model answer is newer than
+// the modelRevision of the tree, see CheckRevision. It is called on its own goroutine.
+func (r *Renderer) OnStaleRevision(rebuild func()) {
+	r.staleMu.Lock()
+	defer r.staleMu.Unlock()
+	r.rebuild = rebuild
+}
+
+// CheckRevision compares the key of a model answer (the ETag without quotes, of a thumbnail
+// without the size) with the modelRevision of the resource in the tree. When they differ, the
+// tree is behind: a render found files the include check does not see (import(), surface()),
+// or a file outside the docs folder changed, which the file watcher does not see. Then it
+// rebuilds the tree after rebuildDelay, so the tree and tree-changed carry the new revision.
+// It does so once per resource version and key, so a revision that stays different (a render
+// during a change) does not rebuild the tree on every request.
+func (r *Renderer) CheckRevision(res *wiki.Resource, key string) {
+	if res.ModelRevision == "" || key == res.ModelRevision {
+		return
+	}
+	src := sourceKey(res)
+	r.staleMu.Lock()
+	defer r.staleMu.Unlock()
+	if r.rebuild == nil || r.closed || r.staleSeen[src] == key {
+		return
+	}
+	if len(r.staleSeen) >= maxStaleSeen {
+		clear(r.staleSeen)
+	}
+	r.staleSeen[src] = key
+	if r.staleTimer == nil {
+		rebuild := r.rebuild
+		r.staleTimer = time.AfterFunc(rebuildDelay, func() {
+			r.staleMu.Lock()
+			r.staleTimer = nil
+			closed := r.closed
+			r.staleMu.Unlock()
+			if !closed {
+				rebuild()
+			}
+		})
+	}
+}
+
+// Close stops a pending tree rebuild of CheckRevision
+func (r *Renderer) Close() {
+	r.staleMu.Lock()
+	defer r.staleMu.Unlock()
+	r.closed = true
+	if r.staleTimer != nil {
+		r.staleTimer.Stop()
+		r.staleTimer = nil
+	}
+}
+
+// revisionDeps are the files that the next render of a .scad file is expected to read: those
+// of the last render and those the include check finds now, sorted
+func (r *Renderer) revisionDeps(res *wiki.Resource, src string) []string {
+	deps := r.manifest(src).Deps
+	r.revMu.Lock()
+	if deps != nil {
+		r.lastDeps[res.Path] = deps
+	} else {
+		// this version has not rendered (yet): the files of the last render of the file
+		deps = slices.Clone(r.lastDeps[res.Path])
+	}
+	r.revMu.Unlock()
+	if path, err := filepath.Abs(res.Path); err == nil && r.allowed(path) {
+		// with a refused include, the files found before it still count. It runs during tree
+		// builds, so it reads no huge files.
+		scanned, _ := r.checkIncludes(path, maxScanBytes)
+		deps = append(deps, scanned...)
+	}
+	return slices.Compact(slices.Sorted(slices.Values(deps)))
 }
 
 // scadManifest is the content of <source key>.deps: the files the last render read or looked
@@ -376,14 +534,19 @@ func (r *Renderer) TreeChanged(root *wiki.Section) {
 	clear(r.failures)
 	r.failMu.Unlock()
 
-	keep := map[string]bool{}
+	keep, paths := map[string]bool{}, map[string]bool{}
 	for s := range root.Walk() {
 		for _, res := range s.Resources {
 			if wiki.IsModel(res.MimeType) {
 				keep[sourceKey(res)] = true
+				paths[res.Path] = true
 			}
 		}
 	}
+	r.revMu.Lock()
+	maps.DeleteFunc(r.revisions, func(src string, _ revision) bool { return !keep[src] })
+	maps.DeleteFunc(r.lastDeps, func(path string, _ []string) bool { return !paths[path] })
+	r.revMu.Unlock()
 	r.removeMatching(func(name string) bool {
 		src, _, _ := strings.Cut(strings.TrimSuffix(name, filepath.Ext(name)), "-")
 		return !keep[src]

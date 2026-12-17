@@ -3692,7 +3692,7 @@ paths:
             type: string
       responses:
         "200":
-          description: "The model. `.scad` renders have an `ETag` and `Cache-Control: private, no-cache`."
+          description: "The model with an `ETag`, the `modelRevision` of the resource. `.scad` renders also have `Cache-Control: private, no-cache`, `.stl` files `Last-Modified`."
           headers:
             ETag:
               schema:
@@ -4767,6 +4767,10 @@ components:
         model:
           type: boolean
           description: "True when `GET /resource/{resourceId}/model/` returns the resource as STL: `.stl` files, and `.scad` files while OpenSCAD rendering is on"
+        modelRevision:
+          type: string
+          description: "Only when `model` is true: an opaque value that changes whenever `GET /resource/{resourceId}/model/` and the thumbnail change, also when a file that a `.scad` file includes or imports changes. It is the `ETag` of `/model/` without quotes once the model is rendered, and thumbnails have the `ETag` `<modelRevision>-<size>`. Viewers reload the model, keeping their camera, when it changes after `tree-changed`. See docs/models.md."
+          example: "9c1f03a2b47e5d10-4e2a77c09b13f6d8"
 
     ItemRef:
       type: object

@@ -86,6 +86,10 @@ type (
 		// Model is true when GET /resource/{id}/model/ returns the resource as STL, see
 		// docs/models.md
 		Model bool `json:"model"`
+		// ModelRevision changes whenever GET /resource/{id}/model/ and the thumbnail of a model
+		// change, also through the files a .scad file includes. It is only set when Model is
+		// true, see docs/models.md.
+		ModelRevision string `json:"modelRevision,omitempty"`
 	}
 )
 
@@ -134,8 +138,10 @@ type TreeManager struct {
 	// meta caches the front matter of the documents; build counts the tree builds
 	meta  metaCache
 	build uint64
-	// models says which 3D model features work, guarded by buildLock
-	models ModelPreviews
+	// models says which 3D model features work, modelRevision gives the ModelRevision of a
+	// model resource; both guarded by buildLock
+	models        ModelPreviews
+	modelRevision func(*Resource) string
 }
 
 // NewTreeManager creates a TreeManager for the configured docs path and builds the initial tree
@@ -148,16 +154,16 @@ func NewTreeManager(mkdocs configuration.MkDocsConfiguration) *TreeManager {
 	return treeManager
 }
 
-// SetModelPreviews sets which 3D model features work and rebuilds the tree when that changes,
-// so the fields model and thumbnail of the resources match
-func (tm *TreeManager) SetModelPreviews(p ModelPreviews) {
+// SetModelPreviews sets which 3D model features work and the function that gives the
+// ModelRevision of a model resource (nil for none), and rebuilds the tree, so the fields model,
+// thumbnail and modelRevision of the resources match. revision is called during tree builds
+// for the resources whose Model is true.
+func (tm *TreeManager) SetModelPreviews(p ModelPreviews, revision func(*Resource) string) {
 	tm.buildLock.Lock()
-	changed := tm.models != p
 	tm.models = p
+	tm.modelRevision = revision
 	tm.buildLock.Unlock()
-	if changed {
-		tm.CreateItemTree()
-	}
+	tm.CreateItemTree()
 }
 
 // LockFS serializes a change of the docs folder with the changes made through the TreeManager
@@ -367,7 +373,7 @@ func (tm *TreeManager) createDocumentForTree(parentFolderPath string, f os.FileI
 func (tm *TreeManager) createResourceForTree(parentFolderPath string, f os.FileInfo) *Resource {
 	resourcePath := filepath.Join(parentFolderPath, f.Name())
 	mimeType := MimeTypeOf(f.Name())
-	return &Resource{
+	r := &Resource{
 		Type:      TypeResource,
 		ID:        tm.GenerateID(resourcePath),
 		Name:      f.Name(),
@@ -380,6 +386,10 @@ func (tm *TreeManager) createResourceForTree(parentFolderPath string, f os.FileI
 		Thumbnail: tm.models.HasThumbnail(mimeType),
 		Model:     tm.models.HasModel(mimeType),
 	}
+	if r.Model && tm.modelRevision != nil {
+		r.ModelRevision = tm.modelRevision(r)
+	}
+	return r
 }
 
 // GetSection finds a section with the given id in the document tree

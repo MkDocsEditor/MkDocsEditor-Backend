@@ -68,7 +68,8 @@ func TestModelReferences(t *testing.T) {
 }
 
 // a stand-in for openscad: FAIL fails like a syntax error, SLEEP takes 30 s, everything else
-// renders one triangle
+// renders one triangle, named after a checksum of the file, the files it includes (next to it
+// or in OPENSCADPATH) and its "// dep: path" lines, which also become dependencies
 const testOpenSCAD = `#!/bin/sh
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -79,8 +80,18 @@ while [ $# -gt 0 ]; do
 done
 if grep -q FAIL "$in"; then echo "ERROR: Parser error: syntax error in file $in, line 1"; exit 1; fi
 grep -q SLEEP "$in" && sleep 30
-printf 'solid t\n facet normal 0 0 1\n  outer loop\n   vertex 0 0 0\n   vertex 10 0 0\n   vertex 0 10 5\n  endloop\n endfacet\nendsolid t\n' > "$out"
-printf '%s: \\\n\t%s\n' "$out" "$in" > "$deps"
+files="$in"
+for f in $(sed -n 's|^include <\(.*\)>|\1|p; s|^// dep: ||p' "$in"); do
+  [ -f "$f" ] || f="$OPENSCADPATH/$f"
+  [ -f "$f" ] && files="$files $f"
+done
+sum=$(cat $files | cksum | cut -d' ' -f1)
+printf 'solid t%s\n facet normal 0 0 1\n  outer loop\n   vertex 0 0 0\n   vertex 10 0 0\n   vertex 0 10 5\n  endloop\n endfacet\nendsolid t\n' "$sum" > "$out"
+{
+  printf '%s: \\\n' "$out"
+  sed -n 's|^// dep: ||p' "$in" | while read -r d; do printf '\t%s \\\n' "$d"; done
+  printf '\t%s\n' "$in"
+} > "$deps"
 `
 
 const testSTL = `solid cube

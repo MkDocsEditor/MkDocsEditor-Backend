@@ -650,6 +650,7 @@ The tree objects (`GET /section/`, `GET /section/{id}/`, `GET /document/{id}/`,
 | Resource | `kind` | `image`, `video`, `audio`, `pdf`, `text`, `archive` or `other`, for icons and pickers |
 | Resource | `thumbnail` | true when `GET /resource/{id}/thumbnail/` works for it |
 | Resource | `model` | true when `GET /resource/{id}/model/` returns it as STL, see [models.md](models.md) |
+| Resource | `modelRevision` | only with `model`: changes whenever the model or its thumbnail changes, see [models.md](models.md) |
 
 Existing fields (`filesize`, `modtime`, `url` of documents) stay.
 
