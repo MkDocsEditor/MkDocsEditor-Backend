@@ -105,6 +105,7 @@ func (e *syncEnv) start() {
 
 func (e *syncEnv) stop() {
 	if e.http != nil {
+		e.rs.models.Close()
 		e.http.CloseClientConnections()
 		e.http.Close()
 		e.ss.Close()

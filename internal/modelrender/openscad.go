@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"os/exec"
@@ -13,6 +14,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -43,7 +45,7 @@ type renderOutput struct {
 // model. path must be absolute. known are the files of the previous render of this source,
 // whose versions are compared before and after the run like those of the include check.
 func (r *Renderer) runSCAD(ctx context.Context, path, tmp string, known []string) (renderOutput, error) {
-	scanned, err := r.checkIncludes(path)
+	scanned, err := r.checkIncludes(path, 0)
 	if err != nil {
 		return renderOutput{}, err
 	}
@@ -254,8 +256,10 @@ func includeNames(src []byte) []string {
 // openscad, so openscad does not even parse such files. import() and surface() take
 // expressions, those files are checked after the render in the dependencies. It returns the
 // files it found and the candidates it looked for in vain: a file added there later changes
-// the render. With an error, it returns the files found before it.
-func (r *Renderer) checkIncludes(path string) ([]string, error) {
+// the render. With an error, it returns the files found before it. With limit > 0, files
+// larger than limit bytes are not read: they are returned, their includes are not followed
+// (the revision runs it during tree builds, a render without a limit).
+func (r *Renderer) checkIncludes(path string, limit int64) ([]string, error) {
 	seen := map[string]bool{}
 	var files []string
 	queue := []string{path}
@@ -270,12 +274,14 @@ func (r *Renderer) checkIncludes(path string) ([]string, error) {
 		if len(seen) > maxIncludes {
 			return files, &RenderError{Message: fmt.Sprintf("the model includes more than %d files", maxIncludes)}
 		}
-		// a FIFO or device would block the read, also the tree build that computes the revision
-		if info, err := os.Stat(file); err == nil && !info.Mode().IsRegular() {
+		src, err := readSource(file, limit)
+		switch {
+		case errors.Is(err, errSourceTooLarge):
+			// the file counts by its version, its own includes are not followed
+			continue
+		case errors.Is(err, errNotRegular):
 			return files, &RenderError{Message: fmt.Sprintf("%s is no regular file", filepath.Base(file))}
-		}
-		src, err := os.ReadFile(file)
-		if err != nil {
+		case err != nil:
 			return files, fmt.Errorf("unable to read %s: %w", file, err)
 		}
 		for _, name := range includeNames(src) {
@@ -294,6 +300,42 @@ func (r *Renderer) checkIncludes(path string) ([]string, error) {
 		}
 	}
 	return files, nil
+}
+
+var (
+	errNotRegular     = errors.New("no regular file")
+	errSourceTooLarge = errors.New("file too large")
+)
+
+// readSource reads a .scad file for the include check. It opens the file without blocking and
+// checks the open file, so a FIFO or device (also one swapped in after a check) is refused
+// instead of blocking the read. With limit > 0, a file larger than limit bytes is
+// errSourceTooLarge and at most limit bytes are read.
+func readSource(path string, limit int64) ([]byte, error) {
+	f, err := os.OpenFile(path, os.O_RDONLY|syscall.O_NONBLOCK, 0) //nolint:gosec // the path is checked by the include check
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() {
+		return nil, errNotRegular
+	}
+	if limit <= 0 {
+		return io.ReadAll(f)
+	}
+	if info.Size() > limit {
+		return nil, errSourceTooLarge
+	}
+	data, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err == nil && int64(len(data)) > limit {
+		// it grew since the check
+		return nil, errSourceTooLarge
+	}
+	return data, err
 }
 
 // findInclude finds the file of "include <name>" like openscad: next to the including file,

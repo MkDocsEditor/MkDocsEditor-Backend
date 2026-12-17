@@ -49,28 +49,39 @@ inline stills reload too. Clients compare it for equality only and do not parse 
   was looked for in vain, so creating such a file changes it too.
 
 It is the `ETag` of `/model/` without quotes (`"<modelRevision>"`), and the thumbnails have the
-`ETag` `"<modelRevision>-<size>"`. For a `.scad` file this holds when the files of the render
-are the files the backend expected: always once the model is rendered, and before the first
-render unless the model uses `import()` or `surface()`. Then the first render finds more files
-than the `include` check, and the tree carries the matching value from its next build on (one
-extra reload for open viewers). After a failed render, it still changes with the files the
-`include` statements name, so a fix in an included file reloads the viewer, which then shows
-the render or the new error.
+`ETag` `"<modelRevision>-<size>"`. A `.scad` file is a version behind when a render finds more
+than the tree expected: the files of `import()` and `surface()`, which the `include` check
+does not see (before the first render, or after they were added), or a changed file in a
+library folder, which the file watcher does not see. When the key of a `/model/` or thumbnail
+answer differs from the `modelRevision` in the tree, the backend rebuilds the tree 200 ms
+later (several answers share one rebuild), so `tree-changed` carries the new value. It does so
+once per version of the `.scad` file and key, so a value that stays different (a file changed
+during the render) does not rebuild the tree on every request.
+
+The files of the last successful render of a `.scad` file stay part of its revision across
+versions of the file: after an edit that fails to render, an edit of an imported file still
+changes it. That list lives in memory; after a restart it comes from the cached render of the
+current version, if there is one. After a failed render, the revision also changes with the
+files the `include` statements name, so a fix in an included file reloads the viewer, which
+then shows the render or the new error.
 
 Every change in the docs folder sends `tree-changed`: the file watcher rebuilds the tree on
 every write, creation, removal and rename (also when only the content changed and the size
 stayed the same), and changes made through the API rebuild it as well. Files whose name starts
 with a dot are not watched, and neither are the folders of `server.models.libraryPaths` and
-the libraries that come with OpenSCAD: a change there changes `modelRevision` with the next
-tree build (any change in the docs folder), not right away. The thumbnail and `/model/`
-requests see it at once, since they check the files on every request.
+the libraries that come with OpenSCAD. A change there reaches the tree with the next tree
+build, or when a client asks for the model or a thumbnail (the requests check the files every
+time, and the answer rebuilds the tree as above). A viewer that is open on such a model does
+not reload by itself.
 
 Cost: the tree computes `modelRevision` when it is built, not when it is listed, so listing the
 tree costs nothing extra. For each `.scad` version the backend keeps the list of its files in
 memory; a tree build checks their sizes and modification times (one `stat` per file) and only
 reads files (the `.deps` file and the `include` statements) when one of them changed, or for a
 `.scad` file it has not seen yet. A render forgets the list of its `.scad` version, so the next
-build takes the files the render found.
+build takes the files the render found. During tree builds the `include` check reads no
+`.scad` file larger than 4 MiB: such a file counts by its size and modification time, the
+files it includes do not (the render itself reads it without that limit).
 
 `features` of `GET /server-info/` contains `models` while model rendering is on (STL
 thumbnails work, `/resource/{id}/model/` exists), and also `models-scad` while `.scad` files

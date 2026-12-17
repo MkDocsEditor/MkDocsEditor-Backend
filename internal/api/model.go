@@ -6,6 +6,8 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
+	"strings"
 
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/modelrender"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
@@ -52,6 +54,7 @@ func (rs *RestService) getResourceModel(c *echo.Context) error {
 	if err != nil {
 		return rs.modelError(c, err)
 	}
+	rs.models.CheckRevision(r, m.Key)
 	etag := `"` + m.Key + `"`
 	c.Response().Header().Set("Cache-Control", "private, no-cache")
 	c.Response().Header().Set("ETag", etag)
@@ -84,6 +87,7 @@ func (rs *RestService) modelThumbnail(c *echo.Context, r *wiki.Resource, size in
 	if err != nil {
 		return rs.modelError(c, err)
 	}
+	rs.models.CheckRevision(r, strings.TrimSuffix(key, "-"+strconv.Itoa(size)))
 	etag := `"` + key + `"`
 	// a .scad thumbnail also changes with the files it includes, so it is checked every time
 	c.Response().Header().Set("Cache-Control", "private, no-cache")
