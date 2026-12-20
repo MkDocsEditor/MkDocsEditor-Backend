@@ -337,6 +337,8 @@ type plannedDocument struct {
 	text      string
 	edits     []references.TextEdit
 	fork      *automerge.Doc
+	// oldDocID is the id of a moved document before the move, for document-renamed
+	oldDocID string
 }
 
 // moveConfig is the change of mkdocs.yml of a move
@@ -427,10 +429,15 @@ func (s *SyncServer) applyMoveLocked(op *moveOp, lookup *references.TreeLookup, 
 	for _, pd := range sessions {
 		s.finishSessionLocked(pd, op, result)
 	}
+	// the tree knows the new paths before the clients see the rewritten links: a client that
+	// loads a moved image right away must not get a 404
+	s.treeManager.CreateItemTree()
+	for _, pd := range sessions {
+		s.announceSessionLocked(pd)
+	}
 	unlockSessions()
 	s.releaseLocked(sessions)
 	sortDocumentChanges(result.Documents)
-	s.treeManager.CreateItemTree()
 	return changed, nil
 }
 
@@ -526,13 +533,12 @@ func (s *SyncServer) moveOnDisk(op *moveOp, config *moveConfig, moved []MovedIte
 	return nil
 }
 
-// finishSessionLocked moves a session to the new path of its document, merges the reference edits
-// and tells the clients. Caller holds s.mu and the session lock.
+// finishSessionLocked moves a session to the new path of its document and merges the reference
+// edits. announceSessionLocked tells the clients. Caller holds s.mu and the session lock.
 func (s *SyncServer) finishSessionLocked(pd *plannedDocument, op *moveOp, result *MoveResult) {
 	session := pd.session
-	oldDocID := session.docID
-	movedDoc := pd.newRel != pd.oldRel
-	if movedDoc {
+	pd.oldDocID = session.docID
+	if pd.newRel != pd.oldRel {
 		session.meta.Path = pd.newRel
 		session.absPath = filepath.Join(s.treeManager.RootPath(), filepath.FromSlash(pd.newRel))
 		session.docID = s.treeManager.GenerateID(session.absPath)
@@ -555,10 +561,16 @@ func (s *SyncServer) finishSessionLocked(pd *plannedDocument, op *moveOp, result
 	}
 	// written now, so the commit holds the new text
 	session.flushLocked()
+}
+
+// announceSessionLocked sends the reference edits of a finished session to its clients and tells
+// them when the document moved. Caller holds s.mu and the session lock.
+func (s *SyncServer) announceSessionLocked(pd *plannedDocument) {
+	session := pd.session
 	session.broadcastSyncLocked()
-	if movedDoc {
+	if pd.newRel != pd.oldRel {
 		for c := range session.conns {
-			c.send(&DocumentRenamedMessage{Type: MsgDocumentRenamed, DocumentID: oldDocID, NewDocumentID: session.docID})
+			c.send(&DocumentRenamedMessage{Type: MsgDocumentRenamed, DocumentID: pd.oldDocID, NewDocumentID: session.docID})
 			c.close(CloseRenamed, "document renamed")
 		}
 	}

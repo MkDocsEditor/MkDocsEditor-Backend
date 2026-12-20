@@ -349,8 +349,10 @@ tree change interleaves:
 5. Move the Automerge state (sidecar paths) and append the [redirects](#7-ids-after-a-move-redirects).
 6. Apply the reference edits to each affected document as an Automerge change (see
    [section 6](#6-rewriting-references)); then write `mkdocs.yml` atomically.
-7. Rebuild the tree, send `document-renamed` (close `4009`) to the connections of moved
-   documents, send `items-moved` and `tree-changed` on the events websocket.
+7. Rebuild the tree, then send the reference edits to the connected clients, so a client
+   that loads a moved image as soon as its link changes finds it at the new id. Send
+   `document-renamed` (close `4009`) to the connections of moved documents, send
+   `items-moved` and `tree-changed` on the events websocket.
 8. Write the affected documents to disk and commit to git (see
    [section 10](#10-git-audit-log-and-permissions)); write the audit log entry.
 
@@ -766,7 +768,11 @@ Clients switch on `code` and `details.reason`.
   `dryRun: true`, show the affected documents and lines, then the same request with
   `dryRun: false`. Rename dialogs may show the same preview.
 - **After a move:** handle `items-moved` (re-key open editors, tabs and caches, update the
-  current route), then refetch the tree on `tree-changed`.
+  current route), then refetch the tree on `tree-changed`. The rewritten links of an open
+  document travel on its own websocket and usually arrive before `items-moved` and
+  `tree-changed`: a client that resolves links against its copy of the tree must check the
+  links of open documents again after refetching it, and must not keep a resource it could
+  not resolve or load marked as missing.
 - **Redirects:** on `document-renamed` (also right after `hello`), and on a `404` with
   `details.movedTo`, re-key all local data of the old id to the new id and continue. Never
   discard a local document because its id is unknown.

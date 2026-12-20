@@ -184,6 +184,8 @@ type testClient struct {
 	leaves   []map[string]any
 	actors   map[string]string
 	messages []map[string]any
+	// onSync is called after a sync message was applied, on the reading goroutine with mu held
+	onSync func(c *testClient)
 }
 
 func newTestClient(t *testing.T, env *syncEnv, user string) *testClient {
@@ -312,6 +314,9 @@ func (c *testClient) process(m map[string]any) {
 		if _, err := c.syncState.ReceiveMessage(raw); err != nil {
 			c.failure = "receive: " + err.Error()
 			return
+		}
+		if c.onSync != nil {
+			c.onSync(c)
 		}
 		c.flush()
 	case collab.MsgPresence:

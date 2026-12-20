@@ -248,3 +248,40 @@ func TestMoveLateFix(t *testing.T) {
 	b.waitFor("the late fix", func() bool { return b.textLocked() == want })
 	eventually(t, "file", func() bool { return e.readFile("index.md") == want })
 }
+
+// A client that receives the reference rewrite of a resource move can load the resource at its new
+// path right away: the tree knows it before the rewrite goes out. Before, the rewrite was sent
+// before the tree was rebuilt, and a client that fetched the image at once got a 404 and showed
+// it as missing until the page was opened again.
+func TestMoveResourceTreeBeforeRewrite(t *testing.T) {
+	e := newSyncEnv(t)
+	e.writeFile("index.md", "# Home\n\n![Bild](pics/a.png)\n")
+	if err := os.MkdirAll(filepath.Join(e.project, "docs", "pics"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e.writeFile("pics/a.png", "png")
+	e.tm.CreateItemTree()
+	newID := e.docID("pics/b.png")
+
+	a := newTestClient(t, e, "alice")
+	var seen, known bool
+	a.onSync = func(c *testClient) {
+		if !seen && strings.Contains(c.textLocked(), "](pics/b.png)") {
+			seen = true
+			known = e.tm.GetResource(newID) != nil
+		}
+	}
+	a.connect(e.docID("index.md"))
+
+	e.postMove("bob", collab.MoveRequest{Type: wiki.TypeResource, ID: e.docID("pics/a.png"), Name: "b.png"})
+	a.waitFor("the rewrite", func() bool { return seen })
+	a.mu.Lock()
+	ok := known
+	a.mu.Unlock()
+	if !ok {
+		t.Error("the rewrite arrived before the tree knew the moved resource")
+	}
+	if rec := e.do(http.MethodGet, "/resource/"+newID+"/content/", "alice"); rec.Code != http.StatusOK {
+		t.Errorf("GET content: %d", rec.Code)
+	}
+}
