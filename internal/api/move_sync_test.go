@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -263,11 +264,24 @@ func TestMoveResourceTreeBeforeRewrite(t *testing.T) {
 	e.tm.CreateItemTree()
 	newID := e.docID("pics/b.png")
 
+	// The first rebuild that has the moved file holds the move for a while, and only then
+	// counts as done. A rewrite sent before the rebuild arrives during the pause and sees it
+	// unfinished; one sent after it cannot.
+	var rebuilt atomic.Bool
+	e.tm.AddTreeChangeListener(func(_, newTree *wiki.Section) {
+		if rebuilt.Load() || !hasResource(newTree, newID) {
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+		rebuilt.Store(true)
+	})
+
 	a := newTestClient(t, e, "alice")
-	var seen, known bool
+	var seen, rebuiltFirst, known bool
 	a.onSync = func(c *testClient) {
 		if !seen && strings.Contains(c.textLocked(), "](pics/b.png)") {
 			seen = true
+			rebuiltFirst = rebuilt.Load()
 			known = e.tm.GetResource(newID) != nil
 		}
 	}
@@ -276,12 +290,23 @@ func TestMoveResourceTreeBeforeRewrite(t *testing.T) {
 	e.postMove("bob", collab.MoveRequest{Type: wiki.TypeResource, ID: e.docID("pics/a.png"), Name: "b.png"})
 	a.waitFor("the rewrite", func() bool { return seen })
 	a.mu.Lock()
-	ok := known
+	okRebuilt, okKnown := rebuiltFirst, known
 	a.mu.Unlock()
-	if !ok {
-		t.Error("the rewrite arrived before the tree knew the moved resource")
+	if !okRebuilt || !okKnown {
+		t.Errorf("the rewrite arrived before the tree was rebuilt (rebuild done %v, resource known %v)", okRebuilt, okKnown)
 	}
 	if rec := e.do(http.MethodGet, "/resource/"+newID+"/content/", "alice"); rec.Code != http.StatusOK {
 		t.Errorf("GET content: %d", rec.Code)
 	}
+}
+
+func hasResource(root *wiki.Section, id string) bool {
+	for s := range root.Walk() {
+		for _, r := range s.Resources {
+			if r.ID == id {
+				return true
+			}
+		}
+	}
+	return false
 }
