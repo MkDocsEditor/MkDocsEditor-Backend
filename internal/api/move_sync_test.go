@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -247,4 +248,65 @@ func TestMoveLateFix(t *testing.T) {
 	want := "# Home\n\nSee [setup](Handbuch/setup.md).\nOffline: ![Bild](Handbuch/image.png) and [again](<Handbuch/setup.md#top>).\n"
 	b.waitFor("the late fix", func() bool { return b.textLocked() == want })
 	eventually(t, "file", func() bool { return e.readFile("index.md") == want })
+}
+
+// A client that receives the reference rewrite of a resource move can load the resource at its new
+// path right away: the tree knows it before the rewrite goes out. Before, the rewrite was sent
+// before the tree was rebuilt, and a client that fetched the image at once got a 404 and showed
+// it as missing until the page was opened again.
+func TestMoveResourceTreeBeforeRewrite(t *testing.T) {
+	e := newSyncEnv(t)
+	e.writeFile("index.md", "# Home\n\n![Bild](pics/a.png)\n")
+	if err := os.MkdirAll(filepath.Join(e.project, "docs", "pics"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e.writeFile("pics/a.png", "png")
+	e.tm.CreateItemTree()
+	newID := e.docID("pics/b.png")
+
+	// The first rebuild that has the moved file holds the move for a while, and only then
+	// counts as done. A rewrite sent before the rebuild arrives during the pause and sees it
+	// unfinished; one sent after it cannot.
+	var rebuilt atomic.Bool
+	e.tm.AddTreeChangeListener(func(_, newTree *wiki.Section) {
+		if rebuilt.Load() || !hasResource(newTree, newID) {
+			return
+		}
+		time.Sleep(200 * time.Millisecond)
+		rebuilt.Store(true)
+	})
+
+	a := newTestClient(t, e, "alice")
+	var seen, rebuiltFirst, known bool
+	a.onSync = func(c *testClient) {
+		if !seen && strings.Contains(c.textLocked(), "](pics/b.png)") {
+			seen = true
+			rebuiltFirst = rebuilt.Load()
+			known = e.tm.GetResource(newID) != nil
+		}
+	}
+	a.connect(e.docID("index.md"))
+
+	e.postMove("bob", collab.MoveRequest{Type: wiki.TypeResource, ID: e.docID("pics/a.png"), Name: "b.png"})
+	a.waitFor("the rewrite", func() bool { return seen })
+	a.mu.Lock()
+	okRebuilt, okKnown := rebuiltFirst, known
+	a.mu.Unlock()
+	if !okRebuilt || !okKnown {
+		t.Errorf("the rewrite arrived before the tree was rebuilt (rebuild done %v, resource known %v)", okRebuilt, okKnown)
+	}
+	if rec := e.do(http.MethodGet, "/resource/"+newID+"/content/", "alice"); rec.Code != http.StatusOK {
+		t.Errorf("GET content: %d", rec.Code)
+	}
+}
+
+func hasResource(root *wiki.Section, id string) bool {
+	for s := range root.Walk() {
+		for _, r := range s.Resources {
+			if r.ID == id {
+				return true
+			}
+		}
+	}
+	return false
 }
