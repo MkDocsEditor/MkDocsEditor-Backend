@@ -57,6 +57,9 @@ Why this, and not a server renderer:
   links, and it relies on WebView software drawing, which Chromium deprecated (section 5).
   On web, `navigator.share` with a file would need a server-made PDF or a JS PDF generator.
 
+**Markus decided: the print dialog only.** The server PDF stays in section 9 as a documented
+option that is not planned.
+
 Android prefers a server PDF, for a direct share file and folder PDFs. Web, after its test,
 prefers client printing: a server PDF would only add file sharing on phone browsers, which is not
 a web target. Android's second choice, if the server is too heavy, is a JS PDF
@@ -157,9 +160,10 @@ with `make updatePreview`. It applies under `@media print`:
   `prepareForPrint` therefore rewrites them to the published URL when `wikiUrl` is set, and
   otherwise drops the `href` and keeps the text. Image URLs do not matter: images are embedded.
 - **Header block (optional, on by default):** the page title, and below it in small print the
-  page path, "last changed <date> by <name>" and the published URL of the page when `wikiUrl`
-  is set. It comes from the tree and the page metadata, which the clients have offline. The
-  front matter is not printed.
+  page path, "last changed <date>" and the published URL of the page when `wikiUrl` is set.
+  It comes from the tree, which the clients have offline: the date is the document's
+  `modtime` (the tree has no author offline), the URL is `wikiUrl` joined with the document's
+  `url` field (the site-relative path MkDocs serves it at). The front matter is not printed.
 - **3D models:** the still (`GET /resource/{id}/thumbnail/?size=1024`) in place of the viewer,
   with the file name below it.
 - **Not supported in the source:** mermaid and KaTeX do not render on screen either; they
@@ -174,15 +178,25 @@ the bytes come from is left to hooks:
 prepareForPrint(root: HTMLElement, options: {
   resolveImage(src: string): Promise<string | null>,  // URL to show, null: not available
   modelStill(src: string): Promise<string | null>,
-  header?: { title: string, path: string, changed?: string, changedBy?: string, url?: string },
+  header?: { title: string, path: string, changed?: string, url?: string },
   wikiUrl?: string,
 }): Promise<{ missingImages: string[] }>
 ```
 
-- Web: `resolveImage` goes tree → `resourceObjectUrl`, or the staged Blob of an own upload.
-  `modelStill` may take the canvas of an open, loaded `ModelPreview` before falling back to
-  `thumbnail/`.
-- Android: `resolveImage` is the identity, because `shouldInterceptRequest` serves the `src`.
+- **Image size:** printing full-size photos costs the same as in the server measurement of
+  section 9 (1.6 GB peak and a 73 MB PDF for ten 12 MP photos in the same engine). So
+  `resolveImage` prefers `GET /resource/{id}/thumbnail/?size=1024` (the largest thumbnail size;
+  about 150 dpi across the A4 text width) for images larger than 1 MB, and the original
+  otherwise. Offline it takes what the client has (the original, or the prefetched 1024
+  thumbnail).
+- Web: `resolveImage` goes tree → `resourceObjectUrl` (with the size rule), or the staged Blob
+  of an own upload. `modelStill` uses `thumbnail/`. (A still from an open `ModelPreview`
+  canvas does not work: its `WebGLRenderer` has no `preserveDrawingBuffer`, so a capture
+  outside a frame is blank.)
+- Android: `resolveImage` is the identity, because `shouldInterceptRequest` serves the `src`
+  and applies the size rule.
+- **Others' pending uploads** ([offline-resources.md](offline-resources.md) section 11) print
+  as a box "Waiting for upload from Anna", not as "not available offline".
 - It resolves once all images have loaded or failed **and** `document.fonts.ready` has
   resolved, with the alt texts (or file names) of the images that failed (`null` from
   `resolveImage`, or a load error).
@@ -278,7 +292,7 @@ Written with the web session.
 
 Works in an open tab while offline, as long as the page and its images are loaded (the web
 client keeps no image bytes across reloads, see [offline-resources.md](offline-resources.md)
-section 16).
+section 18).
 
 On a phone browser, the print dialog is clumsy, and there is no file for `navigator.share`.
 That is accepted: web is desktop-first and Android is the mobile client. If a server PDF is
@@ -296,7 +310,9 @@ Phase 2. One print job with all pages of a section, in the tree order the client
 - Links between pages of the section become anchors inside the PDF. Links to pages outside the
   section get the published URL (with `wikiUrl`) or stay text.
 - Subsections are included recursively. A confirmation shows the number of pages and images
-  first. Above 100 pages, or about 300 images, it warns and offers only the first level.
+  first. Above 100 pages, or about 300 images, it warns and offers only the first level. On
+  Android phones the limits are lower (50 pages, 150 images), and images always print as
+  1024 thumbnails, because the whole job lives in one WebView.
 
 Both clients already have every page text locally: Android in `DocumentContentEntity`, web in
 the pages store of `mkdocseditor-wiki`. When online, the web client refetches pages whose tree
@@ -315,7 +331,8 @@ Backend work only comes with section 9.
 
 ## 9. Server rendering, if it is ever needed
 
-If the print dialog turns out not to be good enough, the next step is a direct share file.
+Documented, not planned (Markus). If the print dialog turns out not to be good enough, the next
+step is a direct share file.
 After the web session's test, a server renderer is the realistic way to get one: the JS
 generators need a second, hand-written renderer for usable output. A server renderer gives the
 same output as the clients' print, but only online, so printing stays the offline path. Add it
@@ -339,7 +356,7 @@ included). The test page had 35 A4 pages of text, code blocks and tables.
 | Same + 10 photos at 4000×3000 (7 MB JPEGs) | 7.8 s, peak 1.6 GB, PDF 73 MB |
 
 So a server renderer must never hand original photos to Chromium. It uses the thumbnail
-pipeline (`size=1024`, or 2048 for "print quality"), which keeps one render around 250 MB.
+pipeline (`size=1024`, the largest size today), which keeps one render around 250 MB.
 
 ### Shape, if built
 
