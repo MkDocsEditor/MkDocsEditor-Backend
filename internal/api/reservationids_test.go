@@ -301,7 +301,7 @@ func TestReservationJoinComparesBytes(t *testing.T) {
 	e := newSyncEnv(t)
 	data := []byte("first version")
 	id := newReservationID(t)
-	if r := e.register("bob", fileItem(id, "foto.png", data))[0]; r.State != reservations.StateRegistered {
+	if r := e.register("bob", fileItem(id, "photo.png", data))[0]; r.State != reservations.StateRegistered {
 		t.Fatalf("register: %+v", r.Result)
 	}
 	if rec, _ := e.putContent("bob", id, "", data); rec.Code != http.StatusCreated {
@@ -310,17 +310,17 @@ func TestReservationJoinComparesBytes(t *testing.T) {
 	e.stop()
 	e.execReservations("DELETE FROM reservations WHERE reservation_id = ?", id)
 	e.start()
-	if r := e.register("bob", fileItem(id, "foto.png", []byte("second version")))[0]; r.State != reservations.StateRejected ||
-		r.Reason != reservations.ReasonChanged || r.Path != "foto.png" {
+	if r := e.register("bob", fileItem(id, "photo.png", []byte("second version")))[0]; r.State != reservations.StateRejected ||
+		r.Reason != reservations.ReasonChanged || r.Path != "photo.png" {
 		t.Errorf("other bytes: %+v", r.Result)
 	}
-	if got := e.readFile("foto.png"); got != string(data) {
+	if got := e.readFile("photo.png"); got != string(data) {
 		t.Errorf("the file changed: %q", got)
 	}
 	if r := e.reservation("bob", id); r != nil {
 		t.Errorf("the changed answer was stored: %+v", r)
 	}
-	if r := e.register("bob", fileItem(id, "foto.png", data))[0]; r.State != reservations.StateDone || r.ID != id || r.Path != "foto.png" {
+	if r := e.register("bob", fileItem(id, "photo.png", data))[0]; r.State != reservations.StateDone || r.ID != id || r.Path != "photo.png" {
 		t.Errorf("the same bytes: %+v", r.Result)
 	}
 }
