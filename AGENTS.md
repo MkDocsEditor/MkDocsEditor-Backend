@@ -2,7 +2,7 @@
 
 Notes for AI coding agents working on this repository. Human-oriented docs live in `README.md`;
 the account system is specified in `docs/auth.md`, the sync protocol in `docs/sync-protocol.md`,
-the dashboard in `docs/dashboard.md`, push notifications in `docs/push.md`, the content edit API and search in `docs/content-api.md`, the MCP server in `docs/mcp.md`, OAuth for MCP clients in `docs/oauth.md`, page metadata and the wiki config in `docs/page-meta.md`, the search history in `docs/search-history.md`, QR codes in `docs/qr.md`, 3D models (STL, OpenSCAD renders, thumbnails) in `docs/models.md`, the draft for followable agents in `docs/agent-presence.md`.
+the dashboard in `docs/dashboard.md`, push notifications in `docs/push.md`, the content edit API and search in `docs/content-api.md`, the MCP server in `docs/mcp.md`, OAuth for MCP clients in `docs/oauth.md`, page metadata and the wiki config in `docs/page-meta.md`, the search history in `docs/search-history.md`, QR codes in `docs/qr.md`, 3D models (STL, OpenSCAD renders, thumbnails) in `docs/models.md`, the draft for followable agents in `docs/agent-presence.md`, the drafts for sharing pages as PDF in `docs/pdf.md` and for offline files and pages (reservations, uploads and page creation while offline, prefetch) in `docs/offline-resources.md`.
 
 ## Package layout
 
