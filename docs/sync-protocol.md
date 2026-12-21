@@ -270,13 +270,19 @@ client                                        server
   "actorId": "5f3c9a…(32 hex chars)",
   "ticket": "…",
   "epoch": "…",
-  "client": "MkDocsEditor-Web/2.0.0"
+  "client": "MkDocsEditor-Web/2.0.0",
+  "features": ["archived-epoch"]
 }
 ```
 
 `ticket` is required unless the upgrade had a valid Basic header. `epoch` is the epoch of
 a document the client already holds for this `documentId` (reconnect), otherwise it is
-left out. `client` is free text for logs.
+left out. `client` is free text for logs. `features` lists what the client understands:
+`archived-epoch` means it answers `archived-epoch` (see "Server to client"). A client without
+it never gets that message: for an archived epoch it gets the current epoch and takes the
+different-epoch path, as after an expired archive. (Neither client checks `protocolVersion`
+of `GET /server-info/`, so a version bump would make old clients wait for an answer that
+never comes.)
 
 **`sync-request`**: one Automerge sync message.
 
@@ -293,10 +299,11 @@ left out. `client` is free text for logs.
 { "type": "archived-changes", "documentId": "…", "epoch": "<old epoch>", "heads": ["…"], "changes": "<base64>" }
 ```
 
-`heads` are the heads of the client's old document, `changes` the Automerge changes of
-`getChanges(old, base)`, concatenated (each one as `Change.save()` / `encodeChange` writes it).
-The base is `archiveHeads` from `archived-epoch` if the client has all of them, else its
-server heads; empty `changes` are fine.
+`heads` are the heads of the client's old document. `changes` are its changes since the
+base, as concatenated change chunks (some of them compressed), exactly as
+`Automerge.saveSince(old, base)` (web) or `encodeChangesSince(base)` (automerge-java) writes
+them; empty `changes` are fine. The base is the union of the `archiveHeads` the client has
+and its server heads. Stale server heads only make it send changes the archive has already.
 
 **`heartbeat`**: `{"type":"heartbeat"}`.
 
@@ -343,10 +350,14 @@ whose archive the server still keeps and the client may write.
 { "type": "archived-epoch", "documentId": "…", "epoch": "<old epoch>", "archiveHeads": ["…"], "missing": ["…"] }
 ```
 
-The client answers with `archived-changes`. `missing` is only set when the server asks again:
-the archive lacks changes that the sent ones depend on, see
-[Changes against an archived epoch](#changes-against-an-archived-epoch). No `sync-request` is
-sent in either direction before `initial-content`.
+Only to a client that listed `archived-epoch` in `hello.features`. The client answers with
+`archived-changes`. `missing` is only set when the server asks again: the archive lacks changes
+that the sent ones depend on. The client then sends those changes and all their ancestors
+that are not ancestors of the `archiveHeads` it has: in practice its changes since those
+heads (`saveSince` / `encodeChangesSince`; automerge-java has no `getChangeByHash`). See
+[Changes against an archived epoch](#changes-against-an-archived-epoch). No `sync-request` or
+`presence` is sent in either direction before `initial-content`; the server ignores them
+while it waits for `archived-changes`.
 
 **`sync-request`**: same format as above.
 
@@ -917,7 +928,7 @@ The Automerge state lives outside the docs folder, in `mkdocs.stateDir` (default
   push-vapid.key              VAPID key of the push messages (see push.md)
   documents/
     <uuid>.automerge          Automerge save() of the document
-    <uuid>.json               {"path": "guide/setup.md", "epoch": "…", "previousEpochs": [...], "compactedAt": "…", "operations": 81234, "lastPositions": {...}, "diskBaseHeads": [...], "diskBaseHash": "…"}
+    <uuid>.json               {"path": "guide/setup.md", "epoch": "…", "previousEpochs": [...], "compactedAt": "…", "operations": 81234, "headsTime": "…", "lastPositions": {...}, "diskBaseHeads": [...], "diskBaseHash": "…"}
     <uuid>.authorship         optional authorship snapshot, moves with the document's other state files
     <uuid>.automerge.next     only during a compaction (and after a crash in it), see below
     <uuid>.json.next
@@ -1051,8 +1062,10 @@ A page that does not qualify stays queued for its next unload or the next daily 
    unloads), else by a replay. That is the only time the large state is loaded, if at all.
 3. Build the new document, which is small: a change by a new server actor creates the empty
    `content` text, then one change per author run, by that run's actor, appends the run's
-   text. Every one of them has the newest timestamp of the changes at the old heads, so
-   the text at a time (`ReadContentAt`) does not show the compaction as an edit. Last comes an
+   text. Every one of them has the newest timestamp of the changes at the old heads
+   (`headsTime` of the sidecar, which every save writes, so the large state need not be
+   loaded for it), so the text at a time (`ReadContentAt`) does not show the compaction as an
+   edit. Last comes an
    empty change by a new server actor (`AllowEmpty`): the transfer marker, whose message is
    `epoch-transfer <old epoch> <old heads>` (see below). Replaying this history gives the same
    author runs, so the author colours in the editor survive, and so do the rename worker's
@@ -1128,43 +1141,48 @@ or after a redirect, [references.md](references.md) section 7), whose archive ex
 `archived-epoch` instead of `initial-content`, if it may write. Readers get the current epoch.
 
 1. **Upload.** The client answers with `archived-changes`: its heads, and its changes since
-   `archiveHeads` (the archive's `heads`) if it has all of them, else since its server heads.
-   Stale server heads only make it send changes the archive has already; they are dropped by
-   hash. The server checks them before decoding, as a sync message: the same limits (1 000 000
-   operations, 100 000 changes, 64 actors, 16 MiB), and every change's actor is bound to the
-   account or unbound. Above the limits the server skips the archive and sends the current
-   epoch's `initial-content` without `baseHeads`: the client takes the coarse path, as after an
-   expiry.
+   the base (the `archiveHeads` it has, together with its server heads). Before decoding, the
+   server checks only their format and size with the pre-load scan, with the limits of a sync
+   message (1 000 000 operations, 100 000 changes, 64 actors, 16 MiB). Stale server heads make
+   an honest client send changes of other users that the archive has: actor bindings are
+   therefore checked only after loading, for the changes the archive lacks (step 3).
 2. **Nothing new.** If the sent heads are the archive's `heads` and it is `transferred`, the
    server answers `initial-content` with `baseHeads` at once, without loading the archive.
 3. **Merge.** Otherwise, under the archive lock and in a load slot, the server loads the
-   archive and applies the changes it does not have. If the archive lacks changes they depend
-   on (only when the server lost changes it had acknowledged, in a crash within the 2-second
-   save window, and the client stayed offline through the compaction), it answers
-   `archived-epoch` with those hashes in `missing`, and the client sends them
-   (`getChangeByHash`); the server keeps what it got so far. After 64 rounds or 60 seconds it
-   gives up as for the limits.
-4. **The text diff, on the archive side.** With `transferred: true`, the archive's text when it
+   archive, drops the sent changes it has (by hash), checks that the actor of every other
+   change is bound to the account or unbound (else `foreign-actor`, as for a sync message),
+   and applies them. If the archive lacks changes they depend on (only when the server lost
+   changes it had acknowledged, in a crash within the 2-second save window, and the client
+   stayed offline through the compaction), it answers `archived-epoch` with those hashes in
+   `missing`. The client sends them with all their ancestors that are not ancestors of the
+   `archiveHeads` it has, so one round is enough; the server keeps what it got so far.
+4. **Giving up.** Above the limits (also summed over the rounds), after 64 rounds or after
+   60 seconds, the server drops the archive without saving anything of this upload, and sends
+   the current epoch's `initial-content` without `baseHeads`: the client takes the coarse
+   path, as after an expiry. Saving part of the upload would make that path apply it twice.
+5. **The text diff, on the archive side.** With `transferred: true`, the archive's text when it
    is loaded is the text at the last marker's archive heads. The server applies the new changes
-   one at a time, in causal order (as the authorship replay does), and records each one's text
-   diff as splices with its actor and time; consecutive changes of one actor become one group.
+   in groups: consecutive changes (in causal order) of one actor are applied together, and the
+   text is read once per group, so the diff of each group gets its actor and the time of its
+   newest change. Reading the text once per change would take minutes on a large archive.
    It saves the archive (`heads`, `transferred: false`) before it touches the current document.
    Only after a crash between the two (`transferred: false` at load) does it replay the archive
    from the marker's heads instead (a fork at old heads re-applies the whole history, so this
    is for recovery only).
-5. **Transfer, under the lock of the sync server.** The server takes the current document's
+6. **Transfer, under the lock of the sync server.** The server takes the current document's
    session (loaded for that like for any server edit), forks it at the last transfer marker of
    the old epoch, applies the groups as changes by their actors with their times, adds a new
    marker, and merges the fork, concurrent with everything edited in the current epoch since,
    as an external change is. Only this fork, the splices and the merge run under the lock.
    The marker's hash is cached in the current sidecar; a recovery transfer finds it by scanning
    the history for the last `epoch-transfer <old epoch>` change instead.
-6. **Actors.** A merge fails if the document has a change by the same actor that the fork does
+7. **Actors.** A merge fails if the document has a change by the same actor that the fork does
    not have (two changes with one sequence number). Clients take a new actor id when they
    switch epochs, so this should not happen; the server still checks the changes since the
    marker, as the agent fork does, and uses a new actor bound to the same account if it finds
-   one.
-7. After the merge everything goes on as for the changes of a sync message: they count for
+   one. The rename records of the page for the old actor are then copied to the new actor,
+   so the rename worker still finds the links.
+8. After the merge everything goes on as for the changes of a sync message: they count for
    their authors in git and the feed, clients of the current epoch receive them, the late fix
    runs, and the document is flushed (file and state) before the answer. Then the archive is
    marked `transferred: true`, and the client gets `initial-content` of the current epoch with
@@ -1185,7 +1203,10 @@ or after a redirect, [references.md](references.md) section 7), whose archive ex
   row. Every failure is logged and counted, `document_archives_untransferred` shows them, and
   such an archive does not expire.
 - **A chain** (the epoch that replaced the archive is archived too) transfers into the newer
-  archive first, then from there onward, under the same archive lock and load slot.
+  archive first, then from there onward, under the same archive lock and load slot. The
+  older archive is saved and unloaded before the newer one is loaded, so only one is in
+  memory. Forking the newer archive at its marker re-applies its whole history; chains need
+  two compactions within six months, so this is accepted.
 - **A deleted document** cannot be opened, so only a recovery transfer can meet one: it goes
   into the state in `deleted/`, without writing a file, and a restore of the page brings it
   back.
@@ -1234,6 +1255,11 @@ mutex. The archive lock is never taken while holding `s.mu`.
   new epoch. A compaction never makes an open wait.
 - An upload holds the archive lock throughout, a load slot while it loads and applies, and
   `s.mu` and the current document's `ds.mu` only for the fork, the splices and the merge.
+  During `missing` rounds the archive stays loaded and keeps its slot: a slow client can make
+  other returning clients wait, for at most the 60 seconds of step 4. These rounds only
+  follow a crash that lost acknowledged changes.
+- The daily maintenance only try-locks the archive lock of each uuid and skips a busy one
+  until the next run.
 
 #### Metrics and configuration
 
@@ -1263,8 +1289,21 @@ mkdocs:
 
 The clients must change before compaction is turned on (no compatibility path):
 
-- **C1** (both): answer `archived-epoch` with `archived-changes` (including the `missing`
-  rounds), and always take the diff base from `baseHeads` when `initial-content` has them.
+- **C1** (both): the archived-epoch protocol:
+  - list `archived-epoch` in `hello.features`;
+  - after a `hello` with an old epoch, send no `sync-request` or `presence` until
+    `initial-content`; the old document stays editable and is persisted under the old epoch
+    meanwhile;
+  - answer `archived-epoch` with `archived-changes`: the changes since the union of the
+    `archiveHeads` it has and its server heads (Android `encodeChangesSince`, web
+    `Automerge.saveSince`);
+  - answer `missing` with the changes since the `archiveHeads` it has (automerge-java 0.0.9
+    has no `getChangeByHash`; web may use it, with the ancestors);
+  - after a reconnect, upload again (the server drops what it has); after `error` with code
+    `internal`, reconnect with backoff;
+  - take the diff base from `baseHeads` whenever `initial-content` has them; without
+    `baseHeads`, take the coarse different-epoch path from the server heads;
+  - take a new actor id at the switch to the new epoch (both clients do already).
 - **C2** (Android): when handling `initial-content` fails, clear the sync state, close the
   connection and show the error, instead of keeping a connection that syncs nothing.
 - **C3** (Android): keep the server heads current, not only when automerge-java reports the
