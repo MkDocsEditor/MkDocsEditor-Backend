@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -59,7 +60,7 @@ func invalidDocument(format string, args ...any) error {
 // of state, 512 KiB of text, a million operations, 100 000 changes and 64 actors, no missing
 // changes, the root has exactly the key content with exactly one value, a Text object, and the
 // text has no "\r". The operations, changes and actors are counted before the state is loaded,
-// see docscan.go. At most two states are loaded at the same time. The errors wrap
+// see docscan.go. At most two states are scanned and loaded at the same time. The errors wrap
 // ErrInvalidDocument.
 func ParseClientDocument(state []byte) (*ClientDocument, error) {
 	if len(state) == 0 {
@@ -68,12 +69,12 @@ func ParseClientDocument(state []byte) (*ClientDocument, error) {
 	if len(state) > MaxClientDocumentBytes {
 		return nil, invalidDocument("the document state is larger than %d bytes", MaxClientDocumentBytes)
 	}
+	clientDocumentParses <- struct{}{}
+	defer func() { <-clientDocumentParses }()
 	if _, err := scanDocument(state, docLimits{ops: int64(maxClientDocumentOps), changes: int64(maxClientDocumentChanges),
 		actors: int64(maxClientDocumentActors), inflated: int64(maxClientDocumentInflated)}); err != nil {
 		return nil, invalidDocument("%v", err)
 	}
-	clientDocumentParses <- struct{}{}
-	defer func() { <-clientDocumentParses }()
 	doc, err := automerge.Load(state)
 	if err != nil {
 		return nil, invalidDocument("the document state cannot be loaded: %v", err)
@@ -222,13 +223,18 @@ type Adoption struct {
 	Heads []string
 	// Written is true when the file was missing and was written again
 	Written bool
+	// Deleted is true when the file is missing and was deleted, not lost in a crash: its folder
+	// is gone, or the page changed after its adoption
+	Deleted bool
 }
 
 // RecoverAdoptionLocked finds the page that an account registered with the uuid: the answer to a
 // repeated registration whose first answer was lost, or whose registration row could not be
-// saved. A missing file (a crash between the state and the file) is written again from the
-// state. ok is false when no active state with the uuid was adopted for the account. The caller
-// holds s.mu and fsLock.
+// saved. A missing file is written again from the state only when it was lost in a crash
+// between the state and the file: the state is still the adopted one (its heads and the disk
+// base are the adopted heads) and the folder is there. Otherwise the file was deleted outside
+// the server (git pull) and the answer is Deleted. ok is false when no active state with the
+// uuid was adopted for the account. The caller holds s.mu and fsLock.
 func (s *SyncServer) RecoverAdoptionLocked(uuid string, accountID string) (*Adoption, bool, error) {
 	meta := s.store.ByUUID(uuid)
 	if meta == nil || meta.AdoptedBy == "" || meta.AdoptedBy != accountID {
@@ -245,6 +251,10 @@ func (s *SyncServer) RecoverAdoptionLocked(uuid string, accountID string) (*Adop
 			return nil, false, err
 		}
 		if !exists {
+			if info, err := os.Stat(filepath.Dir(abs)); err != nil || !info.IsDir() || !sameHeadStrings(meta.DiskBaseHeads, meta.AdoptedHeads) {
+				a.Deleted = true
+				return a, true, nil
+			}
 			_, data, err := s.store.Load(meta.Path)
 			if err != nil {
 				return nil, false, err
@@ -252,6 +262,10 @@ func (s *SyncServer) RecoverAdoptionLocked(uuid string, accountID string) (*Adop
 			doc, err := automerge.Load(data)
 			if err != nil {
 				return nil, false, err
+			}
+			if !sameHeadStrings(formatHeads(doc.Heads()), meta.AdoptedHeads) {
+				a.Deleted = true
+				return a, true, nil
 			}
 			text, err := doc.Path(ContentKey).Text().Get()
 			if err != nil {
@@ -264,6 +278,17 @@ func (s *SyncServer) RecoverAdoptionLocked(uuid string, accountID string) (*Adop
 		}
 	}
 	return a, true, nil
+}
+
+// sameHeadStrings reports whether two lists of formatted heads have the same heads
+func sameHeadStrings(a []string, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	a, b = slices.Clone(a), slices.Clone(b)
+	slices.Sort(a)
+	slices.Sort(b)
+	return slices.Equal(a, b)
 }
 
 // absPath is the absolute path of a path relative to the docs folder

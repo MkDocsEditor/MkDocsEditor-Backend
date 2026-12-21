@@ -126,6 +126,7 @@ func NewRestService(
 		MaxUploadBytes:  maxUpload,
 		MaxPendingBytes: server.Reservations.MaxPendingBytes,
 		MaxPending:      server.Reservations.MaxPending,
+		MaxPages:        server.Reservations.MaxPages,
 		PendingDays:     server.Reservations.PendingDays,
 	})
 	if err != nil {

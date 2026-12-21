@@ -328,12 +328,16 @@ The uploader (or an admin) gives up a file: the reservation and the received byt
   larger file before it copies it into staging.
 - Per account: `server.reservations.maxPendingBytes` (1 GiB of the declared sizes of pending
   files, each counted at most as `maxUploadBytes`) and `server.reservations.maxPending` (500
-  registrations, pending and rejected). Rejected registrations count by number until they are
+  file registrations, pending and rejected). Rejected files count by number until they are
   cancelled or expire, so names cannot be squatted with tiny or failing registrations, but they
   hold no bytes: a rejected 2 GiB video does not block the account's next photo.
 - A page's `documentState` is at most 4 MiB.
-- Pages and folders are created at registration and hold nothing: created ones never count
-  towards the limits. Rejected pages and folders count by number like rejected files.
+- Pages and folders are created at registration and hold nothing, so they never count towards
+  the file limits. Each one is a row, though: `server.reservations.maxPages` (1000) limits the
+  rows of pages and folders an account has in the table, created, rejected and expired ones,
+  until they leave it (created ones after 90 days, rejected ones `pendingDays` later). One above
+  it is answered `quota` and stores nothing; a repeated registration of a stored one is no new
+  row.
 
 ### Existing routes
 
@@ -454,7 +458,10 @@ A repeated registration with the same `reservationId` answers as in section 5 (c
 id, the heads adopted first). It is answered from the state too: an active state with that uuid
 adopted for the same account (`adoptedBy`) answers `done` with its path, epoch and adopted
 heads, also when the registration row was never stored (a disk error or a crash after the
-state was saved); a file missing after such a crash is written again from the state. A uuid
+state was saved). A file missing after such a crash is written again from the state, but only
+while the state is still the adopted one (its heads and the disk base are the adopted heads)
+and its folder is there: otherwise the file was deleted outside the server (`git pull`) while
+the page was not loaded, and the answer is `page-deleted`. A uuid
 that exists otherwise is `rejected` with `uuid-exists` (section 5). If the page was created and
 **deleted** since, a repeated registration answers `rejected` with `page-deleted` and no path
 or id: the path may hold another page by now, and re-keying onto its id would rebase the
@@ -733,7 +740,7 @@ panel (web) until dismissed, and a badge points to them.
 |---|---|---|
 | `forbidden` | the account is a reader now, or the token only has `read`: the whole request answers `403`, it is no per-item result | no |
 | `too-large` | above `server.maxUploadBytes` | with a smaller file |
-| `quota` | above `maxPendingBytes` or `maxPending` | later |
+| `quota` | above `maxPendingBytes` or `maxPending`; for pages and folders above `maxPages`, nothing stored | later |
 | `invalid-name`, `blocked` | section 6 step 5 | with another name |
 | `page-deleted` | every linking page was deleted (section 12); for a page: it was created and deleted since (section 7) | no; a page with a new `reservationId` |
 | `parent-is-file` | at completion (section 6) | with another path |
@@ -821,7 +828,7 @@ them.
   released, and it shows as `expired` for 24 hours. Then its links count as broken. The
   uploader's client still has the file and registers again with the same `reservationId`.
 - `done` and `cancelled` registrations leave the list after 24 hours. `rejected` ones stay in the
-  list (and count towards `maxPending`, not the bytes) until the uploader cancels or registers them again, or they
+  list (files count towards `maxPending`, not the bytes; pages and folders towards `maxPages`) until the uploader cancels or registers them again, or they
   expire after `pendingDays` like pending ones (sections 5 and 13). The table keeps
   `reservationId` → final path, id and sha256 for 90 days, so late retries are answered `done`.
 - On start, the server deletes partial files without a registration and resets registrations
@@ -1052,7 +1059,7 @@ queue has no tab-only state, so a service worker could drive it later.
   rules apply as for every file.
 - **Configuration:** `server.maxUploadBytes` (exists) for all uploads;
   `server.reservations.maxPendingBytes` (1 GiB), `server.reservations.maxPending` (500),
-  `server.reservations.pendingDays` (30).
+  `server.reservations.maxPages` (1000), `server.reservations.pendingDays` (30).
 - **Metrics:** registrations by type and state, bytes received, completions, renames, rejections
   by reason.
 - **Docs:** OpenAPI, [sync-protocol.md](sync-protocol.md) (`reservations-changed`, `uuid` in
@@ -1116,7 +1123,8 @@ A3 and W2, B4 before A1, A4 and W3, B5 last.
   `reservationId` that is not a canonical UUID (`../../x`) answers `400`; a uuid that exists
   among active or deleted states is rejected with `uuid-exists`; a repeated registration after the page moved
   answers its current path, after it was deleted `page-deleted`; a page whose registration row
-  could not be stored is answered `done` again; a failing state save stores nothing; the
+  could not be stored is answered `done` again, but `page-deleted` once its file was deleted
+  outside the server (its folder gone, or the page changed since); a failing state save stores nothing; the
   operation, change and actor bombs are rejected before loading; a concurrent open of the path during adoption sees the adopted state
   (no new epoch, no `:disk` change); an adopted page's link to the old path of a moved item is
   repaired at adoption;

@@ -481,21 +481,50 @@ func TestReservationQuota(t *testing.T) {
 	}
 }
 
-// Rejected pages and folders count by number too; created ones never count
-func TestReservationQuotaCountsRejectedPages(t *testing.T) {
-	e := newSyncEnv(t, func(c *configuration.Configuration) { c.Server.Reservations.MaxPending = 2 })
+// Pages and folders have their own limit: rejected ones do not use up the file quota, and one
+// above the limit is answered quota without a stored row
+func TestReservationQuotaPages(t *testing.T) {
+	e := newSyncEnv(t, func(c *configuration.Configuration) {
+		c.Server.Reservations.MaxPending = 2
+		c.Server.Reservations.MaxPages = 4
+	})
+	hidden := newReservationID(t)
 	results := e.register("bob",
 		folderItem(newReservationID(t), "neu"),
 		pageItem(newReservationID(t), "neu/seite.md", newClientPage(t, "dd04", "x\n")),
-		pageItem(newReservationID(t), ".versteckt.md", newClientPage(t, "dd04", "x\n")),
+		pageItem(hidden, ".versteckt.md", newClientPage(t, "dd04", "x\n")),
 		folderItem(newReservationID(t), ".versteckt"))
 	for i, want := range []string{reservations.StateDone, reservations.StateDone, reservations.StateRejected, reservations.StateRejected} {
 		if results[i].State != want {
 			t.Errorf("item %d: %+v", i, results[i])
 		}
 	}
-	if res := e.register("bob", fileItem(newReservationID(t), "bild.png", []byte("x")))[0]; res.Reason != reservations.ReasonQuota {
-		t.Errorf("after two rejected items: %+v", res)
+	// the files still have their quota
+	for _, name := range []string{"eins.png", "zwei.png"} {
+		if res := e.register("bob", fileItem(newReservationID(t), name, []byte(name)))[0]; res.State != reservations.StateRegistered {
+			t.Errorf("%s after two rejected pages: %+v", name, res)
+		}
+	}
+	// a fifth page or folder is above the limit, and stores nothing
+	page, folder := newReservationID(t), newReservationID(t)
+	results = e.register("bob",
+		pageItem(page, "fuenf.md", newClientPage(t, "dd04", "x\n")),
+		folderItem(folder, "fuenf"))
+	for i, res := range results {
+		if res.State != reservations.StateRejected || res.Reason != reservations.ReasonQuota {
+			t.Errorf("item %d above the limit: %+v", i, res)
+		}
+	}
+	if e.exists("fuenf.md") || e.exists("fuenf") || e.reservation("bob", page) != nil || e.reservation("bob", folder) != nil {
+		t.Error("something stayed of the registrations above the limit")
+	}
+	// a stored one registered again adds no row
+	if res := e.register("bob", pageItem(hidden, ".versteckt.md", newClientPage(t, "dd04", "x\n")))[0]; res.Reason != reservations.ReasonInvalidName {
+		t.Errorf("registered again: %+v", res)
+	}
+	// another account has its own limit
+	if res := e.register("alice", folderItem(newReservationID(t), "fuenf"))[0]; res.State != reservations.StateDone {
+		t.Errorf("alice: %+v", res)
 	}
 }
 

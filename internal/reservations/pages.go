@@ -51,6 +51,9 @@ func (m *Manager) placeSection(accountID string, device string, it *Item, p *pre
 	if current != nil {
 		r.CreatedAt = current.CreatedAt
 	}
+	if quota := m.checkPages(accountID, current, it); quota != nil {
+		return quota, false
+	}
 	if p.rejected != nil {
 		return m.storeRejection(r, current, p.rejected), false
 	}
@@ -179,14 +182,24 @@ func (m *Manager) placePage(accountID string, device string, it *Item, p *prepar
 			return &Result{ReservationID: it.ReservationID, State: StateRejected, Reason: ReasonInternal,
 				Message: "the server cannot store the page: register it again"}, false
 		}
+		if ok && a.Deleted {
+			return &Result{ReservationID: it.ReservationID, State: StateRejected, Reason: ReasonPageDeleted,
+				Message: "the page was created and deleted since: register it with a new reservationId to create it again"}, false
+		}
 		if ok {
 			r.Path, r.State, r.Renamed, r.Epoch, r.Heads = a.Path, StateDone, a.Path != it.Path, a.Epoch, a.Heads
 			res := m.storeAdopted(r, current)
 			res.Created, res.Recovered = a.Written, true
 			return res, a.Written
 		}
+		if quota := m.checkPages(accountID, current, it); quota != nil {
+			return quota, false
+		}
 		return m.storeRejection(r, current, reject(ReasonUUIDExists,
 			"a page with the uuid %s exists or existed: register with a new reservationId", it.ReservationID)), false
+	}
+	if quota := m.checkPages(accountID, current, it); quota != nil {
+		return quota, false
 	}
 	if p.rejected != nil {
 		return m.storeRejection(r, current, p.rejected), false

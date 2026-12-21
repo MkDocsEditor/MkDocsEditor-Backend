@@ -607,6 +607,28 @@ func (m *Manager) checkQuotaLocked(r *Reservation) *rejection {
 	return nil
 }
 
+// checkPages checks the limit of the registrations of pages and folders that an account has in
+// the table, created, rejected or expired: a new one would be above it. They hold no path and no
+// bytes, but every one is a row. A repeated registration of a stored one adds no row.
+func (m *Manager) checkPages(accountID string, current *Reservation, it *Item) *Result {
+	if current != nil {
+		return nil
+	}
+	m.mu.Lock()
+	count := 1
+	for _, other := range m.items {
+		if other.AccountID == accountID && other.Type != wiki.TypeResource {
+			count++
+		}
+	}
+	m.mu.Unlock()
+	if count <= m.cfg.MaxPages {
+		return nil
+	}
+	return &Result{ReservationID: it.ReservationID, State: StateRejected, Reason: ReasonQuota,
+		Message: fmt.Sprintf("more than %d pages and folders registered: register again later", m.cfg.MaxPages)}
+}
+
 // validatePath checks the form of a path a client asked for: relative to the docs folder, no
 // empty, hidden or invalid segments
 func validatePath(p string) ([]string, *rejection) {

@@ -277,3 +277,63 @@ func TestScanCompressedChange(t *testing.T) {
 		t.Error("the operations of the compressed change are not counted")
 	}
 }
+
+// uleb appends an unsigned LEB128 number
+func uleb(b []byte, v int) []byte {
+	for {
+		c := byte(v & 0x7f)
+		if v >>= 7; v == 0 {
+			return append(b, c)
+		}
+		b = append(b, c|0x80)
+	}
+}
+
+// docChunk makes a document chunk without actors and heads whose change column list has the
+// given columns, each with data
+func docChunk(columns int, spec int, data []byte) []byte {
+	var body []byte
+	body = uleb(body, 0) // actors
+	body = uleb(body, 0) // heads
+	body = uleb(body, columns)
+	for range columns {
+		body = uleb(uleb(body, spec), len(data))
+	}
+	body = uleb(body, 0) // operation columns
+	for range columns {
+		body = append(body, data...)
+	}
+	out := append(append([]byte{}, chunkMagic...), 0, 0, 0, 0, chunkDocument)
+	return append(uleb(out, len(body)), body...)
+}
+
+// The scan itself is bounded: the columns of a list, the chunks, the deflated parts
+func TestScanBounds(t *testing.T) {
+	lim := docLimits{ops: 1 << 20, changes: 1 << 20, actors: 64, inflated: 16 << 20}
+	var empty bytes.Buffer
+	w, _ := flate.NewWriter(&empty, flate.BestCompression)
+	_ = w.Close()
+	deflated := columnDeflate | columnActor
+
+	if _, err := scanDocument(docChunk(700, deflated, empty.Bytes()), lim); err == nil || !strings.Contains(err.Error(), "columns") {
+		t.Errorf("700 columns: %v", err)
+	}
+	// a list of three million columns that the bytes do not hold: nothing is allocated for it
+	truncated := append(append([]byte{}, chunkMagic...), 0, 0, 0, 0, chunkDocument)
+	body := uleb(uleb(uleb(nil, 0), 0), 3_000_000)
+	truncated = append(uleb(truncated, len(body)), body...)
+	if _, err := scanDocument(truncated, lim); err == nil {
+		t.Error("a truncated column list passes")
+	}
+	// 64 deflated columns are fine, 100 such chunks are too many deflated parts
+	one := docChunk(64, deflated, empty.Bytes())
+	if _, err := scanDocument(one, lim); err != nil {
+		t.Errorf("64 deflated columns: %v", err)
+	}
+	if _, err := scanDocument(bytes.Repeat(one, 100), lim); err == nil || !strings.Contains(err.Error(), "deflated") {
+		t.Errorf("6400 deflated columns: %v", err)
+	}
+	if _, err := scanDocument(bytes.Repeat(docChunk(0, 0, nil), maxScanChunks+1), lim); err == nil || !strings.Contains(err.Error(), "chunks") {
+		t.Errorf("too many chunks: %v", err)
+	}
+}

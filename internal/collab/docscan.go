@@ -57,12 +57,23 @@ const (
 	columnDeflate   = 8
 )
 
+// Bounds of the scan itself, beyond docLimits: Automerge writes one document chunk, change
+// chunks only for changes it could not apply yet, about 10 change and 15 operation columns
+const (
+	maxScanChunks          = 1024
+	maxScanColumns         = 64
+	maxScanDeflatedColumns = 4096
+)
+
 var errScanLimit = errors.New("limit exceeded")
 
 // scanDocument checks the chunks of a saved document against the limits
 func scanDocument(data []byte, lim docLimits) (*docCounts, error) {
 	s := &docScan{lim: lim}
-	for len(data) > 0 {
+	for chunks := 0; len(data) > 0; chunks++ {
+		if chunks == maxScanChunks {
+			return &s.counts, fmt.Errorf("more than %d chunks", maxScanChunks)
+		}
 		rest, err := s.chunk(data)
 		if err != nil {
 			return &s.counts, err
@@ -75,6 +86,9 @@ func scanDocument(data []byte, lim docLimits) (*docCounts, error) {
 type docScan struct {
 	lim    docLimits
 	counts docCounts
+	// inflater is reused for every deflated column
+	inflater io.ReadCloser
+	deflated int
 }
 
 // chunk scans the chunk at the start of data and returns the bytes after it
@@ -213,8 +227,16 @@ func (s *docScan) columnRows(r *reader, columns []column) (int64, error) {
 
 // inflate inflates deflated bytes within what is left of lim.inflated
 func (s *docScan) inflate(data []byte) ([]byte, error) {
+	if s.deflated++; s.deflated > maxScanDeflatedColumns {
+		return nil, fmt.Errorf("more than %d deflated parts", maxScanDeflatedColumns)
+	}
+	if s.inflater == nil {
+		s.inflater = flate.NewReader(bytes.NewReader(data))
+	} else if err := s.inflater.(flate.Resetter).Reset(bytes.NewReader(data), nil); err != nil {
+		return nil, err
+	}
 	left := s.lim.inflated - s.counts.inflated
-	out, err := io.ReadAll(io.LimitReader(flate.NewReader(bytes.NewReader(data)), left+1))
+	out, err := io.ReadAll(io.LimitReader(s.inflater, left+1))
 	if err != nil {
 		return nil, fmt.Errorf("a deflated column cannot be read: %w", err)
 	}
@@ -426,13 +448,16 @@ func (r *reader) columns() []column {
 	if r.err != nil {
 		return nil
 	}
-	if n > r.remaining() {
-		r.err = errTruncated
+	if n > maxScanColumns {
+		r.err = fmt.Errorf("more than %d columns", maxScanColumns)
 		return nil
 	}
 	out := make([]column, 0, n)
 	for range n {
 		out = append(out, column{spec: r.uleb(), length: r.count()})
+		if r.err != nil {
+			return nil
+		}
 	}
 	return out
 }

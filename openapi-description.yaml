@@ -4867,7 +4867,8 @@ components:
           type: string
           enum: [ too-large, quota, invalid-name, blocked, page-deleted, parent-is-file, foreign-actor, foreign-reservation, changed, invalid-document, page-rejected, uuid-exists, internal ]
           description: |
-            Only for `rejected`. `foreign-reservation` (the reservationId belongs to another
+            Only for `rejected`. `quota`: above the account's limits; for pages and folders
+            (`maxPages`) nothing is stored, the client registers again later. `foreign-reservation` (the reservationId belongs to another
             account) and `changed` (the reservation has bytes of another file, is done with
             another file, or was registered as another type) leave the stored reservation as it
             was: they are not listed and do not count towards the limits; the client cancels the

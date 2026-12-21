@@ -111,6 +111,7 @@ const (
 	DefaultMaxUploadBytes  = 64 << 20
 	DefaultMaxPendingBytes = 1 << 30
 	DefaultMaxPending      = 500
+	DefaultMaxPages        = 1000
 	DefaultPendingDays     = 30
 )
 
@@ -131,6 +132,7 @@ type Config struct {
 	MaxUploadBytes  int64
 	MaxPendingBytes int64
 	MaxPending      int
+	MaxPages        int
 	PendingDays     int
 }
 
@@ -143,6 +145,9 @@ func (c Config) withDefaults() Config {
 	}
 	if c.MaxPending <= 0 {
 		c.MaxPending = DefaultMaxPending
+	}
+	if c.MaxPages <= 0 {
+		c.MaxPages = DefaultMaxPages
 	}
 	if c.PendingDays <= 0 {
 		c.PendingDays = DefaultPendingDays
@@ -240,11 +245,11 @@ func (r *Reservation) pending() bool {
 	return r.State == StateRegistered || r.State == StateReceiving
 }
 
-// counts reports whether the reservation counts towards the limits of its account: pending files
-// by number and size, rejected items (files, pages and folders) only by number. Pages and folders
-// that were created hold nothing.
+// counts reports whether the reservation counts towards the file limits of its account: pending
+// files by number and size, rejected files only by number. Pages and folders have their own
+// limit, see checkPages.
 func (r *Reservation) counts() bool {
-	return r.Type == wiki.TypeResource && r.pending() || r.State == StateRejected && r.Reason != ReasonQuota
+	return r.Type == wiki.TypeResource && (r.pending() || r.State == StateRejected && r.Reason != ReasonQuota)
 }
 
 func (r *Reservation) clone() *Reservation {

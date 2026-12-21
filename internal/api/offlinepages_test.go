@@ -448,6 +448,72 @@ func TestOfflinePageStoreFailures(t *testing.T) {
 	}
 }
 
+// A repeated registration whose row is gone does not bring back a page that was deleted outside
+// the server while it was not loaded: not when its folder is gone, and not when it changed after
+// its adoption, because then the missing file was not lost in a crash
+func TestOfflinePageRecoveryDeleted(t *testing.T) {
+	e := newSyncEnv(t)
+	bob := e.authn.UserByUsername("bob").ID
+	adopt := func(id string, rel string, doc *automerge.Doc) {
+		t.Helper()
+		cd, err := collab.ParseClientDocument(doc.Save())
+		if err != nil {
+			t.Fatal(err)
+		}
+		unlock := e.ss.LockSync()
+		e.tm.LockFS()
+		_, err = e.ss.AdoptLocked(cd, id, rel, bob)
+		e.tm.UnlockFS()
+		unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		e.tm.CreateItemTree()
+	}
+
+	// the folder is gone
+	if err := os.Mkdir(filepath.Join(e.project, "docs", "weg"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	doc := newClientPage(t, automerge.NewActorID(), "# Weg\n")
+	id := newReservationID(t)
+	adopt(id, "weg/seite.md", doc)
+	if err := os.RemoveAll(filepath.Join(e.project, "docs", "weg")); err != nil {
+		t.Fatal(err)
+	}
+	e.tm.CreateItemTree()
+	if r := e.register("bob", pageItem(id, "weg/seite.md", doc))[0]; r.State != reservations.StateRejected || r.Reason != reservations.ReasonPageDeleted {
+		t.Errorf("folder gone: %+v", r)
+	}
+	if e.exists("weg") || e.exists("weg/seite.md") {
+		t.Error("the deleted page came back")
+	}
+
+	// the page changed after its adoption
+	doc = newClientPage(t, automerge.NewActorID(), "# Geändert\n")
+	id = newReservationID(t)
+	adopt(id, "geaendert.md", doc)
+	a := newTestClient(t, e, "alice")
+	a.connect(e.docID("geaendert.md"))
+	a.insertText(0, "x")
+	a.settle()
+	a.disconnect()
+	eventually(t, "the document to be unloaded", func() bool { return e.ss.Stats().LoadedDocuments == 0 })
+	if got := e.readFile("geaendert.md"); got != "x# Geändert\n" {
+		t.Fatalf("file %q", got)
+	}
+	if err := os.Remove(filepath.Join(e.project, "docs", "geaendert.md")); err != nil {
+		t.Fatal(err)
+	}
+	e.tm.CreateItemTree()
+	if r := e.register("bob", pageItem(id, "geaendert.md", doc))[0]; r.State != reservations.StateRejected || r.Reason != reservations.ReasonPageDeleted {
+		t.Errorf("changed page: %+v", r)
+	}
+	if e.exists("geaendert.md") {
+		t.Error("the deleted page came back")
+	}
+}
+
 // An open of the path during the adoption finds the adopted state: the same epoch and no change
 // from disk
 func TestOfflinePageConcurrentOpen(t *testing.T) {
