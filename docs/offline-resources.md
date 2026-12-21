@@ -428,7 +428,7 @@ the text and lose the adopted history):
 does the steps above. Whoever next opens or claims the `local:` copy (another tab, the app after
 a crash) first applies a stored answer that was not applied yet. The record keeps `local:<id>` →
 final id for 30 days after `done`, so old routes (bookmarks, the back button, the back stack,
-recent pages, other tabs) that still name `local:<reservationId>` redirect to the final id.
+other tabs) that still name `local:<reservationId>` redirect to the final id.
 
 **Discard after sending.** Once a registration was sent, a lost answer may mean that the server
 has the page. Before discarding, the client registers again (or, offline, refuses to discard
@@ -749,11 +749,20 @@ Written with the Android session. Paths: `app/…` = `app/src/main/java/de/marku
   follows), moves its stored copy and persists; only then does the `ConnectGate` let it open the
   websocket. Local pages are indexed in the text cache like any page (a `DocumentEntity` and
   `DocumentContentEntity` under `local:<reservationId>`, since search runs over
-  `DataRepository.find`) and re-keyed with it. `SectionPersistenceManager.insertOrUpdateRoot`
-  deletes every `DocumentEntity` and calls `deleteAllExcept(treeIds)` at every tree refresh; it
-  skips `local:` ids, or the search entries of local pages vanish. Navigation arguments and the
-  recent pages that name `local:<reservationId>` resolve to the final id through the staging
-  record (section 7 "The answer is stored first"), and the recent pages list is re-keyed.
+  `DataRepository.find`) and re-keyed with it.
+- **Tree refresh:** `SectionPersistenceManager.insertOrUpdateRoot` deletes every `DocumentEntity`
+  and every section, re-inserts the tree (sections get new entity ids), and only then calls
+  `deleteAllExcept(ids)` for `DocumentContentEntity` and `DocumentLayoutEntity`. So after every
+  tree refresh it re-adds the `DocumentEntity` rows of local pages from `StagedDocumentEntity`,
+  attached to the section at their requested path, or to the nearest existing parent for pages
+  in folders created offline. `DocumentContentEntity` and `DocumentLayoutEntity` keep their
+  `local:` rows: `deleteAllExcept` gets the local ids too.
+- **What names a document id** and follows the local → final map of section 7 "The answer is
+  stored first": the Voyager back stack (`CodeEditorScreen(documentId)`, restored after process
+  death) resolves through the staging record when opened; `DocumentLayoutEntity` (scroll and
+  view position) and `EditorModeMemory` (`app/…/feature/editor/data/EditorModeMemory.kt`, edit
+  or view mode per document) are re-keyed; `OpenDocuments` is updated by the session through
+  `adoptRegistration`.
 - **uuid:** `StoredDocument` gets a nullable `uuid`, filled from `initial-content`; until then
   `documents[]` uses id + epoch.
 - **Insert:** `UploadFilesUseCase` splits into *stage* and *send*; the direct upload goes. The

@@ -248,6 +248,12 @@ Written with the Android session.
 5. The system dialog saves or prints. With the "Save as PDF" printer, the user then shares the
    file from the save location.
 
+**The photo rule offline** (section 4, "Image size") needs `thumbnail` from the tree, which the
+tree cache does not keep today: `ResourceEntity` has only id, name, filesize, modtime and
+`modelRevision`. Phase 1 adds a `thumbnail` field to `ResourceEntity` (an ObjectBox schema
+change, filled from the tree JSON). Until a tree refresh fills it, Android decides by extension:
+`jpg`, `jpeg`, `webp` and `heic` count as photos.
+
 An image that could not load (offline and never downloaded) prints as the
 `.print-image-missing` box of section 4, not as a broken-image icon. When `missingImages` is
 not empty, the app first shows a snackbar "3 images are not available offline. Print anyway?".
@@ -390,7 +396,7 @@ pipeline (`size=1024`, the largest size today), which keeps one render around 25
 | Phase | Repo | PR |
 |---|---|---|
 | 1 | web | `print.css` + `prepareForPrint()` in the renderer bundle; `@media print` for the document view; the "Print / save as PDF…" menu item with the hidden iframe |
-| 1 | Android | `make updatePreview` with the new bundle; `PrintPageUseCase`; "Print / save as PDF…" in the editor menu and the file browser with `PrintManager`; the offline image snackbar |
+| 1 | Android | `make updatePreview` with the new bundle; `PrintPageUseCase`; `thumbnail` in `ResourceEntity`; "Print / save as PDF…" in the editor menu and the file browser with `PrintManager`; the offline image snackbar |
 | 2 | web, Android | folder PDFs (section 7) |
 | later | backend + clients | only if a trigger of section 9 applies |
 
