@@ -61,7 +61,7 @@ type historyState struct {
 
 	uploadsMu sync.Mutex
 	// uploads are the exchanges with clients of archived epochs by account: one per page at
-	// a time, and a pause after a costly one
+	// a time, and a pause of that page after a costly one
 	uploads map[string]*accountUploads
 }
 
@@ -69,8 +69,8 @@ type historyState struct {
 type accountUploads struct {
 	// active are the uuids of its running exchanges
 	active map[string]bool
-	// until is the end of the pause after a costly exchange
-	until time.Time
+	// until are the ends of the pauses after costly exchanges, by uuid
+	until map[string]time.Time
 }
 
 // archiveLoad allows one archived epoch in memory at a time, on top of a slot of loadSlots

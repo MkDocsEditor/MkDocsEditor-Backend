@@ -395,7 +395,7 @@ func TestArchivedEpochMissingChanges(t *testing.T) {
 }
 
 // A client that never sends what is missing gives up after 64 rounds and takes the coarse path;
-// during the pause that follows, an upload of the account that needs the archive gives up too
+// during the pause that follows, the account's next upload for the page is told to try later
 func TestArchivedEpochGivesUpAfterRounds(t *testing.T) {
 	e := newSyncEnv(t)
 	startCompaction(e, 24*time.Hour, time.Hour)
@@ -421,13 +421,36 @@ func TestArchivedEpochGivesUpAfterRounds(t *testing.T) {
 	bob.mu.Lock()
 	again.doc, again.serverHeads = bob.oldDoc, bob.serverHeads
 	bob.mu.Unlock()
-	again.connect(id, archivedFeature)
-	if again.epoch != newEpoch || again.baseHeads != nil {
-		t.Fatalf("upload in the pause: epoch %s, baseHeads %v", again.epoch, again.baseHeads)
+	if err := again.dial(id, archivedFeature); err != nil {
+		t.Fatal(err)
 	}
-	if got := e.serverText("index.md"); strings.Contains(got, "one") {
-		t.Fatalf("upload in the pause merged: %q", got)
+	if code := again.waitClosed(); code != collab.CloseTryAgainLater {
+		t.Fatalf("upload in the pause closed with %d", code)
 	}
+}
+
+// A costly exchange pauses only its page: another page of the account still merges precisely
+func TestArchivedEpochPauseIsPerPage(t *testing.T) {
+	e := newSyncEnv(t)
+	startCompaction(e, 24*time.Hour, time.Hour)
+	for _, rel := range []string{"index.md", "guide/setup.md"} {
+		e.writeFile(rel, "first line\nsecond line\n")
+	}
+	costly, changes, _ := offlineAgainstCompactionOf(t, e, "index.md", newTestClient(t, e, "bob"))
+	precise, _, newEpoch := offlineAgainstCompactionOf(t, e, "guide/setup.md", newTestClient(t, e, "bob"))
+
+	costly.onArchived = func(c *testClient, m map[string]any) { c.sendArchivedChanges(m, changes[1]) }
+	costly.connect(e.docID("index.md"), archivedFeature)
+	if costly.baseHeads != nil {
+		t.Fatalf("the costly exchange did not give up: %v", costly.baseHeads)
+	}
+
+	precise.connect(e.docID("guide/setup.md"), archivedFeature)
+	if precise.epoch != newEpoch || precise.baseHeads == nil {
+		t.Fatalf("other page: epoch %s (want %s), baseHeads %v", precise.epoch, newEpoch, precise.baseHeads)
+	}
+	want := "one\nfirst line\nsecond line\ntwo\n"
+	eventually(t, "the file", func() bool { return e.readFile("guide/setup.md") == want })
 }
 
 // oldDocEpoch returns the epoch the client had before the last switch

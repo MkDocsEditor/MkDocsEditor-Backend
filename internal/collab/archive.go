@@ -25,8 +25,8 @@ const (
 	archiveUploadTimeout = 60 * time.Second
 	// maxArchiveRounds limits the rounds of missing changes
 	maxArchiveRounds = 64
-	// archiveCooldown is the pause of an account after an exchange that needed rounds of
-	// missing changes or gave up: it held the only archive slot meanwhile
+	// archiveCooldown is the pause of an account's exchanges for a page after a costly one
+	// (rounds of missing changes, a load for nothing, a client that dropped out)
 	archiveCooldown = time.Minute
 )
 
@@ -85,10 +85,8 @@ type archiveUpload struct {
 	doc     *automerge.Doc
 	slots   bool
 	pending map[string]*automerge.Change
-	// loaded is true once the exchange loaded the archive; cooling forbids that, see
-	// beginUpload
-	loaded  bool
-	cooling bool
+	// loaded is true once the exchange loaded the archive
+	loaded bool
 }
 
 // release gives the slots back
@@ -124,13 +122,12 @@ func (s *SyncServer) acquireArchiveSlots() bool {
 // close.
 func (c *wsConn) mergeArchived(documentID string, uuid string, epoch string) ([]string, bool) {
 	s := c.server
-	cooling, ok := s.beginUpload(c.user.ID, uuid)
-	if !ok {
-		c.sendError(ErrCodeRateLimited, "another upload of changes against this archived epoch runs: try again later")
+	if !s.beginUpload(c.user.ID, uuid) {
+		c.sendError(ErrCodeRateLimited, "another upload of changes against this archived epoch runs, or one just was costly: try again later")
 		c.close(CloseTryAgainLater, "upload busy")
 		return nil, false
 	}
-	u := &archiveUpload{scan: &docScan{lim: syncMessageLimits()}, pending: map[string]*automerge.Change{}, cooling: cooling}
+	u := &archiveUpload{scan: &docScan{lim: syncMessageLimits()}, pending: map[string]*automerge.Change{}}
 	defer u.release()
 	heads, ok, rounds := c.exchangeArchived(u, documentID, uuid, epoch)
 	// costly: it held the archive slot through rounds of missing changes, or loaded the
@@ -140,12 +137,11 @@ func (c *wsConn) mergeArchived(documentID string, uuid string, epoch string) ([]
 	return heads, ok
 }
 
-// beginUpload starts the archive exchange of an account for a uuid. ok is false while another
-// exchange of the account for the uuid runs; exchanges for other pages may run at the same time,
-// as when a client returns to many pages that were compacted together. cooling is true during
-// the pause after a costly exchange of the account: the cheap answers still work, but an
-// exchange that would load an archive gives up to the coarse path.
-func (s *SyncServer) beginUpload(accountID string, uuid string) (cooling bool, ok bool) {
+// beginUpload starts the archive exchange of an account for a uuid. It returns false while
+// another exchange of the account for the uuid runs, and during the pause after a costly one for
+// it: the client tries again later, and the precise merge stays possible. Exchanges for other
+// pages are not affected, as when a client returns to many pages that were compacted together.
+func (s *SyncServer) beginUpload(accountID string, uuid string) bool {
 	h := &s.history
 	h.uploadsMu.Lock()
 	defer h.uploadsMu.Unlock()
@@ -154,14 +150,16 @@ func (s *SyncServer) beginUpload(accountID string, uuid string) (cooling bool, o
 	}
 	u := h.uploads[accountID]
 	if u == nil {
-		u = &accountUploads{active: map[string]bool{}}
+		u = &accountUploads{active: map[string]bool{}, until: map[string]time.Time{}}
 		h.uploads[accountID] = u
 	}
-	if u.active[uuid] {
-		return false, false
+	now := time.Now()
+	if u.active[uuid] || now.Before(u.until[uuid]) {
+		return false
 	}
+	delete(u.until, uuid)
 	u.active[uuid] = true
-	return time.Now().Before(u.until), true
+	return true
 }
 
 // endUpload ends an archive exchange, with a pause of the account after a costly one
@@ -171,9 +169,16 @@ func (s *SyncServer) endUpload(accountID string, uuid string, costly bool) {
 	defer h.uploadsMu.Unlock()
 	u := h.uploads[accountID]
 	delete(u.active, uuid)
+	now := time.Now()
 	if costly {
-		u.until = time.Now().Add(archiveCooldown)
-	} else if len(u.active) == 0 && time.Now().After(u.until) {
+		u.until[uuid] = now.Add(archiveCooldown)
+	}
+	for id, until := range u.until {
+		if !now.Before(until) {
+			delete(u.until, id)
+		}
+	}
+	if len(u.active) == 0 && len(u.until) == 0 {
 		delete(h.uploads, accountID)
 	}
 }
@@ -327,10 +332,6 @@ func (c *wsConn) receiveArchived(u *archiveUpload, msg *ArchivedChangesMessage, 
 		changes = append(changes, ch)
 	}
 	if u.doc == nil {
-		if u.cooling {
-			log.Printf("%s: %s uploads against an archived epoch during the pause after a costly upload", c.clientID, c.user.Username)
-			return nil, nil, errGiveUp
-		}
 		if !s.acquireArchiveSlots() {
 			return nil, nil, errors.New("server is shutting down")
 		}
