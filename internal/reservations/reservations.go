@@ -103,9 +103,13 @@ const (
 
 	// ListWindow is how long finished registrations stay in the list
 	ListWindow = 24 * time.Hour
-	// Retention is how long the table keeps finished registrations, so late retries are
-	// answered
+	// Retention is how long the table keeps finished registrations of files, so late retries
+	// are answered
 	Retention = 90 * 24 * time.Hour
+	// PageRetention is how long it keeps finished registrations of pages and folders: as long
+	// as their rename records are active. A late retry after that still finds the page by its
+	// state, and a folder merges with the folder that is there.
+	PageRetention = RenameRetention
 	// cleanupInterval is how often registrations expire and old rows go
 	cleanupInterval = time.Hour
 
@@ -284,6 +288,14 @@ func (r *Reservation) holdsPath() bool {
 // limit, see checkPages.
 func (r *Reservation) counts() bool {
 	return r.Type == wiki.TypeResource && (r.pending() || r.State == StateRejected && r.Reason != ReasonQuota)
+}
+
+// retention is how long the table keeps the reservation once it is finished
+func (r *Reservation) retention() time.Duration {
+	if r.Type != wiki.TypeResource {
+		return PageRetention
+	}
+	return Retention
 }
 
 func (r *Reservation) clone() *Reservation {
@@ -875,7 +887,7 @@ func (m *Manager) cleanup() {
 				continue
 			}
 			expired = append(expired, id)
-		case !r.pending() && r.State != StateRejected && now.Sub(r.UpdatedAt) >= Retention:
+		case !r.pending() && r.State != StateRejected && now.Sub(r.UpdatedAt) >= r.retention():
 			if err := m.deleteLocked(id); err != nil {
 				log.Printf("Unable to remove reservation %s: %v", id, err)
 			}

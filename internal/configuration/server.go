@@ -43,7 +43,8 @@ type (
 		// (default 500)
 		MaxPending int `yaml:"maxPending"`
 		// MaxPages is the number of registrations of pages and folders that an account may have
-		// stored: created, rejected and expired ones, until they leave the table (default 1000)
+		// stored: created, rejected and expired ones, until they leave the table 30 days after
+		// they are finished (default 1000)
 		MaxPages int `yaml:"maxPages"`
 		// PendingDays is how long a registration lasts without activity before it expires
 		// (default 30)

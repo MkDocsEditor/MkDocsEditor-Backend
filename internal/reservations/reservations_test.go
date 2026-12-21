@@ -260,6 +260,34 @@ func TestExpiryAndRetention(t *testing.T) {
 	}
 }
 
+// Finished registrations of pages and folders leave the table after 30 days, so they stop
+// counting towards maxPages
+func TestPageRetention(t *testing.T) {
+	e := newTestEnv(t)
+	res, err := e.m.Register("bob", &RegisterRequest{Items: []Item{{ReservationID: id1, Type: wiki.TypeSection, Path: "neu"}}})
+	if err != nil || res[0].State != StateDone {
+		t.Fatalf("folder: %+v %v", res, err)
+	}
+	data := []byte("some bytes")
+	e.register("bob", id2, "a.png", data)
+	if _, err = e.m.Receive("bob", id2, nil, strings.NewReader(string(data))); err != nil {
+		t.Fatal(err)
+	}
+	e.clock = e.clock.Add(PageRetention - time.Hour)
+	e.m.cleanup()
+	if e.m.get(id1) == nil {
+		t.Fatal("the folder row went too early")
+	}
+	e.clock = e.clock.Add(2 * time.Hour)
+	e.m.cleanup()
+	if e.m.get(id1) != nil {
+		t.Error("the folder row is kept after 30 days")
+	}
+	if e.m.get(id2) == nil {
+		t.Error("the file row went with it")
+	}
+}
+
 // On start, partial files without a registration go and the received bytes match the partial
 // files
 func TestStartupCleanup(t *testing.T) {

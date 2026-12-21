@@ -343,9 +343,12 @@ uploader.
 - Pages and folders are created at registration and hold nothing, so they never count towards
   the file limits. Each one is a row, though: `server.reservations.maxPages` (1000) limits the
   rows of pages and folders an account has in the table, created, rejected and expired ones,
-  until they leave it (created ones after 90 days, rejected ones `pendingDays` later). One above
-  it is answered `quota` and stores nothing; a repeated registration of a stored one is no new
-  row.
+  until they leave it: created ones 30 days after their registration, rejected ones 30 days
+  after they expire (`pendingDays`). So an account can create about 1000 pages and folders
+  offline in 30 days; one above the limit is answered `quota` and stores nothing, and a repeated
+  registration of a stored one is no new row. 30 days is as long as their rename records are
+  active (section 8); a later retry of a page still finds it by its state (section 7), and one
+  of a folder merges with the folder that is there.
 
 ### Existing routes
 
@@ -857,7 +860,8 @@ them.
 - `done` and `cancelled` registrations leave the list after 24 hours. `rejected` ones stay in the
   list (files count towards `maxPending`, not the bytes; pages and folders towards `maxPages`) until the uploader cancels or registers them again, or they
   expire after `pendingDays` like pending ones (sections 5 and 13). The table keeps
-  `reservationId` → final path, id and sha256 for 90 days, so late retries are answered `done`.
+  `reservationId` → final path, id and sha256 for 90 days (pages and folders 30 days, see section
+  5), so late retries are answered `done`.
 - On start, the server deletes partial files without a registration and resets registrations
   without their partial file to `received: 0`.
 - Rename records stay active until 30 days after the item is done. The records of a cancelled,
