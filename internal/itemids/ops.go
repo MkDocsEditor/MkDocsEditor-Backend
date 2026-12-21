@@ -14,10 +14,6 @@ func (r *Registry) BeginCreate(itemType string, relPath string, id string, origi
 	if id == "" || id == RootID {
 		return nil, fmt.Errorf("invalid item id %q", id)
 	}
-	// an id is created once: a known id, live, missing or deleted, belongs to its item
-	if r.Exists(id) {
-		return nil, fmt.Errorf("%w: %s", ErrIDExists, id)
-	}
 	return r.begin(&Op{Kind: OpCreate, Type: itemType, ItemID: id, NewPath: relPath, Origin: origin, AccountID: accountID})
 }
 
@@ -35,6 +31,14 @@ func (r *Registry) BeginDelete(itemType string, relPath string) (*Op, error) {
 func (r *Registry) begin(op *Op) (*Op, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if op.Kind == OpCreate {
+		// an id is created once: a known id, live, missing or deleted, belongs to its item, and
+		// so does the id of a create that is still running. Checked under mu, so two creates of
+		// the same id cannot both pass.
+		if r.existsLocked(op.ItemID) || r.createRunningLocked(op.ItemID) {
+			return nil, fmt.Errorf("%w: %s", ErrIDExists, op.ItemID)
+		}
+	}
 	op.created = r.now()
 	res, err := r.db.Exec("INSERT INTO pending_ops (kind, type, id, old_path, new_path, account_id, origin, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
 		op.Kind, op.Type, op.ItemID, op.OldPath, op.NewPath, op.AccountID, op.Origin, op.created.UnixMilli())
@@ -47,6 +51,17 @@ func (r *Registry) begin(op *Op) (*Op, error) {
 	}
 	r.ops[op.id] = op
 	return op, nil
+}
+
+// createRunningLocked reports whether a create of the id has begun and not ended. Caller holds
+// mu.
+func (r *Registry) createRunningLocked(id string) bool {
+	for _, op := range r.ops {
+		if op.Kind == OpCreate && op.ItemID == id && !op.ended {
+			return true
+		}
+	}
+	return false
 }
 
 // Apply records the effect of an operation now, if no build did yet. The operation stays

@@ -534,10 +534,26 @@ func (s *SyncServer) moveOnDisk(op *moveOp, config *moveConfig, moved []MovedIte
 	if err != nil {
 		return err
 	}
+	// how far the move got, for a panic: before the rename, renamed, applied to the registry
+	const (
+		stageBegun = iota
+		stageRenamed
+		stageApplied
+	)
+	stage := stageBegun
+	var undoRename func()
 	defer func() {
 		// a panic must not leave the op behind: ops do not expire while the server runs
 		if p := recover(); p != nil {
-			registry.Cancel(regOp)
+			switch stage {
+			case stageBegun:
+				registry.Cancel(regOp)
+			case stageRenamed:
+				undoRename()
+			default:
+				// the item is at its new path on disk and in the registry
+				registry.Done(regOp)
+			}
 			panic(p)
 		}
 	}()
@@ -547,10 +563,11 @@ func (s *SyncServer) moveOnDisk(op *moveOp, config *moveConfig, moved []MovedIte
 		registry.Cancel(regOp)
 		return err
 	}
+	stage = stageRenamed
 	if s.afterMoveRename != nil {
 		s.afterMoveRename()
 	}
-	undoRename := func() {
+	undoRename = func() {
 		// the registry and the rename back under the build lock: a build in between would see
 		// the items at their new paths without the op and give them new ids
 		s.treeManager.WithBuildLock(func() {
@@ -572,6 +589,7 @@ func (s *SyncServer) moveOnDisk(op *moveOp, config *moveConfig, moved []MovedIte
 		undoRename()
 		return err
 	}
+	stage = stageApplied
 	undoState := func() {
 		if err := s.store.Move(op.newRel, op.oldRel); err != nil {
 			log.Printf("Unable to undo the state move of %s: %v", op.oldRel, err)

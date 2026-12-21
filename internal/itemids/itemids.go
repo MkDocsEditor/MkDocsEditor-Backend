@@ -455,21 +455,27 @@ type Item struct {
 	AccountID string
 }
 
-// Item returns the row of an id in any state, ok false if the id is unknown
-func (r *Registry) Item(id string) (Item, bool) {
+// Item returns the row of an id in any state, ok false if the id is unknown. An error is a
+// database that cannot be read: the id is neither known nor free.
+func (r *Registry) Item(id string) (Item, bool, error) {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	w := r.knownRowLocked(id)
-	if w == nil {
-		return Item{}, false
+	w, err := r.lookupRowLocked(id)
+	if err != nil || w == nil {
+		return Item{}, false, err
 	}
-	return Item{Type: w.typ, Path: w.path, State: w.state, Origin: w.origin, AccountID: w.accountID}, true
+	return Item{Type: w.typ, Path: w.path, State: w.state, Origin: w.origin, AccountID: w.accountID}, true, nil
 }
 
 // Exists reports whether an id is in the registry: live, missing or deleted
 func (r *Registry) Exists(id string) bool {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	return r.existsLocked(id)
+}
+
+// existsLocked is Exists. Caller holds mu.
+func (r *Registry) existsLocked(id string) bool {
 	if r.rows[id] != nil || r.pending[id] != nil {
 		return true
 	}
@@ -632,22 +638,32 @@ func (r *Registry) deletedRowLocked(itemType string, p string) *row {
 // knownRowLocked returns the row of an id, also a tombstone, nil if the id is unknown. Caller
 // holds mu.
 func (r *Registry) knownRowLocked(id string) *row {
+	w, err := r.lookupRowLocked(id)
+	if err != nil {
+		log.Printf("Unable to look up the item id %s: %v", id, err)
+	}
+	return w
+}
+
+// lookupRowLocked returns the row of an id, also a tombstone, nil if the id is unknown, and the
+// error of a database that cannot be read. Caller holds mu.
+func (r *Registry) lookupRowLocked(id string) (*row, error) {
 	if w := r.rows[id]; w != nil {
-		return w
+		return w, nil
 	}
 	if w := r.pending[id]; w != nil {
-		return w
+		return w, nil
 	}
 	w := &row{}
 	err := r.db.QueryRow("SELECT id, type, path, state, origin, account_id, created_at, missing_since, deleted_at FROM items WHERE id = ?", id).
 		Scan(&w.id, &w.typ, &w.path, &w.state, &w.origin, &w.accountID, &w.createdAt, &w.missingSince, &w.deletedAt)
-	if err != nil {
-		if !errors.Is(err, sql.ErrNoRows) {
-			log.Printf("Unable to look up the item id %s: %v", id, err)
-		}
-		return nil
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
 	}
-	return w
+	if err != nil {
+		return nil, err
+	}
+	return w, nil
 }
 
 // flushLocked writes the pending rows and history in one transaction. On error they stay

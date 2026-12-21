@@ -530,6 +530,10 @@ func TestCreateRefusesKnownIDs(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// a second create of the id while the first runs
+	if _, err := r.BeginCreate(TypeResource, "z.png", id, OriginReservation, "acc"); !errors.Is(err, ErrIDExists) {
+		t.Errorf("an id of a running create: %v", err)
+	}
 	if err = r.Finish(op); err != nil {
 		t.Fatal(err)
 	}
@@ -547,7 +551,7 @@ func TestCreateRefusesKnownIDs(t *testing.T) {
 	if _, err = r.BeginCreate(TypeResource, "c.png", id, OriginReservation, "acc"); !errors.Is(err, ErrIDExists) {
 		t.Errorf("a deleted id: %v", err)
 	}
-	if item, ok := r.Item(id); !ok || item.State != StateDeleted || item.Path != "a.png" {
+	if item, ok, err := r.Item(id); err != nil || !ok || item.State != StateDeleted || item.Path != "a.png" {
 		t.Errorf("the tombstone: %+v %v", item, ok)
 	}
 
@@ -558,7 +562,7 @@ func TestCreateRefusesKnownIDs(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.Cancel(op)
-	if item, ok := r.Item(fresh); !ok || item.State != StateDeleted {
+	if item, ok, err := r.Item(fresh); err != nil || !ok || item.State != StateDeleted {
 		t.Errorf("the cancelled create: %+v %v", item, ok)
 	}
 }

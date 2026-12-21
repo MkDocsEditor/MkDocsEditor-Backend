@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/collab"
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
 	automerge "github.com/automerge/automerge-go"
 )
 
@@ -558,5 +559,46 @@ func TestArchivedEpochsOfManyPagesAtOnce(t *testing.T) {
 		}
 		want := "one\nfirst line\nsecond line\ntwo\n"
 		eventually(t, "the file "+rel, func() bool { return e.readFile(rel) == want })
+	}
+}
+
+// A page compacted and then moved keeps its id: a client of the old epoch connects with that id,
+// and its changes are transferred from the archive into the page at its new path
+func TestArchivedEpochAfterMove(t *testing.T) {
+	e := newSyncEnv(t)
+	startCompaction(e, 24*time.Hour, time.Hour)
+	e.writeFile("notes.md", "first line\nsecond line\n")
+	e.tm.CreateItemTree()
+	id := e.docID("notes.md")
+	bob, _, newEpoch := offlineAgainstCompactionOf(t, e, "notes.md", newTestClient(t, e, "bob"))
+	e.postMove("alice", collab.MoveRequest{Type: wiki.TypeDocument, ID: id, Parent: e.docID("guide"), Name: "notes"})
+	if got := e.docID("guide/notes.md"); got != id {
+		t.Fatalf("the moved page has the id %s, want %s", got, id)
+	}
+
+	bob.connect(id, archivedFeature)
+	if bob.epoch != newEpoch {
+		t.Fatalf("bob is in epoch %s, want %s", bob.epoch, newEpoch)
+	}
+	want := "one\nfirst line\nsecond line\ntwo\n"
+	bob.waitFor("the merged text", func() bool { return bob.textLocked() == want })
+	eventually(t, "the file at the new path", func() bool { return e.readFile("guide/notes.md") == want })
+	if e.exists("notes.md") {
+		t.Error("the old path came back")
+	}
+	archives, err := filepath.Glob(filepath.Join(e.stateDir, "documents", "archive", bob.uuidOf()+".*.json"))
+	if err != nil || len(archives) != 1 {
+		t.Fatalf("archives %v (%v)", archives, err)
+	}
+	data, err := os.ReadFile(archives[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var meta collab.ArchiveMeta
+	if err = json.Unmarshal(data, &meta); err != nil {
+		t.Fatal(err)
+	}
+	if !meta.Transferred {
+		t.Error("the archive was not transferred")
 	}
 }

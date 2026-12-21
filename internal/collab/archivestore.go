@@ -362,6 +362,7 @@ func (s *StateStore) cleanupArchives() error {
 					return err
 				}
 				log.Printf("Deleted the archive of the epoch %s of %s: its compaction had not committed", a.Meta.Epoch, meta.Path)
+				break
 			}
 		}
 	}

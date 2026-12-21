@@ -153,12 +153,9 @@ func NewStateStore(dir string) (*StateStore, error) {
 		return nil, err
 	}
 	if err := s.scan(filepath.Join(dir, stateDocumentsDir, stateDeletedDir), func(meta *DocumentMeta) {
-		s.deleted[meta.Path] = append(s.deleted[meta.Path], meta)
+		s.addDeletedLocked(meta)
 	}); err != nil {
 		return nil, err
-	}
-	for _, states := range s.deleted {
-		sort.SliceStable(states, func(i, j int) bool { return states[i].LastChange.Before(states[j].LastChange) })
 	}
 	if err := s.cleanupArchives(); err != nil {
 		return nil, err
@@ -560,9 +557,17 @@ func (s *StateStore) archive(match func(p string) bool) error {
 			}
 		}
 		delete(s.index, p)
-		s.deleted[p] = append(s.deleted[p], meta)
+		s.addDeletedLocked(meta)
 	}
 	return nil
+}
+
+// addDeletedLocked adds a deleted state to the states of its path, which stay ordered by their
+// last change, oldest first, so the newest is last. Caller holds lock.
+func (s *StateStore) addDeletedLocked(meta *DocumentMeta) {
+	states := s.deleted[meta.Path]
+	i := sort.Search(len(states), func(i int) bool { return states[i].LastChange.After(meta.LastChange) })
+	s.deleted[meta.Path] = slices.Insert(states, i, meta)
 }
 
 // MarkCorrupt renames the state of a document that cannot be loaded and forgets it
