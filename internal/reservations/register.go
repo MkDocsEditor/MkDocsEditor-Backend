@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -234,7 +235,12 @@ func (m *Manager) validate(items []Item) []*Result {
 	results := make([]*Result, len(items))
 	for i := range items {
 		if f, msg := validateItem(&items[i]); f != "" {
-			results[i] = &Result{ReservationID: echoID(items[i].ReservationID), State: StateRejected, Reason: ReasonInvalid,
+			reason := ReasonInvalid
+			if strings.HasPrefix(f, "documents[") && strings.HasSuffix(f, "].id") {
+				// a page named by something that is no item id
+				reason = ReasonInvalidDocument
+			}
+			results[i] = &Result{ReservationID: echoID(items[i].ReservationID), State: StateRejected, Reason: reason,
 				Field: f, Message: msg}
 		}
 	}
@@ -313,11 +319,22 @@ func validateItem(it *Item) (field string, message string) {
 		if d.ID == "" {
 			return fmt.Sprintf("documents[%d].id", j), "the id of the page is required"
 		}
+		if !validItemID(d.ID) {
+			return fmt.Sprintf("documents[%d].id", j), "the id of the page is no item id"
+		}
 		if len(d.ID)+len(d.Path)+len(d.Destination) > maxDocumentLinkLength {
 			return fmt.Sprintf("documents[%d]", j), fmt.Sprintf("the fields are longer than %d bytes together", maxDocumentLinkLength)
 		}
 	}
 	return "", ""
+}
+
+// legacyIDPattern is an item id from before the registry: the decimal xxhash64 of a path
+var legacyIDPattern = regexp.MustCompile(`^[0-9]{1,20}$`)
+
+// validItemID reports whether id has the form of an item id: a UUID or a legacy id
+func validItemID(id string) bool {
+	return ValidReservationID(id) || legacyIDPattern.MatchString(id)
 }
 
 // typeRank is the order in which a registration places its items: folders, pages, files
@@ -397,8 +414,6 @@ func (m *Manager) prepare(accountID string, it *Item, callPages map[string]bool)
 	}
 	found, inCall := 0, 0
 	for _, d := range it.Documents {
-		// uuid and epoch of older clients are ignored: the id names the page
-		d.UUID, d.Epoch = "", ""
 		d.CurrentPath, d.PageUUID, d.inCall = "", "", false
 		if callPages[d.ID] && d.ID != it.ReservationID {
 			// a page of the same call: its id and the uuid of its state are its reservation id.
@@ -566,8 +581,15 @@ func (m *Manager) place(accountID string, device string, it *Item, p *prepared) 
 		r.ItemID = existing.ItemID
 		return m.store(r, current), false
 	}
-	if rej := m.idExists(accountID, it.ReservationID, current); rej != nil {
+	join, rej := m.checkID(accountID, it.Type, it.ReservationID)
+	if rej != nil {
 		return m.storeRejection(r, current, rej), false
+	}
+	if join != "" {
+		// the file of an earlier try is there, maybe moved since
+		r.Path, r.Renamed, r.ItemID = join, join != it.Path, it.ReservationID
+		r.State, r.Received = StateDone, r.Size
+		return m.store(r, current), false
 	}
 
 	// a new reservation, or a new try of a rejected, expired or cancelled one
@@ -631,19 +653,25 @@ func (m *Manager) storeRejection(r *Reservation, current *Reservation, rej *reje
 	return res
 }
 
-// idExists rejects a new registration whose reservation id is an item id the registry has or had
-// (live, missing or deleted), or the uuid of a document state, see docs/stable-ids.md section 7.
-// A row this account's reservation created is its own: a retry after a crash may write it again.
-// Caller holds fsLock.
-func (m *Manager) idExists(accountID string, id string, current *Reservation) *rejection {
-	origin, owner, ok := m.tm.Registry().Origin(id)
-	if ok && (origin != itemids.OriginReservation || owner != accountID || current == nil) {
-		return reject(ReasonIDExists, "an item with the id %s exists or existed: register with a new reservationId", id)
+// checkID decides a new registration by the registry row of its reservation id, see
+// docs/stable-ids.md section 7. An id the registry does not know is free, unless it is the uuid
+// of a document state. A live row of the same type that a reservation of the account created is
+// the item of an earlier try of this registration whose answer was lost (a crash after the item
+// was written, before the registration was stored): join is its current path, and nothing is
+// created. Any other row, a missing or deleted one too, gives id-exists. Caller holds fsLock.
+func (m *Manager) checkID(accountID string, itemType string, id string) (join string, rej *rejection) {
+	item, ok := m.tm.Registry().Item(id)
+	if ok {
+		if item.State == itemids.StateLive && item.Origin == itemids.OriginReservation && item.AccountID == accountID &&
+			item.Type == itemType {
+			return item.Path, nil
+		}
+		return "", reject(ReasonIDExists, "an item with the id %s exists or existed: register with a new reservationId", id)
 	}
 	if m.sync.UUIDExists(id) {
-		return reject(ReasonIDExists, "a page with the uuid %s exists or existed: register with a new reservationId", id)
+		return "", reject(ReasonIDExists, "a page with the uuid %s exists or existed: register with a new reservationId", id)
 	}
-	return nil
+	return "", nil
 }
 
 // lockedResult is result with mu taken

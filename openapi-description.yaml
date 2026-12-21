@@ -4763,14 +4763,7 @@ components:
       properties:
         id:
           type: string
-        uuid:
-          type: string
-          deprecated: true
-          description: "Ignored: the id names the page"
-        epoch:
-          type: string
-          deprecated: true
-          description: "Ignored: the id names the page"
+          description: "A canonical lowercase UUID or a legacy decimal id; anything else rejects the item with `invalid-document` and `field` documents[i].id, and nothing is stored"
         actorId:
           type: string
           description: "The client's actor in the page. It is bound to the registering account; an actor of another account rejects the item (`foreign-actor`)"
@@ -4934,11 +4927,14 @@ components:
             another file, or was registered as another type) leave the stored reservation as it
             was: they are not listed and do not count towards the limits; the client cancels the
             old reservation or uses a new reservationId. `invalid-document`: the page's state
-            fails the checks of `documentState`. `page-rejected`: every page a file names was
+            fails the checks of `documentState`, or `documents[i].id` is no item id (`field`
+            names it; nothing is stored). `page-rejected`: every page a file names was
             rejected in the same call; it registers again with the page. `id-exists`: the
             reservationId is the id of an item the server has or had, or the uuid of a page
-            state, and not the reservation's own (a page the same account registered before
-            answers `done` instead); register with a new reservationId. `page-deleted` for a page:
+            state, and not the reservation's own; register with a new reservationId. A live
+            folder or file that a reservation of the same account created with this id is
+            joined instead (`done` at its current path, also after the stored reservation was
+            pruned), and so is a page the same account registered before. `page-deleted` for a page:
             it was created and deleted since; no path or id is given, the client keeps its copy
             and may create it again with a new reservationId. `internal`: the server could not
             save the page's state or file; nothing stays, register it again. All other

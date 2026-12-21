@@ -209,12 +209,10 @@ type Collab interface {
 	FinishAdoption(uuid string, requestedPath string)
 }
 
-// DocumentLink names a page that links to a registered file: by the uuid of its state, or by
-// id and epoch, with the actor of the client in it
+// DocumentLink names a page that links to a registered file by its id, with the actor of the
+// client in it
 type DocumentLink struct {
-	UUID        string `json:"uuid,omitempty"`
 	ID          string `json:"id,omitempty"`
-	Epoch       string `json:"epoch,omitempty"`
 	ActorID     string `json:"actorId"`
 	Path        string `json:"path"`
 	Destination string `json:"destination"`
@@ -792,7 +790,7 @@ func (m *Manager) ItemID(relPath string) string {
 }
 
 // backfillItemIDs gives the rows of a backend before the item ids theirs: the id of the item at
-// the path, or for a pending file the id it was announced with, the hash of its path
+// the path, or for a pending file its reservation id
 func (m *Manager) backfillItemIDs() {
 	m.mu.Lock()
 	defer m.mu.Unlock()
@@ -804,7 +802,7 @@ func (m *Manager) backfillItemIDs() {
 		c := r.clone()
 		switch {
 		case c.pending() && c.Outcome != OutcomeReplace:
-			c.ItemID = itemids.LegacyID(m.tm.RootPath(), c.Path)
+			c.ItemID = c.ReservationID
 		case c.Type == wiki.TypeDocument:
 			if p, _, ok := m.sync.StateByUUID(c.ReservationID); ok {
 				c.ItemID = m.idAt(p)
@@ -847,7 +845,8 @@ func ItemIDHints(stateDir string) ([]itemids.ReservationHint, error) {
 		// no item ids yet: the path hashes are the ids
 		return nil, nil
 	}
-	rows, err := db.Query("SELECT path, item_id FROM reservations WHERE state = ? AND type != ? AND item_id != '' AND path != ''",
+	// oldest first: the newest registration of a path wins
+	rows, err := db.Query("SELECT path, item_id FROM reservations WHERE state = ? AND type != ? AND item_id != '' AND path != '' ORDER BY updated_at",
 		StateDone, wiki.TypeDocument)
 	if err != nil {
 		return nil, err

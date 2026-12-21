@@ -73,7 +73,7 @@ func TestReservationIDsAreItemIDs(t *testing.T) {
 
 // A reservationId that is or was an item id is rejected with id-exists, unless the item is the
 // reservation's own; another account's reservation is foreign-reservation, also when that one is
-// done; a pruned reservation's item counts as someone else's
+// done; after a prune the registry row decides: the item's own account joins it
 func TestReservationIDExists(t *testing.T) {
 	e := newSyncEnv(t)
 	create := func(name string) string {
@@ -114,12 +114,117 @@ func TestReservationIDExists(t *testing.T) {
 		t.Errorf("repeated: %+v", r.Result)
 	}
 
-	// the reservation is pruned: its folder is no longer bob's to register again
+	// the reservation is pruned: the registry row of its folder decides, bob's retry joins it
 	e.stop()
 	e.execReservations("DELETE FROM reservations WHERE reservation_id = ?", folder)
 	e.start()
-	if r := e.register("bob", folderItem(folder, "bobs"))[0]; r.Reason != reservations.ReasonIDExists {
+	if r := e.register("alice", folderItem(folder, "alices"))[0]; r.Reason != reservations.ReasonIDExists {
+		t.Errorf("another account after the prune: %+v", r.Result)
+	}
+	// alice's rejection is stored under the id: it goes too
+	e.stop()
+	e.execReservations("DELETE FROM reservations WHERE reservation_id = ?", folder)
+	e.start()
+	if r := e.register("bob", folderItem(folder, "bobs"))[0]; r.State != reservations.StateDone || r.ID != folder || r.Path != "bobs" {
 		t.Errorf("after the prune: %+v", r.Result)
+	}
+}
+
+// A registration whose answer was lost is decided by the registry row of its id, not by the
+// stored reservation: a live item a reservation of the account created is joined at its current
+// path, a deleted one is id-exists
+func TestReservationRetryByRegistryRow(t *testing.T) {
+	e := newSyncEnv(t)
+	bob := e.authn.UserByUsername("bob").ID
+	prune := func(id string) {
+		e.stop()
+		e.execReservations("DELETE FROM reservations WHERE reservation_id = ?", id)
+		e.start()
+	}
+
+	// a crash after the folder was made, before the registration was stored
+	crashed := newReservationID(t)
+	e.tm.LockFS()
+	err := e.tm.WriteNewItem(wiki.TypeSection, "absturz", crashed, itemids.OriginReservation, bob,
+		func() error { return os.Mkdir(filepath.Join(e.project, "docs", "absturz"), 0o755) })
+	e.tm.UnlockFS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.tm.CreateItemTree()
+	if r := e.register("bob", folderItem(crashed, "absturz"))[0]; r.State != reservations.StateDone || r.ID != crashed || r.Path != "absturz" {
+		t.Errorf("after the crash: %+v", r.Result)
+	}
+	if e.exists("absturz-2") {
+		t.Error("the folder was made twice")
+	}
+
+	// the folder moved after the answer was lost
+	moved := newReservationID(t)
+	if r := e.register("bob", folderItem(moved, "vorher"))[0]; r.State != reservations.StateDone {
+		t.Fatalf("folder: %+v", r.Result)
+	}
+	if rec := e.doBody(http.MethodPut, "/section/"+moved+"/", "alice", `{"name":"nachher"}`); rec.Code != http.StatusOK {
+		t.Fatalf("rename: %d %s", rec.Code, rec.Body.String())
+	}
+	prune(moved)
+	if r := e.register("bob", folderItem(moved, "vorher"))[0]; r.State != reservations.StateDone || r.ID != moved || r.Path != "nachher" ||
+		!r.Renamed {
+		t.Errorf("after the move: %+v", r.Result)
+	}
+	if e.exists("vorher") {
+		t.Error("the folder was made again")
+	}
+
+	// the folder was deleted after the answer was lost
+	deleted := newReservationID(t)
+	if r := e.register("bob", folderItem(deleted, "weg"))[0]; r.State != reservations.StateDone {
+		t.Fatalf("folder: %+v", r.Result)
+	}
+	if rec := e.do(http.MethodDelete, "/section/"+deleted+"/", "alice"); rec.Code != http.StatusOK {
+		t.Fatalf("delete: %d", rec.Code)
+	}
+	prune(deleted)
+	if r := e.register("bob", folderItem(deleted, "weg"))[0]; r.State != reservations.StateRejected || r.Reason != reservations.ReasonIDExists {
+		t.Errorf("after the delete: %+v", r.Result)
+	}
+	if e.exists("weg") {
+		t.Error("the deleted folder came back")
+	}
+
+	// a file written before the crash, registered again without the stored reservation
+	data := []byte("lost answer")
+	file := newReservationID(t)
+	e.tm.LockFS()
+	err = e.tm.WriteNewItem(wiki.TypeResource, "verloren.png", file, itemids.OriginReservation, bob,
+		func() error { return os.WriteFile(filepath.Join(e.project, "docs", "verloren.png"), data, 0o644) })
+	e.tm.UnlockFS()
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.tm.CreateItemTree()
+	if r := e.register("bob", fileItem(file, "verloren.png", data))[0]; r.State != reservations.StateDone || r.ID != file {
+		t.Errorf("file after the crash: %+v", r.Result)
+	}
+	if r := e.register("alice", fileItem(file, "verloren.png", data))[0]; r.Reason != reservations.ReasonForeignReservation {
+		t.Errorf("file of another account: %+v", r.Result)
+	}
+}
+
+// A page id that is no item id is invalid-document, and nothing is stored
+func TestReservationDocumentIDFormat(t *testing.T) {
+	e := newSyncEnv(t)
+	b := newTestClient(t, e, "bob")
+	for _, id := range []string{"nope", "12345678901234567890123", "-1"} {
+		it := fileItem(newReservationID(t), "bild.png", []byte("x"))
+		it.Documents = []reservations.DocumentLink{{ID: id, ActorID: b.actorID}}
+		r := e.register("bob", it)[0]
+		if r.State != reservations.StateRejected || r.Reason != reservations.ReasonInvalidDocument || r.Field != "documents[0].id" {
+			t.Errorf("%s: %+v", id, r.Result)
+		}
+		if got := e.reservation("bob", it.ReservationID); got != nil {
+			t.Errorf("%s was stored: %+v", id, got)
+		}
 	}
 }
 
@@ -155,8 +260,7 @@ func TestReservationCompletionRetry(t *testing.T) {
 	}
 }
 
-// A file that was pending when the backend got the item ids keeps the id it was announced with,
-// the hash of its path
+// A file that was pending when the backend got the item ids gets its reservationId as its id
 func TestReservationItemIDBackfill(t *testing.T) {
 	e := newSyncEnv(t)
 	data := []byte("old picture")
@@ -167,15 +271,14 @@ func TestReservationItemIDBackfill(t *testing.T) {
 	e.stop()
 	e.execReservations("UPDATE reservations SET item_id = '' WHERE reservation_id = ?", id)
 	e.start()
-	legacy := itemids.LegacyID(e.tm.RootPath(), "alt.png")
-	if r := e.reservation("bob", id); r == nil || r.ID != legacy {
+	if r := e.reservation("bob", id); r == nil || r.ID != id {
 		t.Fatalf("after the upgrade: %+v", r)
 	}
 	if rec, _ := e.putContent("bob", id, "", data); rec.Code != http.StatusCreated {
 		t.Fatalf("upload: %d %s", rec.Code, rec.Body.String())
 	}
-	if got := e.docID("alt.png"); got != legacy {
-		t.Errorf("the file has the id %s, want %s", got, legacy)
+	if got := e.docID("alt.png"); got != id {
+		t.Errorf("the file has the id %s, want %s", got, id)
 	}
 }
 

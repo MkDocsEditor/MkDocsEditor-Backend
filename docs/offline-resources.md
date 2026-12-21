@@ -225,8 +225,9 @@ A file whose `documents` name only pages that were rejected in the same call is 
 ```
 
 `documents` entries name a page by its `id`: the id from the tree, or the `reservationId` of a
-page created offline (also one registered in the same call). `uuid` and `epoch` of older clients
-are ignored. `actorId` is the client's actor in that page; it must be bound to the registering account, or
+page created offline (also one registered in the same call). An `id` that is neither a canonical
+UUID nor a decimal legacy id is `rejected` with `invalid-document` and `field`
+`documents[i].id`, and nothing is stored. `actorId` is the client's actor in that page; it must be bound to the registering account, or
 it is bound now (an actor bound to someone else rejects the item with `foreign-actor`).
 
 **`reservationId`** is a UUID in canonical lowercase form (`8-4-4-4-12` hex digits with dashes,
@@ -238,10 +239,11 @@ cannot be equal by chance. A `reservationId` that the reservations table already
 same account is a repeated registration (below); one of another account is `rejected` with
 `foreign-reservation`, and the stored reservation stays as it is. Otherwise an item whose
 `reservationId` is an item id the server has or had (live, missing or deleted), or the uuid of
-a document state (active or deleted), is `rejected` with `id-exists`. The exceptions: the item
-is the reservation's own (the registry row was written by a reservation of the same account
-that the reservations table still holds, as after a crash), or a page the adoption recovery
-finds as adopted for the same account (section 7).
+a document state (active or deleted), is `rejected` with `id-exists`. The exceptions: a live
+folder or file of the same type that a reservation of the same account created with this id
+(an earlier try whose answer was lost, also after its reservation was pruned) is joined, `done`
+at its current path, and nothing is created; a page the adoption recovery finds as adopted for
+the same account is answered the same way (section 7).
 
 **Every item is answered on its own.** Clients send all staged items on every reconnect
 (section 10), so one item must never block the others: whatever is wrong with an item is a
@@ -257,7 +259,7 @@ a file that names a malformed page of the same call is `page-rejected`. The name
 a stable contract: `reservationId`, `type`, `mode`, `base` (a `base` without a replace),
 `base.sha256` (a replace without a valid base hash), `path`, `sha256`, `size`, `mimeType`,
 `documents`, `documents[i]`, `documents[i].id` and `documents[i].actorId` (`i` is the index of
-the link). An
+the link; a wrong `documents[i].id` comes with `invalid-document`). An
 invalid `reservationId` is echoed cut to 64 bytes. `400` is only for a malformed request: a body
 that is no JSON (or has a value of the wrong JSON type), more than 100 items, or a
 `reservationId` twice in the call (a client bug: the results could not be told apart by id),
@@ -795,7 +797,7 @@ panel (web) until dismissed, and a badge points to them.
 | `invalid-name`, `blocked` | section 6 step 5 | with another name |
 | `page-deleted` | every linking page was deleted (section 12); for a page: it was created and deleted since (section 7) | no; a page with a new `reservationId` |
 | `parent-is-file` | at completion (section 6) | with another path |
-| `invalid-document` | a page state that fails the checks of section 7 step 2, or over 4 MiB | no |
+| `invalid-document` | a page state that fails the checks of section 7 step 2, or over 4 MiB; or a `documents[i].id` that is no item id (section 5) | no |
 | `page-rejected` | every page a file names was rejected in the same call (section 5) | automatically, with the page |
 | `foreign-actor` | an actor bound to another account | no |
 | `hash-mismatch` | from `PUT` | automatically, at most 3 times |

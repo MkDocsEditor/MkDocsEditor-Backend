@@ -439,12 +439,15 @@ on, also while a file is still uploading (`GET /resource/{id}/…` answers `404`
 Clients map `reservationId` → `id` only for these joins. Pages and files name folders by path, so
 a merged folder needs no re-key of anything inside it.
 
-**Validation.** The `reservationId` is a canonical UUID already. New: an item registration is
-`rejected` with `id-exists` when the id is in the registry (live, missing or deleted), unless the
-row's origin is a reservation **of the same account** (`account_id`) and the reservations table
-still holds that reservation. A row whose reservation was pruned (30 or 90 days after it ended)
-answers `id-exists`, except for a page that `RecoverAdoptionLocked` finds through its adopted state
-(`adoptedBy`). `id-exists` replaces `uuid-exists` (a state uuid with that value, active or
+**Validation.** The `reservationId` is a canonical UUID already. New: a new registration (not a
+repeated one of a stored reservation) is decided by the registry row of its id, not by the
+reservations table. A **live** row of the same type whose origin is a reservation **of the same
+account** (`account_id`) is the item of an earlier try whose answer was lost (a crash between
+writing the item and storing the registration, or a pruned reservation): the registration joins
+it, `done` at the row's current path with that id, and creates nothing. Any other row (live,
+missing or deleted) answers `id-exists`. For pages the adoption recovery (`RecoverAdoptionLocked`,
+through the adopted state's `adoptedBy`) answers the retry first; a registry row after it is
+always `id-exists`. The completion of a file checks the registry the same way before it writes. `id-exists` replaces `uuid-exists` (a state uuid with that value, active or
 deleted, counts as well). The other rules stay: `foreign-reservation` for another account's
 `reservationId`, the repeated registration of the same account answered from the reservation or
 the adopted state.
@@ -512,8 +515,9 @@ The first start of the new backend finds no `items.db` and seeds it (the rebuild
      can never come back, since it belongs to an earlier item;
    - a deleted state at a free path: a tombstone row with the hash of its path, and that id. If
      two deleted states share a free path, the newest gets the hash, the others fresh UUIDs.
-6. Existing reservations get `item_id` = the hash of their current path, which is the id their
-   clients were told.
+6. Existing reservations get `item_id`: a done one the id of the item at its path (the hash of
+   its path, which its client was told), a pending file its `reservationId`, the id it gets at
+   completion.
 
 `activity.db` and `auth.db` need no migration: they are keyed by path, or store ids that stay
 valid. There are **no aliases**: old ids of items moved before the upgrade answer `404` from then
@@ -762,9 +766,10 @@ Offline pages and staged-file ids against stable ids (A3, W2) are up to each cli
   or file;
 - reservations: a page, folder and file get the `reservationId` as id, also after `-2`; a merged
   folder, the same sha256 and a replace answer the existing id; `id-exists` for a live, missing or
-  deleted id, for another account's reservation row, and after the reservation was pruned (but
-  not for a page the adoption recovery finds); a repeated registration after a crash reuses its
-  own row;
+  deleted id and for another account's reservation row; a retry of the same account joins its
+  live item at the current path after a crash, after a prune and after the item moved, and gets
+  `id-exists` after it was deleted; a repeated registration after a crash reuses its own row;
+  a page id that is no item id is `invalid-document`;
 - external changes: `mv` of a file and of a folder; a deleted file whose inode is reused by a new
   file within 10 minutes does not match; an empty folder renamed; copy plus delete (content), a
   copy (new id), two copies and a delete (ambiguous), Syncthing-style file renames into a new
@@ -812,9 +817,13 @@ answer's id; a page answered `page-deleted` is re-keyed locally and registers ag
   the row it made.
 - A failed move is undone (registry and rename back) under the build lock, so no build sees the
   items at their new paths without the op.
-- `documents[]` entries need `id`: an entry with only `uuid` (how older clients named a page
-  created offline) is `invalid` with `field: documents[i].id`. `uuid` and `epoch` next to an `id`
-  are ignored.
+- `documents[]` entries need `id`, a canonical UUID or a decimal legacy id: an entry without one
+  (older clients named a page created offline by `uuid`) or with any other value is
+  `invalid-document` with `field: documents[i].id`, and nothing is stored. The fields `uuid` and
+  `epoch` are gone; a client that still sends them has them ignored like any unknown field.
+- A new registration is decided by the registry row of its id (section 7): a live item of the
+  same type and account that a reservation created is joined at its current path, also after the
+  reservation was pruned, so a retry after a lost answer never gets `id-exists`.
 - Reservations stored before B2 get their `item_id` at the first start: a pending file its
   `reservationId`, a done item the id at its path.
 - `--rebuild-item-ids` reads the done reservations of files and folders from `reservations.db`;

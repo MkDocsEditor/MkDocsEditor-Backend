@@ -384,7 +384,7 @@ func TestReservationRejections(t *testing.T) {
 	if res := e.register("bob", fileItem(newReservationID(t), "foreign.png", small, page))[0]; res.Reason != reservations.ReasonForeignActor {
 		t.Errorf("foreign actor: %+v", res)
 	}
-	gone := reservations.DocumentLink{ID: "0123456789abcdef0123456789abcdef", ActorID: newTestClient(t, e, "bob").actorID}
+	gone := reservations.DocumentLink{ID: "01234567-89ab-4def-8123-456789abcdef", ActorID: newTestClient(t, e, "bob").actorID}
 	if res := e.register("bob", fileItem(newReservationID(t), "orphan.png", small, gone))[0]; res.Reason != reservations.ReasonPageDeleted {
 		t.Errorf("page deleted: %+v", res)
 	}

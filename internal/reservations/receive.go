@@ -231,6 +231,16 @@ func (m *Manager) complete(r *Reservation) (*Upload, error) {
 		replace = cur.Outcome == OutcomeReplace
 	} else {
 		target, done, created, rej = m.completionPath(cur)
+		if rej == nil && !done {
+			// the id of the file may be in the registry: from an earlier try of this completion
+			// whose store failed, or from someone else
+			join, idRej := m.checkID(cur.AccountID, wiki.TypeResource, cur.ReservationID)
+			if idRej != nil {
+				rej = idRej
+			} else if join != "" {
+				target, done = join, true
+			}
+		}
 	}
 	if rej != nil {
 		cur.State, cur.Reason, cur.Message, cur.Received, cur.UpdatedAt = StateRejected, rej.reason, rej.message, 0, m.now().UTC()

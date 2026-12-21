@@ -57,8 +57,14 @@ func (m *Manager) placeSection(accountID string, device string, it *Item, p *pre
 	if p.rejected != nil {
 		return m.storeRejection(r, current, p.rejected), false
 	}
-	if rej := m.idExists(accountID, it.ReservationID, current); rej != nil {
+	join, rej := m.checkID(accountID, it.Type, it.ReservationID)
+	if rej != nil {
 		return m.storeRejection(r, current, rej), false
+	}
+	if join != "" {
+		// the folder of an earlier try is there, maybe moved since
+		r.Path, r.State, r.Renamed, r.ItemID = join, StateDone, join != it.Path, it.ReservationID
+		return m.store(r, current), false
 	}
 	folder, created, rej := m.decideFolder(m.mapAccountFolders(accountID, it.Path), it.ReservationID, accountID)
 	if rej != nil {
@@ -196,7 +202,8 @@ func (m *Manager) placePage(accountID string, device string, it *Item, p *prepar
 		}
 		if ok {
 			r.Path, r.State, r.Renamed, r.Epoch, r.Heads = a.Path, StateDone, a.Path != it.Path, a.Epoch, a.Heads
-			r.ItemID = it.ReservationID
+			// the id of the page that is there; "" lets the answer look it up
+			r.ItemID = m.idAt(a.Path)
 			res := m.storeAdopted(r, current)
 			res.Created, res.Recovered = a.Written, true
 			return res, a.Written
@@ -210,7 +217,12 @@ func (m *Manager) placePage(accountID string, device string, it *Item, p *prepar
 	if quota := m.checkPages(accountID, current, it); quota != nil {
 		return quota, false
 	}
-	if rej := m.idExists(accountID, it.ReservationID, current); rej != nil {
+	// a page of an earlier try has its state, which the recovery above finds: any row here is
+	// someone else's
+	if join, rej := m.checkID(accountID, it.Type, it.ReservationID); rej != nil || join != "" {
+		if rej == nil {
+			rej = reject(ReasonIDExists, "an item with the id %s exists or existed: register with a new reservationId", it.ReservationID)
+		}
 		return m.storeRejection(r, current, rej), false
 	}
 	if p.rejected != nil {
