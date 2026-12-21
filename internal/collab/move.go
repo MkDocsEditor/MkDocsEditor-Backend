@@ -296,6 +296,12 @@ func (s *SyncServer) SetAfterMoveRename(f func()) {
 	s.afterMoveRename = f
 }
 
+// SetDuringMoveUndo sets a function that runs while a failed move is undone, between the registry
+// update and the rename back, with the build lock held. For tests.
+func (s *SyncServer) SetDuringMoveUndo(f func()) {
+	s.duringMoveUndo = f
+}
+
 // sameFile reports whether two paths name the same file (a change of case on a case-insensitive
 // file system)
 func sameFile(a, b string) bool {
@@ -528,6 +534,13 @@ func (s *SyncServer) moveOnDisk(op *moveOp, config *moveConfig, moved []MovedIte
 	if err != nil {
 		return err
 	}
+	defer func() {
+		// a panic must not leave the op behind: ops do not expire while the server runs
+		if p := recover(); p != nil {
+			registry.Cancel(regOp)
+			panic(p)
+		}
+	}()
 	reserved := s.reservedBelow(op)
 	// the rename: one rename(2), nothing changed before it
 	if err = os.Rename(op.oldAbs, op.newAbs); err != nil {
@@ -538,20 +551,26 @@ func (s *SyncServer) moveOnDisk(op *moveOp, config *moveConfig, moved []MovedIte
 		s.afterMoveRename()
 	}
 	undoRename := func() {
-		// the registry first: a build after the rename back must find the old paths
-		registry.Cancel(regOp)
-		if err := os.Rename(op.newAbs, op.oldAbs); err != nil {
-			log.Printf("Unable to undo the move of %s: %v", op.oldRel, err)
-		}
+		// the registry and the rename back under the build lock: a build in between would see
+		// the items at their new paths without the op and give them new ids
+		s.treeManager.WithBuildLock(func() {
+			registry.Cancel(regOp)
+			if s.duringMoveUndo != nil {
+				s.duringMoveUndo()
+			}
+			if err := os.Rename(op.newAbs, op.oldAbs); err != nil {
+				log.Printf("Unable to undo the move of %s: %v", op.oldRel, err)
+			}
+		})
+	}
+	// the files on their way move along: links to their old paths are repaired like links to
+	// moved items. Recorded before Apply, so their rows are written in its transaction.
+	for _, r := range reserved {
+		registry.RecordMove(regOp, wiki.TypeResource, r.id, r.path, op.mapPath(r.path))
 	}
 	if err = registry.Apply(regOp); err != nil {
 		undoRename()
 		return err
-	}
-	// the files on their way move along: links to their old paths are repaired like links to
-	// moved items
-	for _, r := range reserved {
-		registry.RecordMove(regOp, wiki.TypeResource, r.id, r.path, op.mapPath(r.path))
 	}
 	undoState := func() {
 		if err := s.store.Move(op.newRel, op.oldRel); err != nil {

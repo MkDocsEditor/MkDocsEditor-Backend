@@ -77,7 +77,11 @@ func runServer(cmd *cobra.Command, _ []string) error {
 	if err != nil {
 		return err
 	}
-	defer func() { _ = registry.Close() }()
+	defer func() {
+		if cerr := registry.Close(); cerr != nil {
+			log.Printf("Unable to close the item registry: %v", cerr)
+		}
+	}()
 	treeManager := wiki.NewTreeManager(conf.MkDocs, registry)
 	if registry.NeedsSeed() {
 		if err = collab.SeedItemRegistry(registry, treeManager, conf.MkDocs.StateDir, nil, global.RebuildItemIDs); err != nil {

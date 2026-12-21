@@ -72,6 +72,8 @@ const (
 )
 
 var (
+	// ErrIDExists is returned by BeginCreate for an id the registry has or had
+	ErrIDExists = errors.New("the item id exists or existed")
 	// ErrLost is returned by Open when items.db is missing although the registry was seeded
 	ErrLost = errors.New("the item registry items.db is missing, but " + MigratedMarker + " says it existed: restore it from a backup or start once with --rebuild-item-ids")
 )
@@ -192,10 +194,9 @@ type Op struct {
 	applied   bool
 	ended     bool
 	// moved are the rows an applied move changed; madeRow is true when an applied create
-	// made a new row, prev is the row an applied create took over (a retry of the same id)
+	// made a new row
 	moved   []movedRow
 	madeRow bool
-	prev    *row
 }
 
 // Registry maps the ids of items to their paths
@@ -445,6 +446,26 @@ func (r *Registry) IDAt(relPath string) (string, bool) {
 	return "", false
 }
 
+// Item is what the registry knows of an id
+type Item struct {
+	Type      string
+	Path      string
+	State     string
+	Origin    string
+	AccountID string
+}
+
+// Item returns the row of an id in any state, ok false if the id is unknown
+func (r *Registry) Item(id string) (Item, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	w := r.knownRowLocked(id)
+	if w == nil {
+		return Item{}, false
+	}
+	return Item{Type: w.typ, Path: w.path, State: w.state, Origin: w.origin, AccountID: w.accountID}, true
+}
+
 // Exists reports whether an id is in the registry: live, missing or deleted
 func (r *Registry) Exists(id string) bool {
 	r.mu.Lock()
@@ -514,6 +535,9 @@ func (r *Registry) MovedFrom(oldPath string) []string {
 				break
 			}
 			hits = append(hits, h)
+		}
+		if err = rows.Err(); err != nil {
+			log.Printf("Unable to read the path history of %s: %v", oldPath, err)
 		}
 		_ = rows.Close()
 	}

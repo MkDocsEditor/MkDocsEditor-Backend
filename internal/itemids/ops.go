@@ -14,6 +14,10 @@ func (r *Registry) BeginCreate(itemType string, relPath string, id string, origi
 	if id == "" || id == RootID {
 		return nil, fmt.Errorf("invalid item id %q", id)
 	}
+	// an id is created once: a known id, live, missing or deleted, belongs to its item
+	if r.Exists(id) {
+		return nil, fmt.Errorf("%w: %s", ErrIDExists, id)
+	}
 	return r.begin(&Op{Kind: OpCreate, Type: itemType, ItemID: id, NewPath: relPath, Origin: origin, AccountID: accountID})
 }
 
@@ -96,9 +100,23 @@ func (r *Registry) Cancel(op *Op) {
 	}
 	if op.applied {
 		r.revertLocked(op)
+	} else {
+		// history rows recorded before it was applied
+		r.dropPendingHistoryLocked(op.id)
 	}
 	r.removeOpLocked(op)
 	r.flushLocked()
+}
+
+// dropPendingHistoryLocked forgets the unwritten history rows of an op. Caller holds mu.
+func (r *Registry) dropPendingHistoryLocked(opID int64) {
+	kept := r.pendingHistory[:0]
+	for _, h := range r.pendingHistory {
+		if h.opID != opID {
+			kept = append(kept, h)
+		}
+	}
+	r.pendingHistory = kept
 }
 
 // clearPendingLocked forgets what was written. Caller holds mu.
@@ -139,13 +157,9 @@ func (r *Registry) applyLocked(op *Op) {
 			w = &row{id: op.ItemID, typ: op.Type, origin: op.Origin, accountID: op.AccountID, createdAt: now}
 			op.madeRow = true
 			countCreated(op.Origin)
-		} else {
-			// a retry of the same item, maybe at another path: a cancel puts the row back
-			prev := *w
-			op.prev = &prev
-			if r.atPath[w.path] == w {
-				delete(r.atPath, w.path)
-			}
+		} else if r.atPath[w.path] == w {
+			// the op's own row, applied again at the start
+			delete(r.atPath, w.path)
 		}
 		w.path = op.NewPath
 		r.setLiveLocked(w, now)
@@ -187,16 +201,9 @@ func (r *Registry) revertLocked(op *Op) {
 	now := r.now().UnixMilli()
 	switch op.Kind {
 	case OpCreate:
-		w := r.rows[op.ItemID]
-		switch {
-		case w == nil:
-		case op.madeRow:
+		if w := r.rows[op.ItemID]; w != nil && op.madeRow {
 			r.tombstoneLocked(w, now)
-		case op.prev != nil:
-			r.restoreLocked(w, op.prev, now)
 		}
-		// at a start without the row it took over, a reused row stays: the build marks it
-		// missing if nothing is at its path
 	case OpMove:
 		moved := op.moved
 		if moved == nil {
@@ -213,41 +220,13 @@ func (r *Registry) revertLocked(op *Op) {
 				r.setLiveLocked(w, now)
 			}
 		}
-		kept := r.pendingHistory[:0]
-		for _, h := range r.pendingHistory {
-			if h.opID != op.id {
-				kept = append(kept, h)
-			}
-		}
-		r.pendingHistory = kept
+		r.dropPendingHistoryLocked(op.id)
 		r.dropHistory = append(r.dropHistory, op.id)
 	case OpDelete:
 		// nothing to undo: a path that comes back gets its id back by rule 4.5
 	}
 	op.applied = false
 	r.opStates[op.id] = op
-}
-
-// restoreLocked puts a row back as it was before a create took it over. Caller holds mu.
-func (r *Registry) restoreLocked(w *row, prev *row, now int64) {
-	if r.atPath[w.path] == w {
-		delete(r.atPath, w.path)
-	}
-	w.path = prev.path
-	switch {
-	case prev.state == StateLive && r.atPath[prev.path] == nil:
-		r.setLiveLocked(w, now)
-	case prev.state == StateMissing && r.atPath[prev.path] == nil:
-		w.state, w.missingSince, w.deletedAt = StateMissing, prev.missingSince, 0
-		r.rows[w.id], r.atPath[w.path] = w, w
-		r.markPending(w)
-	default:
-		// a tombstone, or its path is taken by now
-		r.tombstoneLocked(w, now)
-		if prev.state == StateDeleted {
-			w.deletedAt = prev.deletedAt
-		}
-	}
 }
 
 // movedByOpLocked reads the rows an applied move changed from its history rows. Caller holds mu.
@@ -271,6 +250,9 @@ func (r *Registry) movedByOpLocked(opID int64) []movedRow {
 			return out
 		}
 		out = append(out, m)
+	}
+	if err = rows.Err(); err != nil {
+		log.Printf("Unable to read the moves of the operation %d: %v", opID, err)
 	}
 	return out
 }

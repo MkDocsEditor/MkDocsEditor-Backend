@@ -81,11 +81,10 @@ By this design:
 (`GET /section/`) lists them with `id`, `name`, `path`, `filesize`, `modtime`, `mimeType`,
 `kind`, `thumbnail`, `model` and `modelRevision` ([references.md](references.md) section 9).
 
-**Ids** are `xxhash64` of the **absolute server path** (`wiki.TreeManager.GenerateID`), so a
-client cannot compute an id from a path. Both clients resolve the relative links of a page
-against their copy of the tree and take the id from there (Android `WikiTree.resolve`, web
-`services/treeIndex.ts`). A move changes the id; the redirect table maps old ids to new ones
-([references.md](references.md) section 7).
+**Ids** are assigned once by the item registry and kept through moves
+([stable-ids.md](stable-ids.md)). Both clients resolve the relative links of a page against their
+copy of the tree and take the id from there (Android `WikiTree.resolve`, web
+`services/treeIndex.ts`).
 
 **Pages:** `POST /document/` creates the file with a front matter template
 (`wiki.newDocumentContent`). The server creates the Automerge document when the file is first

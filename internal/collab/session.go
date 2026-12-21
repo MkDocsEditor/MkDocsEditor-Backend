@@ -169,13 +169,6 @@ func (s *SyncServer) openSession(relPath string, absPath string, docID string) (
 		}
 		if err == nil {
 			session.meta = meta
-			if meta.ItemID != docID {
-				// a state from before the registry, or of a page that was registered offline
-				meta.ItemID = docID
-				if serr := s.store.SaveMeta(meta); serr != nil {
-					log.Printf("Unable to write the item id of the state of %s: %v", relPath, serr)
-				}
-			}
 			session.diskBaseHeads, err = parseHeads(meta.DiskBaseHeads)
 		}
 		if err == nil {

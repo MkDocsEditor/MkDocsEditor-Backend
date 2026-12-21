@@ -612,6 +612,13 @@ func (tm *TreeManager) WriteNewItem(itemType string, relPath string, id string, 
 	if err != nil {
 		return err
 	}
+	defer func() {
+		// a panic must not leave the op behind: ops do not expire while the server runs
+		if p := recover(); p != nil {
+			tm.registry.Cancel(op)
+			panic(p)
+		}
+	}()
 	if err = write(); err != nil {
 		tm.registry.Cancel(op)
 		return err
@@ -624,6 +631,14 @@ func (tm *TreeManager) WriteNewItem(itemType string, relPath string, id string, 
 		log.Printf("Unable to record the id of the new item %s: %v", relPath, err)
 	}
 	return nil
+}
+
+// WithBuildLock runs f with the build lock held, so no tree build runs at the same time. Lock
+// order: fsLock, then the build lock, then the registry.
+func (tm *TreeManager) WithBuildLock(f func()) {
+	tm.buildLock.Lock()
+	defer tm.buildLock.Unlock()
+	f()
 }
 
 // SetAfterDiskChange sets a function that runs between the disk change of a create or delete

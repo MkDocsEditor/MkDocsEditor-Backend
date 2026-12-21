@@ -283,6 +283,11 @@ func (s *SyncServer) RecoverAdoptionLocked(uuid string, accountID string) (*Adop
 				return nil, false, err
 			}
 			write := func() error { return wiki.WriteFile(abs, []byte(text)) }
+			if meta.ItemID != "" && s.treeManager.Registry().Exists(meta.ItemID) {
+				// the file was written once and is gone since: deleted, not lost in a crash
+				a.Deleted = true
+				return a, true, nil
+			}
 			if meta.ItemID != "" {
 				// the page keeps the id it got at its adoption
 				err = s.treeManager.WriteNewItem(wiki.TypeDocument, meta.Path, meta.ItemID, itemids.OriginReservation, accountID, write)

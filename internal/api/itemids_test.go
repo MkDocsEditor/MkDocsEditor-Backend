@@ -11,8 +11,10 @@ import (
 
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/collab"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/itemids"
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/metrics"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
 	"github.com/google/uuid"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 )
 
 // sidecars returns the metas of the active Automerge states, by path
@@ -497,5 +499,54 @@ func TestItemIDsRebuild(t *testing.T) {
 	// without a state: the id of its path, the loss the design accepts
 	if got := e.docID("sammlung"); got != itemids.LegacyID(e.tm.RootPath(), "sammlung") {
 		t.Errorf("sammlung: %s", got)
+	}
+}
+
+// A move that fails after the rename is undone under the build lock: a build that starts during
+// the undo waits, and no item gets an external id
+func TestItemIDsFailedMoveUndo(t *testing.T) {
+	e := newSyncEnv(t)
+	config := filepath.Join(e.project, "mkdocs.yml")
+	data, err := os.ReadFile(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(config, append(data, []byte("nav:\n  - Setup: guide/setup.md\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	guide, setup := e.docID("guide"), e.docID("guide/setup.md")
+	external := testutil.ToFloat64(metrics.ItemIDsCreated.WithLabelValues(itemids.OriginExternal))
+
+	built := make(chan struct{})
+	e.ss.SetDuringMoveUndo(func() {
+		go func() {
+			e.tm.CreateItemTree()
+			close(built)
+		}()
+		select {
+		case <-built:
+			t.Error("a build ran during the undo")
+		case <-time.After(100 * time.Millisecond):
+		}
+	})
+	// mkdocs.yml cannot be written: the move fails after the rename
+	if err = os.Chmod(e.project, 0o555); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(e.project, 0o755) }()
+	body, _ := json.Marshal(collab.MoveRequest{Type: wiki.TypeSection, ID: guide, Parent: wiki.RootSectionID, Name: "Handbuch"})
+	rec := e.doBody(http.MethodPost, "/move/", "alice", string(body))
+	if err = os.Chmod(e.project, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if rec.Code == http.StatusOK {
+		t.Fatal("the move did not fail")
+	}
+	<-built
+	if e.docID("guide") != guide || e.docID("guide/setup.md") != setup || e.exists("Handbuch") {
+		t.Error("the undo lost ids or files")
+	}
+	if got := testutil.ToFloat64(metrics.ItemIDsCreated.WithLabelValues(itemids.OriginExternal)); got != external {
+		t.Errorf("%v external ids were created", got-external)
 	}
 }

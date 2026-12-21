@@ -415,16 +415,27 @@ func TestOfflinePageStoreFailures(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	unlock := e.ss.LockSync()
-	e.tm.LockFS()
-	epoch, err := e.ss.AdoptLocked(cd, id, "absturz.md", e.authn.UserByUsername("bob").ID, itemids.NewID())
-	if err == nil {
-		err = os.Remove(filepath.Join(e.project, "docs", "absturz.md"))
-	}
-	e.tm.UnlockFS()
-	unlock()
-	if err != nil {
-		t.Fatal(err)
+	// the crash: the file is gone and the registry never heard of it
+	e.tm.SetAfterDiskChange(func() {
+		if err := os.Remove(filepath.Join(e.project, "docs", "absturz.md")); err != nil {
+			t.Error(err)
+		}
+		panic("crash")
+	})
+	func() {
+		unlock := e.ss.LockSync()
+		e.tm.LockFS()
+		defer func() {
+			_ = recover()
+			e.tm.UnlockFS()
+			unlock()
+		}()
+		_, _ = e.ss.AdoptLocked(cd, id, "absturz.md", e.authn.UserByUsername("bob").ID, itemids.NewID())
+	}()
+	e.tm.SetAfterDiskChange(nil)
+	_, epoch, ok := e.ss.StateByUUID(id)
+	if !ok {
+		t.Fatal("the state was not saved before the crash")
 	}
 	e.tm.CreateItemTree()
 	res := e.register("bob", pageItem(id, "absturz.md", doc))[0]
@@ -437,7 +448,7 @@ func TestOfflinePageStoreFailures(t *testing.T) {
 	}
 	// a uuid adopted for another account
 	other := newReservationID(t)
-	unlock = e.ss.LockSync()
+	unlock := e.ss.LockSync()
 	e.tm.LockFS()
 	cd, _ = collab.ParseClientDocument(newClientPage(t, automerge.NewActorID(), "y\n").Save())
 	_, err = e.ss.AdoptLocked(cd, other, "anna.md", e.authn.UserByUsername("alice").ID, itemids.NewID())

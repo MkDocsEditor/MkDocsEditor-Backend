@@ -805,3 +805,10 @@ answer's id; a page answered `page-deleted` is re-keyed locally and registers ag
 - `MovedFrom` of a path tries older history rows when the item of the newest row is gone.
 - The seed writes `items.migrated` only after every sidecar has its `itemId`, so a crash during
   the seed seeds again at the next start.
+- In B1, `--rebuild-item-ids` passes no reservation hints: the items of done reservations get the
+  ids of their paths. B2 reads them from `reservations.db`.
+- `BeginCreate` refuses an id the registry has or had (`ErrIDExists`): an id is created once, so
+  a create never takes over or brings back another row, and a cancelled create only tombstones
+  the row it made.
+- A failed move is undone (registry and rename back) under the build lock, so no build sees the
+  items at their new paths without the op.

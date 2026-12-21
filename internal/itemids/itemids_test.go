@@ -518,8 +518,10 @@ func TestAppliedFlagCrashWindow(t *testing.T) {
 	}
 }
 
-// Cancelling a create that took over a known id (a retry) puts the row back as it was
-func TestCancelOfARetryRestoresTheRow(t *testing.T) {
+// An id is created once: BeginCreate refuses an id that is live, or deleted, so a create can
+// neither move another item's row nor bring a tombstone back; a cancelled create tombstones only
+// its own row
+func TestCreateRefusesKnownIDs(t *testing.T) {
 	c := &clock{time.Unix(1000, 0)}
 	r := openTest(t, t.TempDir(), c)
 	r.Reconcile(entries())
@@ -532,31 +534,31 @@ func TestCancelOfARetryRestoresTheRow(t *testing.T) {
 		t.Fatal(err)
 	}
 	r.Reconcile(entries("a.png", TypeResource))
-
-	// live at a.png: a failed retry at b.png leaves it there
-	retry, _ := r.BeginCreate(TypeResource, "b.png", id, OriginReservation, "acc")
-	if err = r.Apply(retry); err != nil {
-		t.Fatal(err)
+	if _, err = r.BeginCreate(TypeResource, "b.png", id, OriginReservation, "acc"); !errors.Is(err, ErrIDExists) {
+		t.Errorf("a live id: %v", err)
 	}
-	r.Cancel(retry)
 	if p, _, ok := r.Path(id); !ok || p != "a.png" {
-		t.Errorf("after the cancelled retry: %q %v", p, ok)
+		t.Errorf("the live row moved: %q %v", p, ok)
 	}
-
-	// deleted: a failed retry leaves it deleted
 	del, _ := r.BeginDelete(TypeResource, "a.png")
 	if err = r.Finish(del); err != nil {
 		t.Fatal(err)
 	}
-	retry, _ = r.BeginCreate(TypeResource, "c.png", id, OriginReservation, "acc")
-	if err = r.Apply(retry); err != nil {
+	if _, err = r.BeginCreate(TypeResource, "c.png", id, OriginReservation, "acc"); !errors.Is(err, ErrIDExists) {
+		t.Errorf("a deleted id: %v", err)
+	}
+	if item, ok := r.Item(id); !ok || item.State != StateDeleted || item.Path != "a.png" {
+		t.Errorf("the tombstone: %+v %v", item, ok)
+	}
+
+	// a cancelled create of a new id leaves a tombstone of that id only
+	fresh := NewID()
+	op, _ = r.BeginCreate(TypeResource, "d.png", fresh, OriginServer, "")
+	if err = r.Apply(op); err != nil {
 		t.Fatal(err)
 	}
-	r.Cancel(retry)
-	if p, _, ok := r.Path(id); ok {
-		t.Errorf("a deleted item came back: %q", p)
-	}
-	if !r.Exists(id) {
-		t.Error("the tombstone is gone")
+	r.Cancel(op)
+	if item, ok := r.Item(fresh); !ok || item.State != StateDeleted {
+		t.Errorf("the cancelled create: %+v %v", item, ok)
 	}
 }

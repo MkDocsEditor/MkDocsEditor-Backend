@@ -89,8 +89,10 @@ type SyncServer struct {
 	// renames are the pages the rename worker has to look at; renamesDone is closed when it
 	// stopped
 	renames renameQueue
-	// afterMoveRename runs in a move after the rename, see SetAfterMoveRename. Guarded by mu.
+	// afterMoveRename runs in a move after the rename, see SetAfterMoveRename; duringMoveUndo
+	// in the undo of a failed move, see SetDuringMoveUndo. Guarded by mu.
 	afterMoveRename func()
+	duringMoveUndo  func()
 	// startupMoves are the interrupted moves the first build applied, finished by
 	// SetReservations
 	startupMoves []itemids.Move
