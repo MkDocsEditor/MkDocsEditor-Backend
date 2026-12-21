@@ -158,8 +158,9 @@ unsaved edits in its offline store across sign-out.
   runs the text upload and the upload queue right away and closes the dialog when nothing is
   unsynced any more). Android shows the same dialog when a server is removed.
 - Only an **explicit** sign-out clears data and shows the dialog. An expired or revoked
-  session (a `401`, the server ending the session) deletes nothing: the data waits for the
-  next sign-in, as today.
+  session (a `401`, a re-auth prompt, the server ending the session) deletes nothing: the data
+  waits for the next sign-in, as today. Otherwise an expired cookie during an offline week
+  would act like a sign-out.
 - So staged files never outlive the account that staged them, and the next account on the
   device or browser never sees or sends them.
 
@@ -615,11 +616,29 @@ later.
   wiki copy: `blobs`, keyed by sha256 (content-addressed), and `queue`, keyed by `uploadId`,
   with the fields of section 4 and the API base URL. One origin can point to different servers
   through `config.json` (`backendUrl`), so the runner skips records of another base URL.
-  Sign-out (`stores/signOut.ts`) clears them with the wiki copy, and now also clears the
-  account's records in the offline store (`mkdocseditor` `documents`), which it keeps today.
-  Before that, `signOut` shows the dialog of section 4 when the offline store has unsynced
-  edits or the queue is not empty. Only an explicit sign-out does this; an expired session
-  deletes nothing.
+  Sign-out (`stores/signOut.ts`) clears them with the wiki copy, and now also deletes the
+  account's stored copies in the offline store (the `accountStore` of `sync/localCopies.ts`,
+  `mkdocseditor` `documents`), which it keeps today on purpose; unowned records stay. Before
+  that, `signOut` shows the dialog of section 4 when the offline store has unsynced edits or
+  the queue is not empty. Only an explicit sign-out does this: an expiring session, a `401`,
+  the re-auth prompt (`stores/reauth.ts`) and the app's `onUnauthorized` never clear the queue
+  or the stored copies. Blob keys carry the account (`<account>/<sha256>`), so sign-out clears
+  by prefix.
+- **Open question for Markus: the database.** Markus decided against a separate database. The
+  web session points out a risk of putting the stores into `mkdocseditor-wiki`: the new stores
+  need a version upgrade, and `sync/idb.ts` handles neither `onblocked` nor `onversionchange`.
+  A tab still running the deployed build holds a version 1 connection and never closes it, so
+  the first tab with the new build waits in `blocked` until every old tab is reloaded, and the
+  wiki copy (tree, page texts, search) hangs with it. A database of its own
+  (`mkdocseditor-uploads`, version 1, stores `blobs` + `queue`) avoids the upgrade, and it
+  still meets the decision: scoped per account and cleared by sign-out together with the wiki
+  copy. Either way, `idb.ts` starts closing on `versionchange` and reporting `blocked` now, so
+  later upgrades are safe.
+- **Sign-out dialog on web:** "Sync now" runs the upload queue. Web has no background sync of
+  pages that are not open (a stored copy syncs only while its page is open), so the unsynced
+  pages are listed with their titles as links, "Open to sync", instead of being synced by the
+  dialog. A headless sync of unsynced stored copies (one short-lived session per copy) would
+  cost about 1 day more and is left out of W1a.
   `sync/idb.ts` gets support for several stores per database (today one store, version 1),
   with a version upgrade of `mkdocseditor-wiki`.
 - **Storage:** `navigator.storage.persist()` is called when the first file is staged, so the
