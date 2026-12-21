@@ -22,7 +22,6 @@ import (
 
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/configuration"
 	"github.com/OneOfOne/xxhash"
-	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -44,6 +43,27 @@ var (
 	// ErrNotFound is returned when an item does not exist
 	ErrNotFound = errors.New("item not found")
 )
+
+// ExistsError is the ErrAlreadyExists of a creation: Path, relative to the docs folder, is taken.
+// Reserved is true when no file is there, but a file on its way to the server holds the path or
+// needs it as its folder (docs/offline-resources.md section 9).
+type ExistsError struct {
+	Name     string
+	Path     string
+	Reserved bool
+}
+
+func (e *ExistsError) Error() string {
+	if e.Reserved {
+		return fmt.Sprintf("%v: %s (reserved for a file on its way)", ErrAlreadyExists, e.Name)
+	}
+	return fmt.Sprintf("%v: %s", ErrAlreadyExists, e.Name)
+}
+
+// Unwrap makes errors.Is(err, ErrAlreadyExists) true
+func (e *ExistsError) Unwrap() error {
+	return ErrAlreadyExists
+}
 
 type (
 	Section struct {
@@ -489,7 +509,9 @@ func (tm *TreeManager) ReadDocumentContent(d *Document) (string, error) {
 // that cannot escape its parent folder. Control characters are rejected because names end up
 // in the plain log lines, where a line break would forge a log entry.
 func ValidateName(name string) error {
-	if name == "" || strings.ContainsAny(name, "/\\") || strings.HasPrefix(name, ".") || strings.ContainsFunc(name, unicode.IsControl) {
+	// the line and paragraph separators end a line in some YAML readers (PyYAML) but not in
+	// others (yaml.v3), which would read a page title differently
+	if name == "" || strings.ContainsAny(name, "/\\\u2028\u2029") || strings.HasPrefix(name, ".") || strings.ContainsFunc(name, unicode.IsControl) {
 		return fmt.Errorf("%w: %q", ErrInvalidName, name)
 	}
 	return nil
@@ -520,8 +542,11 @@ func (tm *TreeManager) newChildPath(parentSectionID string, fileName string, fol
 	if err != nil {
 		return "", err
 	}
-	if exists || tm.reserved != nil && tm.reserved(tm.relPath(filePath), folder) {
-		return "", fmt.Errorf("%w: %s", ErrAlreadyExists, fileName)
+	if exists {
+		return "", &ExistsError{Name: fileName, Path: tm.relPath(filePath)}
+	}
+	if tm.reserved != nil && tm.reserved(tm.relPath(filePath), folder) {
+		return "", &ExistsError{Name: fileName, Path: tm.relPath(filePath), Reserved: true}
 	}
 	return filePath, nil
 }
@@ -542,21 +567,6 @@ func (tm *TreeManager) CreateSection(parentSectionID string, sectionName string)
 	return tm.GetSection(tm.GenerateID(sectionPath)), nil
 }
 
-// newDocumentContent is the text of a new document: front matter with the title, so people can
-// change it later. The title is the name as it was typed; the file name stays the fallback
-// when the property is removed. The index of a section takes the title MkDocs shows for it.
-func newDocumentContent(name string, relPath string) string {
-	title := name
-	if strings.EqualFold(name, "index") || strings.EqualFold(name, "README") {
-		title = titleFromPath(relPath)
-	}
-	value, err := yaml.Marshal(title)
-	if err != nil {
-		return ""
-	}
-	return "---\ntitle: " + strings.TrimSpace(string(value)) + "\n---\n\n"
-}
-
 // CreateDocument creates a new document as a child of the given parent section. It starts with
 // front matter that has the title.
 func (tm *TreeManager) CreateDocument(parentSectionID string, documentName string) (*Document, error) {
@@ -575,7 +585,7 @@ func (tm *TreeManager) CreateDocument(parentSectionID string, documentName strin
 		return nil, err
 	}
 	// the front matter is a convenience: if it cannot be written, the document stays empty
-	if _, err = f.WriteString(newDocumentContent(documentName, tm.relPath(documentPath))); err != nil {
+	if _, err = f.WriteString(NewPageText(tm.relPath(documentPath))); err != nil {
 		log.Printf("Unable to write the front matter of the new document %s: %v", documentName, err)
 	}
 	if err = f.Close(); err != nil {

@@ -2642,7 +2642,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          $ref: "#/components/responses/Conflict"
+          $ref: "#/components/responses/Exists"
 
   /section/{sectionId}/:
     parameters:
@@ -2694,7 +2694,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          $ref: "#/components/responses/Conflict"
+          $ref: "#/components/responses/Exists"
     delete:
       summary: "Delete a section"
       description: |
@@ -2746,7 +2746,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          $ref: "#/components/responses/Conflict"
+          $ref: "#/components/responses/Exists"
 
   /document/{documentId}/:
     parameters:
@@ -2797,7 +2797,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          $ref: "#/components/responses/Conflict"
+          $ref: "#/components/responses/Exists"
     delete:
       summary: "Delete a document"
       description: |
@@ -3401,7 +3401,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          $ref: "#/components/responses/Conflict"
+          $ref: "#/components/responses/Exists"
     delete:
       summary: "Delete a resource"
       operationId: deleteResource
@@ -3477,7 +3477,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          $ref: "#/components/responses/Conflict"
+          $ref: "#/components/responses/Exists"
         "413":
           description: "The file is larger than `server.maxUploadBytes` (code `payload-too-large`, `details.maxBytes`)"
           content:
@@ -3507,14 +3507,28 @@ paths:
     post:
       summary: "Register files before sending their bytes"
       description: |
-        Up to 100 items. The server decides each final path under the tree lock (the folder
-        mapped through the redirect table, missing folders created, a taken name replaced by
-        `-2`, `-3`, ...) and reserves it: nothing else can be created there until the file is
-        done, cancelled or expired. The same file (same sha256) at the requested path is `done`
-        at once. Registering again with the same `reservationId` answers the current state and
-        never reserves a second path; `sha256` and `size` may change while nothing was received.
-        Only files (`type: resource`, `mode: create`) can be registered yet; pages, folders and
-        replacing a file answer `400`. Needs the role editor or admin (app tokens: `write`).
+        Up to 100 items: folders, pages and files created offline (docs/offline-resources.md).
+        The server places folders first, then pages, then files, whatever the order of the
+        items: a page or file may lie in a folder of the same call, and a file may name a page
+        of the same call by its uuid. It decides each final path under the tree lock (the
+        folder mapped through the redirect table and through the account's folders it renamed,
+        missing folders created, a taken name replaced by `-2`, `-3`, ...).
+
+        - **Files** are reserved: nothing else can be created at the path until the file is
+          done, cancelled or expired. The same file (same sha256) at the requested path is
+          `done` at once. `sha256` and `size` may change while nothing was received.
+        - **Folders** are created and `done` at once. A folder that is there is the folder
+          (they merge); only a file at the path gives `-2`.
+        - **Pages** are adopted and `done` at once: the server keeps the Automerge state as it
+          is, with the `reservationId` as its uuid and a new `epoch`, writes and commits the
+          file, and answers `epoch` and `heads`. The page's own links are rewritten as server
+          changes after those heads when it landed in another folder than requested, and links
+          to old paths of moved items are repaired.
+
+        Registering again with the same `reservationId` answers the current state (a page: its
+        current path, its epoch and the heads adopted first) and never reserves or creates a
+        second item. Replacing a file (`mode: replace`) answers `400` yet. Needs the role
+        editor or admin (app tokens: `write`).
 
         Every item is answered on its own: an item that cannot be registered is a `rejected`
         result with its `reason`, the other items of the call are registered. `400` is only for
@@ -3546,7 +3560,11 @@ paths:
               schema:
                 $ref: "#/components/schemas/Error"
         "413":
-          $ref: "#/components/responses/PayloadTooLarge"
+          description: "The body is larger than 16 MiB (code `payload-too-large`, `details.maxBytes`): send large pages in calls of their own"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
   /reservations/{reservationId}/:
     parameters:
@@ -4041,7 +4059,11 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          description: "The new path exists (`details.reason: exists`, `details.path`)"
+          description: |
+            The new path is taken (`details.reason: exists`, `details.path`). `details.reserved` is
+            `true` when no item is there but a file registered offline is on its way to the path,
+            or needs it as its folder (docs/offline-resources.md section 9); it is absent when an
+            item is there.
           content:
             application/json:
               schema:
@@ -4682,6 +4704,16 @@ components:
         application/json:
           schema:
             $ref: "#/components/schemas/Error"
+    Exists:
+      description: |
+        The path is taken (`details.reason: exists`, `details.path`, relative to the docs
+        folder). `details.reserved` is `true` when no item is there but a file registered offline
+        is on its way to the path, or needs it as its folder (docs/offline-resources.md section
+        9); it is absent when an item is there.
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
     Revision:
       description: "The change is applied (or changed nothing); the new revision"
       headers:
@@ -4720,7 +4752,7 @@ components:
     ReservationDocument:
       type: object
       required: [ actorId ]
-      description: "A page the client inserted a link to the file into: by the uuid of its Automerge state, or by id and epoch"
+      description: "A page the client inserted a link to the file or page into: by the uuid of its Automerge state (`uuid` of `initial-content`, or the `reservationId` of a page created offline, also one of the same call), or by id and epoch"
       properties:
         uuid:
           type: string
@@ -4739,37 +4771,51 @@ components:
           description: "The link destination the client wrote"
     ReservationItem:
       type: object
-      required: [ reservationId, type, path, sha256, size ]
+      required: [ reservationId, type, path ]
+      description: |
+        A file (`resource`: with `sha256`, `size`, `mimeType`, `mode`, `documents`), a page
+        created offline (`document`: with `documentState`, and `documents` for the pages that
+        link to it) or a folder created offline (`section`: the path only).
       properties:
         reservationId:
           type: string
-          description: "UUID in canonical lowercase form, made by the client; the idempotency key"
+          description: "UUID in canonical lowercase form, made by the client; the idempotency key. For a page it becomes the uuid of its Automerge state"
         type:
           type: string
           enum: [ resource, document, section ]
-          description: "Only `resource` yet"
         path:
           type: string
           description: "The intended path relative to the docs folder"
           example: "garten/bilder/beet-3fa2.jpg"
         sha256:
           type: string
-          description: "Of the bytes as they will be sent, lowercase hex"
+          description: "Files: of the bytes as they will be sent, lowercase hex (required)"
         size:
           type: integer
           format: int64
           minimum: 1
           maximum: 1099511627776
-          description: "Above `server.maxUploadBytes` the item is rejected `too-large`; above 1 TiB the request is malformed (`400`)"
+          description: "Files (required): above `server.maxUploadBytes` the item is rejected `too-large`; above 1 TiB the request is malformed (`400`)"
         mimeType:
           type: string
         mode:
           type: string
           enum: [ create, replace ]
-          description: "Only `create` yet"
+          description: "Files: only `create` yet"
+        documentState:
+          type: string
+          format: byte
+          description: |
+            Pages: base64 of the Automerge `save()` of the page. The server adopts it as it is,
+            after these checks (else `invalid-document`): at most 4 MiB, at most 1 000 000
+            operations, 100 000 changes and 64 actors (counted before loading), at most 512 KiB
+            of text, no missing changes, the root has exactly the key `content` with exactly one
+            value, a Text object, and the text has no `\r`. Every change's actor must be the
+            registering account's or unbound (`foreign-actor`).
         documents:
           type: array
           maxItems: 100
+          description: "Files and pages: the pages the client inserted links to this item into, for the rewrite when the item gets another path. Not for folders"
           items:
             $ref: "#/components/schemas/ReservationDocument"
     ReservationRequest:
@@ -4809,15 +4855,32 @@ components:
           description: "For `registered`: the bytes the server has, to resume. For `rejected` with `changed`: the bytes of the other file"
         resource:
           $ref: "#/components/schemas/Resource"
+        epoch:
+          type: string
+          description: "Pages, `done`: the epoch of the adopted page. The client writes it into its copy before it connects"
+        heads:
+          type: array
+          items:
+            type: string
+          description: "Pages, `done`: the heads the server adopted, those of the bytes of the first registration (also in the answer to a repeated one). The client writes them as its server heads"
         reason:
           type: string
-          enum: [ too-large, quota, invalid-name, blocked, page-deleted, parent-is-file, foreign-actor, foreign-reservation, changed ]
+          enum: [ too-large, quota, invalid-name, blocked, page-deleted, parent-is-file, foreign-actor, foreign-reservation, changed, invalid-document, page-rejected, uuid-exists, internal ]
           description: |
-            Only for `rejected`. `foreign-reservation` (the reservationId belongs to another
-            account) and `changed` (the reservation has bytes of another file, or is done with
-            another file) leave the stored reservation as it was: they are not listed and do not
-            count towards the limits; the client cancels the old reservation or uses a new
-            reservationId. All other rejections are stored and listed until they expire.
+            Only for `rejected`. `quota`: above the account's limits; for pages and folders
+            (`maxPages`) nothing is stored, the client registers again later. `foreign-reservation` (the reservationId belongs to another
+            account) and `changed` (the reservation has bytes of another file, is done with
+            another file, or was registered as another type) leave the stored reservation as it
+            was: they are not listed and do not count towards the limits; the client cancels the
+            old reservation or uses a new reservationId. `invalid-document`: the page's state
+            fails the checks of `documentState`. `page-rejected`: every page a file names was
+            rejected in the same call; it registers again with the page. `uuid-exists`: the
+            page's reservationId is the uuid of a page state the server has or had (a page the
+            same account registered before answers `done` instead). `page-deleted` for a page:
+            it was created and deleted since; no path or id is given, the client keeps its copy
+            and may create it again with a new reservationId. `internal`: the server could not
+            save the page's state or file; nothing stays, register it again. All other
+            rejections of files are stored and listed until they expire.
         message:
           type: string
     ReservationResults:

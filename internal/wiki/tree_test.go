@@ -76,7 +76,7 @@ func TestTreeStructure(t *testing.T) {
 
 func TestValidateName(t *testing.T) {
 	valid := []string{"a", "My Page", "über", "file.png", "a..b"}
-	invalid := []string{"", ".", "..", "../x", "a/b", "a\\b", ".hidden", "x\x00y", "a\nb", "a\rb", "a\tb", "a\x1bb", "a\x7fb", "a\u0085b"}
+	invalid := []string{"", ".", "..", "../x", "a/b", "a\\b", ".hidden", "x\x00y", "a\nb", "a\rb", "a\tb", "a\x1bb", "a\x7fb", "a\u0085b", "a\u2028b", "a\u2029b"}
 	for _, n := range valid {
 		if err := wiki.ValidateName(n); err != nil {
 			t.Errorf("ValidateName(%q) = %v, want nil", n, err)
@@ -242,7 +242,7 @@ func TestCreateDocumentFrontMatter(t *testing.T) {
 		"Waschmaschine Anleitung": "title: Waschmaschine Anleitung",
 		"Rezept: Käse # 1":        `title: 'Rezept: Käse # 1'`,
 		"it's":                    `title: it's`,
-		"true":                    `title: "true"`,
+		"true":                    `title: 'true'`,
 		"index":                   "title: Guide to x",
 	} {
 		doc, err := tm.CreateDocument(section.ID, name)
@@ -285,7 +285,9 @@ func TestCreateRefusesReservedPaths(t *testing.T) {
 	if _, err := tm.CreateDocument(guide, "page"); !errors.Is(err, wiki.ErrAlreadyExists) {
 		t.Errorf("CreateDocument: %v", err)
 	}
-	if _, err := tm.CreateResource(guide, "needed", strings.NewReader("x")); !errors.Is(err, wiki.ErrAlreadyExists) {
+	_, err := tm.CreateResource(guide, "needed", strings.NewReader("x"))
+	var exists *wiki.ExistsError
+	if !errors.As(err, &exists) || !exists.Reserved || exists.Path != "guide/needed" {
 		t.Errorf("CreateResource at a needed folder: %v", err)
 	}
 	if _, err := tm.CreateSection(guide, "needed"); err != nil {
@@ -296,6 +298,11 @@ func TestCreateRefusesReservedPaths(t *testing.T) {
 	}
 	if want := "guide/free.png"; asked[len(asked)-1] != want {
 		t.Errorf("asked %v, want %s last", asked, want)
+	}
+	// a file that is there is not reserved
+	_, err = tm.CreateResource(guide, "free.png", strings.NewReader("x"))
+	if !errors.As(err, &exists) || exists.Reserved || exists.Path != "guide/free.png" {
+		t.Errorf("CreateResource at an existing file: %v", err)
 	}
 }
 

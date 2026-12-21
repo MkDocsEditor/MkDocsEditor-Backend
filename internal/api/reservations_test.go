@@ -142,6 +142,25 @@ func errorReason(t *testing.T, rec *httpRecorder) string {
 	return reason
 }
 
+// existsAnswer checks a 409 exists answer: its details.path, and details.reserved true exactly
+// when reserved
+func existsAnswer(t *testing.T, what string, rec *httpRecorder, wantPath string, reserved bool) {
+	t.Helper()
+	if rec.Code != http.StatusConflict {
+		t.Errorf("%s = %d %s, want 409", what, rec.Code, rec.Body.String())
+		return
+	}
+	var er ErrorResult
+	if err := json.Unmarshal(rec.bytes(), &er); err != nil {
+		t.Fatalf("%s: error answer %q: %v", what, rec.Body.String(), err)
+	}
+	flag, present := er.Details["reserved"]
+	if er.Details["reason"] != collab.MoveReasonExists || er.Details["path"] != wantPath ||
+		reserved && flag != true || !reserved && present {
+		t.Errorf("%s: details %v, want path %s and reserved %v", what, er.Details, wantPath, reserved)
+	}
+}
+
 // The reservations need a login; the MCP upload URL below /uploads/ still works without one
 func TestReservationsNeedLogin(t *testing.T) {
 	e := newSyncEnv(t)
@@ -373,15 +392,16 @@ func TestReservationRejections(t *testing.T) {
 		t.Errorf("one page exists: %+v", res)
 	}
 
-	// a reservation id that is not a canonical UUID, a type that cannot be registered yet
+	// a reservation id that is not a canonical UUID
 	for _, id := range []string{"../../x", "0B6E0000-0000-4000-8000-000000000000", "0b6e00000000400080000000000000000"} {
 		if rec := e.registerRaw("alice", reservations.RegisterRequest{Items: []reservations.Item{fileItem(id, "y.png", small)}}); rec.Code != http.StatusBadRequest {
 			t.Errorf("reservationId %q: %d", id, rec.Code)
 		}
 	}
+	// a page without its state is rejected on its own
 	pageItem := reservations.Item{ReservationID: newReservationID(t), Type: wiki.TypeDocument, Path: "new.md"}
-	if rec := e.registerRaw("alice", reservations.RegisterRequest{Items: []reservations.Item{pageItem}}); rec.Code != http.StatusBadRequest {
-		t.Errorf("page: %d", rec.Code)
+	if res := e.register("alice", pageItem)[0]; res.State != reservations.StateRejected || res.Reason != reservations.ReasonInvalidDocument {
+		t.Errorf("page without a state: %+v", res)
 	}
 	// sizes that no file has
 	for _, size := range []int64{0, -1, reservations.MaxDeclaredSize + 1} {
@@ -461,6 +481,53 @@ func TestReservationQuota(t *testing.T) {
 	}
 }
 
+// Pages and folders have their own limit: rejected ones do not use up the file quota, and one
+// above the limit is answered quota without a stored row
+func TestReservationQuotaPages(t *testing.T) {
+	e := newSyncEnv(t, func(c *configuration.Configuration) {
+		c.Server.Reservations.MaxPending = 2
+		c.Server.Reservations.MaxPages = 4
+	})
+	hidden := newReservationID(t)
+	results := e.register("bob",
+		folderItem(newReservationID(t), "neu"),
+		pageItem(newReservationID(t), "neu/seite.md", newClientPage(t, "dd04", "x\n")),
+		pageItem(hidden, ".versteckt.md", newClientPage(t, "dd04", "x\n")),
+		folderItem(newReservationID(t), ".versteckt"))
+	for i, want := range []string{reservations.StateDone, reservations.StateDone, reservations.StateRejected, reservations.StateRejected} {
+		if results[i].State != want {
+			t.Errorf("item %d: %+v", i, results[i])
+		}
+	}
+	// the files still have their quota
+	for _, name := range []string{"eins.png", "zwei.png"} {
+		if res := e.register("bob", fileItem(newReservationID(t), name, []byte(name)))[0]; res.State != reservations.StateRegistered {
+			t.Errorf("%s after two rejected pages: %+v", name, res)
+		}
+	}
+	// a fifth page or folder is above the limit, and stores nothing
+	page, folder := newReservationID(t), newReservationID(t)
+	results = e.register("bob",
+		pageItem(page, "fuenf.md", newClientPage(t, "dd04", "x\n")),
+		folderItem(folder, "fuenf"))
+	for i, res := range results {
+		if res.State != reservations.StateRejected || res.Reason != reservations.ReasonQuota {
+			t.Errorf("item %d above the limit: %+v", i, res)
+		}
+	}
+	if e.exists("fuenf.md") || e.exists("fuenf") || e.reservation("bob", page) != nil || e.reservation("bob", folder) != nil {
+		t.Error("something stayed of the registrations above the limit")
+	}
+	// a stored one registered again adds no row
+	if res := e.register("bob", pageItem(hidden, ".versteckt.md", newClientPage(t, "dd04", "x\n")))[0]; res.Reason != reservations.ReasonInvalidName {
+		t.Errorf("registered again: %+v", res)
+	}
+	// another account has its own limit
+	if res := e.register("alice", folderItem(newReservationID(t), "fuenf"))[0]; res.State != reservations.StateDone {
+		t.Errorf("alice: %+v", res)
+	}
+}
+
 // A reservation blocks every other way to create something at its path
 func TestReservationBlocksCreation(t *testing.T) {
 	e := newSyncEnv(t)
@@ -480,21 +547,34 @@ func TestReservationBlocksCreation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	upload := &httpRecorder{Code: resp.StatusCode}
+	_, _ = upload.Body.ReadFrom(resp.Body)
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusConflict {
-		t.Errorf("POST /resource/ at a reserved path = %d", resp.StatusCode)
+	existsAnswer(t, "POST /resource/ at a reserved path", upload, "guide/new.png", true)
+	existsAnswer(t, "POST /section/ at a reserved path",
+		e.doBody(http.MethodPost, "/section/", "alice", `{"parent":"`+guide+`","name":"new.png"}`), "guide/new.png", true)
+	existsAnswer(t, "POST /document/ at an existing page",
+		e.doBody(http.MethodPost, "/document/", "alice", `{"parent":"`+guide+`","name":"setup"}`), "guide/setup.md", false)
+	// the folder the registration created was deleted
+	e.register("bob", fileItem(newReservationID(t), "guide/seite.md/bild.png", []byte("bytes")))
+	if err := os.Remove(filepath.Join(e.project, "docs", "guide", "seite.md")); err != nil {
+		t.Fatal(err)
 	}
-	if rec := e.doBody(http.MethodPost, "/section/", "alice", `{"parent":"`+guide+`","name":"new.png"}`); rec.Code != http.StatusConflict {
-		t.Errorf("POST /section/ at a reserved path = %d", rec.Code)
-	}
+	e.tm.CreateItemTree()
+	existsAnswer(t, "POST /document/ where a pending file needs its folder",
+		e.doBody(http.MethodPost, "/document/", "alice", `{"parent":"`+guide+`","name":"seite"}`), "guide/seite.md", true)
+	existsAnswer(t, "POST /section/ at an existing file",
+		e.doBody(http.MethodPost, "/section/", "alice", `{"parent":"`+guide+`","name":"image.png"}`), "guide/image.png", false)
+	existsAnswer(t, "rename onto a reserved path",
+		e.doBody(http.MethodPut, "/resource/"+e.docID("guide/image.png")+"/", "alice", `{"name":"new.png"}`), "guide/new.png", true)
+	existsAnswer(t, "move onto an existing file",
+		e.doBody(http.MethodPost, "/move/", "alice", `{"type":"resource","id":"`+e.docID("guide/image.png")+`","parent":"`+wiki.RootSectionID+`","name":"index.md"}`), "index.md", false)
 	s := e.mcpSession(e.appToken("alice", "claude", auth.ScopeWrite))
 	if out, failed := callTool(t, s, "upload_resource", map[string]any{"path": "guide/new.png", "text": "x"}); !failed {
 		t.Errorf("MCP upload at a reserved path: %s", out)
 	}
 	rec := e.doBody(http.MethodPost, "/move/", "alice", `{"type":"resource","id":"`+e.docID("guide/image.png")+`","name":"new.png"}`)
-	if rec.Code != http.StatusConflict || errorReason(t, rec) != collab.MoveReasonExists {
-		t.Errorf("move onto a reserved path = %d %s", rec.Code, rec.Body.String())
-	}
+	existsAnswer(t, "move onto a reserved path", rec, "guide/new.png", true)
 
 	// cancelled by an admin: the path is free again
 	if rec = e.doBody(http.MethodDelete, "/reservations/"+id+"/", "alice", ""); rec.Code != http.StatusNoContent {
@@ -528,9 +608,8 @@ func TestReservationBlocksCreation(t *testing.T) {
 	}
 	e.tm.CreateItemTree()
 	move := func(body string) *httpRecorder { return e.doBody(http.MethodPost, "/move/", "alice", body) }
-	if rec = move(`{"type":"resource","id":"` + e.docID("guide/image.png") + `","parent":"` + wiki.RootSectionID + `","name":"neu"}`); rec.Code != http.StatusConflict {
-		t.Errorf("a file onto a needed folder = %d %s", rec.Code, rec.Body.String())
-	}
+	existsAnswer(t, "a file onto a needed folder",
+		move(`{"type":"resource","id":"`+e.docID("guide/image.png")+`","parent":"`+wiki.RootSectionID+`","name":"neu"}`), "neu", true)
 	if rec = move(`{"type":"section","id":"` + guide + `","parent":"` + wiki.RootSectionID + `","name":"neu"}`); rec.Code != http.StatusConflict ||
 		errorReason(t, rec) != collab.MoveReasonExists || !strings.Contains(rec.Body.String(), "neu/image.png") {
 		t.Errorf("a folder whose image lands on the reserved path = %d %s", rec.Code, rec.Body.String())

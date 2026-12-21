@@ -12,6 +12,7 @@ import (
 
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/auth"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/reservations"
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
 	"github.com/labstack/echo/v5"
 )
 
@@ -23,8 +24,9 @@ const (
 	CodeHashMismatch = "hash-mismatch"
 	// headerReservationReceived tells how many bytes of a registered file the server has
 	headerReservationReceived = "Reservation-Received"
-	// maxRegistrationBodyBytes limits the body of POST /reservations/
-	maxRegistrationBodyBytes = 8 << 20
+	// maxRegistrationBodyBytes limits the body of POST /reservations/: room for a few pages
+	// with the largest state (4 MiB each, a third more in base64) and many files
+	maxRegistrationBodyBytes = 16 << 20
 )
 
 type (
@@ -181,9 +183,23 @@ func (rs *RestService) postReservations(c *echo.Context) error {
 	if err := c.Bind(&body); err != nil {
 		return rs.ReturnError(c, err)
 	}
-	results, err := rs.reservations.Register(UserFromContext(c).ID, &body)
+	user := UserFromContext(c)
+	results, err := rs.reservations.Register(user.ID, &body)
 	if err != nil {
 		return rs.reservationError(c, err)
+	}
+	for _, r := range results {
+		if !r.Created && !r.Recovered {
+			continue
+		}
+		abs := filepath.Join(rs.treeManager.RootPath(), filepath.FromSlash(r.Path))
+		if r.Type == wiki.TypeDocument && r.State == reservations.StateDone {
+			// git does not track empty folders: only pages are committed
+			rs.commitTreeWithBody(user, "Create %s", uploadCommitBody(r.RequestedPath, r.Path), abs)
+		}
+		if r.Created {
+			rs.itemCreatedBy(user.ID, r.Type, abs)
+		}
 	}
 	return c.JSONPretty(http.StatusOK, &ReservationsResponse{Results: results}, jsonIndent)
 }

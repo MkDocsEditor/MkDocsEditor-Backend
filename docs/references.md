@@ -331,7 +331,7 @@ problem:
 | the new path is not blacklisted and not an `extra_css` file | `400` `bad-request`, `details.reason: "blacklisted"` |
 | a section is not moved into itself or a section below it | `400` `bad-request`, `details.reason: "into-itself"` |
 | something changes | `400` `bad-request`, `details.reason: "no-change"` |
-| nothing exists at the new path, and no file is on its way there or below it ([offline-resources.md](offline-resources.md) section 9) | `409` `conflict`, `details.reason: "exists"`, `details.path` |
+| nothing exists at the new path, and no file is on its way there or below it ([offline-resources.md](offline-resources.md) section 9) | `409` `conflict`, `details.reason: "exists"`, `details.path`; `details.reserved: true` when only a file on its way holds the path |
 
 All target sections come from the tree, so a target outside the docs folder cannot be
 named.
@@ -752,7 +752,7 @@ Clients switch on `code` and `details.reason`.
 | 400 | `bad-request` | `reason: "too-many-ids"`, `maxIds` | more ids than `GET /moved/` allows |
 | 403 | `forbidden` | | readers |
 | 404 | `not-found` | `movedTo` (optional, see section 7) | unknown item or target section |
-| 409 | `conflict` | `reason: "exists"`, `path` | the new path exists |
+| 409 | `conflict` | `reason: "exists"`, `path`, `reserved` | the new path exists; `reserved: true` when a file on its way holds it |
 | 500 | `internal` | | the move failed and was undone |
 
 ## 12. What clients must implement

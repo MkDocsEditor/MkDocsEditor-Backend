@@ -30,6 +30,9 @@ server:
   #  maxPendingBytes: 1073741824
   #  # Number of pending files of an account. Default: 500
   #  maxPending: 500
+  #  # Number of pages and folders an account registered offline that the server keeps a record
+  #  # of (created ones for 90 days, rejected ones pendingDays longer). Default: 1000
+  #  maxPages: 1000
   #  # Days without activity after which a registration expires. Default: 30
   #  pendingDays: 30
   # (optional) Prometheus metrics and the sync event log, see docs/metrics.md

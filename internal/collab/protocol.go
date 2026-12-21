@@ -121,9 +121,12 @@ type (
 	}
 
 	InitialContentMessage struct {
-		Type          string      `json:"type"`
-		DocumentID    string      `json:"documentId"`
-		Epoch         string      `json:"epoch"`
+		Type       string `json:"type"`
+		DocumentID string `json:"documentId"`
+		Epoch      string `json:"epoch"`
+		// UUID is the uuid of the document state: clients name the page by it when they
+		// register files, see docs/offline-resources.md section 5
+		UUID          string      `json:"uuid"`
 		DocumentState string      `json:"documentState"`
 		Content       string      `json:"content"`
 		ReadOnly      bool        `json:"readOnly"`

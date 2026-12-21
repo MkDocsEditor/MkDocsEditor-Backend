@@ -211,7 +211,10 @@ endpoints require authentication.
   blame, changes since) are compared as LF too. Clients need no line ending handling.
 - The server creates the document when the file is first opened (actor **server**). The
   object is created once and never replaced. Clients must never create or reassign
-  `content`; they only splice into it (`Automerge.splice` / `updateText`).
+  `content`; they only splice into it (`Automerge.splice` / `updateText`). The one exception
+  is a page a client creates offline: it creates the document and `content` itself, and the
+  server adopts that whole history as a new lineage at the page's registration, with the
+  page's `reservationId` as its uuid ([offline-resources.md](offline-resources.md) section 7).
 - Each server document lineage has an **epoch**, a random id created together with the
   document. It changes only when the server starts a new lineage because its saved state
   is gone. A client must not sync a document of one epoch with a
@@ -276,6 +279,7 @@ left out. `client` is free text for logs.
   "type": "initial-content",
   "documentId": "…",
   "epoch": "b1c2…",
+  "uuid": "4f0e…",
   "documentState": "<base64 of Automerge save()>",
   "content": "# Plain text of the document\n",
   "readOnly": false,
@@ -292,6 +296,10 @@ left out. `client` is free text for logs.
   `documentState` is still sent and may be ignored.
 - `content` is a convenience for showing text before Automerge has loaded. It is equal
   to the text of `documentState`.
+- `uuid` is the internal id of the document state. Clients store it with their copy and name
+  the page by it when they register files ([offline-resources.md](offline-resources.md)
+  section 5). A different `uuid` under the same document id means another document (a path
+  used again after a delete).
 - `readOnly` is true for readers. The client should make its editor read-only.
 
 **`sync-request`**: same format as above.

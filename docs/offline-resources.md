@@ -1,7 +1,7 @@
 # Offline files and pages (design draft)
 
-Status: agreed design. Implemented: B1 (file reservations in the backend) and B2 (rename records
-and the link rewrite worker), section 23; the exact API is in `openapi-description.yaml`. Written by the backend session together with the
+Status: agreed design. Implemented: B1 (file reservations in the backend), B2 (rename records
+and the link rewrite worker) and B3 (pages and folders created offline), section 23; the exact API is in `openapi-description.yaml`. Written by the backend session together with the
 Android and web sessions. Companion design: [pdf.md](pdf.md).
 
 MkDocsEditor must be usable offline: that is why documents are Automerge documents. Text already
@@ -189,8 +189,10 @@ read. A test checks that an unauthenticated `GET /reservations/` answers `401`.
 ### Register: `POST /reservations/`
 
 Up to 100 items per call. Clients send everything in state `staged` in one call: folders first,
-then pages, then files. The server processes them in that order, so a file can name a page of
-the same call by its uuid, and a page or file can lie in a folder of the same call (section 6).
+then pages, then files. The server places them in that order whatever the order of the items,
+so a file can name a page of the same call by its uuid, and a page or file can lie in a folder of
+the same call (section 6). The body is at most 16 MiB: a client sends pages whose states make a
+call larger in calls of their own, with the files that name them.
 A file whose `documents` name only pages that were rejected in the same call is rejected with
 `page-rejected`; it stays staged and registers again with the page.
 
@@ -227,8 +229,8 @@ cannot be equal by chance. A `reservationId` that the reservations table already
 same account is a repeated registration (below); one of another account is `rejected` with
 `foreign-reservation`, and the stored reservation stays as it is. Otherwise a page whose
 `reservationId` exists as a state uuid at all, among the active **or** the deleted states, is
-`rejected` with `uuid-exists`; `ByUUID` sees only active states, so the state store gets a
-lookup over both.
+`rejected` with `uuid-exists`, unless it is an active state adopted for the same account
+(section 7); `ByUUID` sees only active states, so the state store gets a lookup over both.
 
 **Every item is answered on its own.** Clients send all staged items on every reconnect
 (section 10), so one item must never block the others: whatever is wrong with an item is a
@@ -326,10 +328,16 @@ The uploader (or an admin) gives up a file: the reservation and the received byt
   larger file before it copies it into staging.
 - Per account: `server.reservations.maxPendingBytes` (1 GiB of the declared sizes of pending
   files, each counted at most as `maxUploadBytes`) and `server.reservations.maxPending` (500
-  registrations, pending and rejected). Rejected registrations count by number until they are
+  file registrations, pending and rejected). Rejected files count by number until they are
   cancelled or expire, so names cannot be squatted with tiny or failing registrations, but they
   hold no bytes: a rejected 2 GiB video does not block the account's next photo.
 - A page's `documentState` is at most 4 MiB.
+- Pages and folders are created at registration and hold nothing, so they never count towards
+  the file limits. Each one is a row, though: `server.reservations.maxPages` (1000) limits the
+  rows of pages and folders an account has in the table, created, rejected and expired ones,
+  until they leave it (created ones after 90 days, rejected ones `pendingDays` later). One above
+  it is answered `quota` and stores nothing; a repeated registration of a stored one is no new
+  row.
 
 ### Existing routes
 
@@ -415,17 +423,26 @@ Creating a page goes local-first on both clients, online too ("New page…" no l
 
 1. decides the final path (section 6; a taken name gets `-2`, section 12) and checks the
    `reservationId` (section 5);
-2. checks the state. The 4 MiB limit of section 5 is on the compressed bytes and does not bound
-   what loading costs, so after loading: the text is at most `maxContentRequestBytes` (4 MiB, the
-   content API's limit), the history has at most 100 000 changes, every change's dependencies
+2. checks the state. The 4 MiB limit of section 5 is on the saved bytes, whose columns are
+   run-length encoded and deflated: a few kilobytes can hold millions of operations (insert
+   20 million characters, then delete them), and loading costs about 2 µs and 1 KiB of memory
+   per operation. So **before loading** the server scans the chunks of the format
+   (`collab/docscan.go`): it reads the chunk headers, inflates deflated columns and compressed
+   changes up to 16 MiB in total, and sums the run lengths of every column. A state with more
+   than **1 000 000 operations**, 100 000 changes or 64 actors is rejected without loading it.
+   At most two states are loaded at the same time. After loading: the text is at most
+   **512 KiB** (a million operations leave room for its history), every change's dependencies
    are present (no missing changes), the root has exactly the key `content` with exactly one
-   value, a Text object (no conflicting puts), and the text has no `\r`. Every change's actor is
-   bound to the registering account or unbound (unbound actors are bound now; one bound to
-   someone else rejects the page with `foreign-actor`). Anything else is `invalid-document`;
+   value, a Text object (no conflicting puts), the text has no `\r`, and the changes have at
+   most 64 distinct actors. Every change's actor is bound to the registering account or unbound
+   (unbound actors are bound now; one bound to someone else rejects the page with
+   `foreign-actor`). Anything else is `invalid-document`;
 3. adopts the bytes **as they are**, as a new document state with `uuid = reservationId` and a
    new `epoch`, so the server's heads equal the heads of the bytes sent. Order, all under `s.mu`
-   (then `fsLock`, section 21): save the state first (`DiskBaseHeads` = those heads), then write
-   the file with exactly the text at those heads. A concurrent open of the path then finds the
+   (then `fsLock`, section 21): save the state first (`DiskBaseHeads` = those heads, and the
+   account and the adopted heads in `adoptedBy` and `adoptedHeads`), then write the file with
+   exactly the text at those heads. `s.mu` is released after the pages of a call, before its
+   files are placed and hashed. A concurrent open of the path then finds the
    indexed state: it neither starts another lineage (`openSession` makes a fresh uuid and epoch
    when no state is indexed) nor sees a `:disk` change, and `RestoreDeleted` does not bring back
    a deleted state of an older page at that path, since the path has an active state;
@@ -438,8 +455,29 @@ Creating a page goes local-first on both clients, online too ("New page…" no l
    change arrives through normal sync).
 
 A repeated registration with the same `reservationId` answers as in section 5 (current path and
-id, the heads adopted first). A uuid that exists otherwise is `rejected` with `uuid-exists`
-(section 5).
+id, the heads adopted first). It is answered from the state too: an active state with that uuid
+adopted for the same account (`adoptedBy`) answers `done` with its path, epoch and adopted
+heads, also when the registration row was never stored (a disk error or a crash after the
+state was saved). A file missing after such a crash is written again from the state, but only
+while the state is still the adopted one (its heads and the disk base are the adopted heads)
+and its folder is there: otherwise the file was deleted outside the server (`git pull`) while
+the page was not loaded, and the answer is `page-deleted`. A uuid
+that exists otherwise is `rejected` with `uuid-exists` (section 5). If the page was created and
+**deleted** since, a repeated registration answers `rejected` with `page-deleted` and no path
+or id: the path may hold another page by now, and re-keying onto its id would rebase the
+client's text into it. The client keeps its copy and offers to create it again (a new
+`reservationId`). A `reservationId` registered for another type of item is `rejected` with
+`changed`. If the server cannot save the state or write the file, it answers `rejected` with
+`internal`, removes what it saved, and the client registers again. If only the registration row
+cannot be stored, the answer is still `done`.
+
+**Implementation.** Steps 5 and the outgoing link rewrite below are one server change after the
+adopted heads (`collab.FinishAdoption`): every link is read from the requested path; a link to
+an item that is there points to it from the final path, a link to an old path of a moved item
+points to where the item is now (the late fix, from the requested path), and links to reserved
+paths and to the requested paths of the page's rename records stay. Broken links stay as
+written. The checks of step 2 need two functions of the C library that automerge-go did not
+expose; `third_party/automerge-go` has wrappers for them (its README).
 
 **After the answer** (a rule for both clients, because a wrong epoch would make the client rebase
 the text and lose the adopted history):
@@ -582,6 +620,13 @@ mutexes are not reentrant). Move validation follows the same rule (`MoveReasonEx
 moved item may land on a reserved path, and no file or page, also none inside a moved folder,
 may take the folder a pending file needs; a folder may be moved there.
 
+**The answer** to such a create, rename or move is `409` with `details.reason: exists`,
+`details.path` (the taken path) and `details.reserved: true`. `reserved` is absent when an item
+is there, so a client tells "a file is on its way here" from "something is here" without asking
+`GET /reservations/`. The tree manager returns a `wiki.ExistsError` (it wraps
+`ErrAlreadyExists`) with `Path` and `Reserved`, which `ReturnError` turns into these details;
+creations answer them now for taken paths too, which had no details before.
+
 **Links to pending files move** like links to files that are there: the move engine's tree lookup
 (`references.TreeLookup.Pending`) treats reserved paths as existing targets. A page that moves
 alone keeps pointing at the pending file (`bilder/x.jpg` becomes `../garten/bilder/x.jpg`), and
@@ -695,9 +740,9 @@ panel (web) until dismissed, and a badge points to them.
 |---|---|---|
 | `forbidden` | the account is a reader now, or the token only has `read`: the whole request answers `403`, it is no per-item result | no |
 | `too-large` | above `server.maxUploadBytes` | with a smaller file |
-| `quota` | above `maxPendingBytes` or `maxPending` | later |
+| `quota` | above `maxPendingBytes` or `maxPending`; for pages and folders above `maxPages`, nothing stored | later |
 | `invalid-name`, `blocked` | section 6 step 5 | with another name |
-| `page-deleted` | every linking page was deleted (section 12) | no |
+| `page-deleted` | every linking page was deleted (section 12); for a page: it was created and deleted since (section 7) | no; a page with a new `reservationId` |
 | `parent-is-file` | at completion (section 6) | with another path |
 | `invalid-document` | a page state that fails the checks of section 7 step 2, or over 4 MiB | no |
 | `page-rejected` | every page a file names was rejected in the same call (section 5) | automatically, with the page |
@@ -705,7 +750,8 @@ panel (web) until dismissed, and a badge points to them.
 | `hash-mismatch` | from `PUT` | automatically, at most 3 times |
 | `foreign-reservation` | the `reservationId` belongs to another account (not stored) | with a new `reservationId` |
 | `changed` | other bytes for a reservation that has received bytes or is done (not stored) | after cancelling it, or with a new `reservationId` |
-| `uuid-exists` | a page whose `reservationId` is the uuid of an existing or deleted state (section 5) | with a new `reservationId` |
+| `uuid-exists` | a page whose `reservationId` is the uuid of an existing or deleted state not adopted for the account (section 7) | with a new `reservationId` |
+| `internal` | the server could not save the page's state or file (nothing stays, not stored) | automatically |
 
 **The server never removes link text.** The uploader's client marks the item and shows the reason
 on the image and in its uploads list, with actions: **Try again**, **Use a smaller version**
@@ -764,6 +810,13 @@ them.
 - **Another account** signed in on the same device or browser sees only a count ("2 files of
   another account are waiting"), never registers or sends them, and can discard them only behind
   a strong warning ("They are not uploaded and will be lost for Anna").
+  Discarding them deletes only the local copies: the device cannot `DELETE` Anna's reservations
+  without her session. The files she registered already stay `registered` on the server until they expire
+  after `pendingDays` (section 17), or until Anna (from another device) or an admin cancels them.
+  Until then they hold their paths: creates, renames and moves there answer `409` with
+  `details.reserved` (section 9), and every client shows the placeholder "Waiting for upload from
+  Anna" (section 11). Her pages and folders are not affected: they are created at registration,
+  so unregistered ones exist only on the device.
 - An expired or revoked session never deletes anything either.
 - **Removing a server** on Android still deletes its data, behind the warning dialog that counts
   unsynced pages and staged items (section 19).
@@ -775,7 +828,7 @@ them.
   released, and it shows as `expired` for 24 hours. Then its links count as broken. The
   uploader's client still has the file and registers again with the same `reservationId`.
 - `done` and `cancelled` registrations leave the list after 24 hours. `rejected` ones stay in the
-  list (and count towards `maxPending`, not the bytes) until the uploader cancels or registers them again, or they
+  list (files count towards `maxPending`, not the bytes; pages and folders towards `maxPages`) until the uploader cancels or registers them again, or they
   expire after `pendingDays` like pending ones (sections 5 and 13). The table keeps
   `reservationId` → final path, id and sha256 for 90 days, so late retries are answered `done`.
 - On start, the server deletes partial files without a registration and resets registrations
@@ -985,7 +1038,8 @@ queue has no tab-only state, so a service worker could drive it later.
   and `wiki` through the `ReservedPaths` hook.
 - **Lock order:** `s.mu` → `fsLock` → `ds.mu` → the reservations mutex. Moves flush documents
   (`ds.mu`) while holding `s.mu` and `fsLock`; the late fix asks the reservations package for
-  reserved paths while holding `ds.mu`. Page registration takes `s.mu` before `LockFS`. Never
+  reserved paths while holding `ds.mu`. Page registration takes `s.mu` before `LockFS` and
+  releases it after the pages of the call, keeping `fsLock` for its files. Never
   take a session lock while holding the reservations mutex: completion records renames and
   triggers the worker asynchronously, and the worker reads rename records first, then takes
   `ds.mu`.
@@ -1005,7 +1059,7 @@ queue has no tab-only state, so a service worker could drive it later.
   rules apply as for every file.
 - **Configuration:** `server.maxUploadBytes` (exists) for all uploads;
   `server.reservations.maxPendingBytes` (1 GiB), `server.reservations.maxPending` (500),
-  `server.reservations.pendingDays` (30).
+  `server.reservations.maxPages` (1000), `server.reservations.pendingDays` (30).
 - **Metrics:** registrations by type and state, bytes received, completions, renames, rejections
   by reason.
 - **Docs:** OpenAPI, [sync-protocol.md](sync-protocol.md) (`reservations-changed`, `uuid` in
@@ -1067,8 +1121,11 @@ A3 and W2, B4 before A1, A4 and W3, B5 last.
   a page in a moved folder (its own links rewritten), `invalid-document` (missing dependencies,
   conflicting `content` puts, too long a text, too many changes), `foreign-actor`; a
   `reservationId` that is not a canonical UUID (`../../x`) answers `400`; a uuid that exists
-  among active or deleted states answers `409`; a repeated registration after the page moved
-  answers its current path; a concurrent open of the path during adoption sees the adopted state
+  among active or deleted states is rejected with `uuid-exists`; a repeated registration after the page moved
+  answers its current path, after it was deleted `page-deleted`; a page whose registration row
+  could not be stored is answered `done` again, but `page-deleted` once its file was deleted
+  outside the server (its folder gone, or the page changed since); a failing state save stores nothing; the
+  operation, change and actor bombs are rejected before loading; a concurrent open of the path during adoption sees the adopted state
   (no new epoch, no `:disk` change); an adopted page's link to the old path of a moved item is
   repaired at adoption;
 - folders: two offline `garten/neu/` merge, with Bob's `x.md` in the same folder; two offline

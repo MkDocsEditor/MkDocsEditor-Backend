@@ -46,6 +46,11 @@ type DocumentMeta struct {
 	// Ghosts are the client instances that left recently, by instance id. They are saved because
 	// a document unloads when its last connection leaves.
 	Ghosts map[string]InstanceGhost `json:"ghosts,omitempty"`
+	// AdoptedBy and AdoptedHeads are set for a page created offline: the account that registered
+	// it and the heads of the document the server adopted. A repeated registration of the page
+	// by that account is answered from them, see docs/offline-resources.md section 7.
+	AdoptedBy    string   `json:"adoptedBy,omitempty"`
+	AdoptedHeads []string `json:"adoptedHeads,omitempty"`
 }
 
 // InstanceGhost is where a client instance was when it left
@@ -218,6 +223,42 @@ func (s *StateStore) ByUUID(uuid string) *DocumentMeta {
 	return nil
 }
 
+// UUIDExists reports whether a state with the uuid exists, active or deleted (also a deleted
+// one that a later delete at the same path replaced in the index), or was marked corrupt
+func (s *StateStore) UUIDExists(uuid string) bool {
+	if uuid == "" || strings.ContainsAny(uuid, `*?[]\/.`) {
+		return false
+	}
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	for _, dir := range []string{s.activeDir(), s.deletedDir()} {
+		// the state, its meta, its authorship and corrupt copies all start with the uuid
+		if matches, err := filepath.Glob(filepath.Join(dir, uuid+".*")); err != nil {
+			log.Printf("Unable to look for the state %s: %v", uuid, err)
+		} else if len(matches) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// Discard removes the state of a page the server adopted a moment ago and whose state or file
+// could not be written. It is the only case in which state files are deleted: the client still
+// has the page and registers it again.
+func (s *StateStore) Discard(meta *DocumentMeta) error {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if current, ok := s.index[meta.Path]; ok && current.UUID == meta.UUID {
+		delete(s.index, meta.Path)
+	}
+	for _, f := range []func(string, string) string{s.docFile, s.metaFile, s.authorshipFile} {
+		if err := os.Remove(f(s.activeDir(), meta.UUID)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
 // RestoreDeleted moves the state of a deleted document with the given path back.
 // It returns false if there is none.
 func (s *StateStore) RestoreDeleted(relPath string) (bool, error) {
@@ -339,6 +380,7 @@ func (s *StateStore) MarkCorrupt(meta *DocumentMeta) error {
 func copyMeta(m *DocumentMeta) *DocumentMeta {
 	c := *m
 	c.DiskBaseHeads = append([]string(nil), m.DiskBaseHeads...)
+	c.AdoptedHeads = append([]string(nil), m.AdoptedHeads...)
 	c.LastPositions = maps.Clone(m.LastPositions)
 	c.Ghosts = maps.Clone(m.Ghosts)
 	return &c

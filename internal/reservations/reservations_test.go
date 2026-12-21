@@ -71,6 +71,23 @@ func (f *fakeCollab) ResolveRedirect(string, string) (*references.ItemRef, colla
 	return nil, collab.RedirectEntry{}, false
 }
 
+func (f *fakeCollab) LockSync() func()           { return func() {} }
+func (f *fakeCollab) UUIDExists(string) bool     { return false }
+func (f *fakeCollab) PageBusyLocked(string) bool { return false }
+func (f *fakeCollab) StateByUUID(uuid string) (string, string, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p, ok := f.pages[uuid]
+	return p, "", ok
+}
+func (f *fakeCollab) AdoptLocked(*collab.ClientDocument, string, string, string) (string, error) {
+	return "", errors.New("the fake adopts no pages")
+}
+func (f *fakeCollab) RecoverAdoptionLocked(string, string) (*collab.Adoption, bool, error) {
+	return nil, false, nil
+}
+func (f *fakeCollab) FinishAdoption(string, string) {}
+
 func (f *fakeCollab) ReservationsChanged() {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -423,25 +440,6 @@ func partPath(t *testing.T, m *Manager, id string) string {
 	return p
 }
 
-func TestWithin(t *testing.T) {
-	root := filepath.Join(t.TempDir(), "docs")
-	for _, rel := range []string{"a.png", "Garten/beet.png", ".", "", "a/../b.png", "x..y.png"} {
-		p, err := within(root, filepath.FromSlash(rel))
-		if err != nil {
-			t.Errorf("%q: %v", rel, err)
-			continue
-		}
-		if want := filepath.Join(root, filepath.FromSlash(rel)); p != want {
-			t.Errorf("%q: %s, want %s", rel, p, want)
-		}
-	}
-	for _, rel := range []string{"..", "../x.png", "a/../../x.png", "../docs-other/x.png"} {
-		if p, err := within(root, filepath.FromSlash(rel)); err == nil {
-			t.Errorf("%q: %s, want an error", rel, p)
-		}
-	}
-}
-
 // Rename records: one per page and actor of a renamed registration, mapped by folder moves,
 // kept across restarts, active while the file is pending and 30 days after it is done
 func TestRenameRecords(t *testing.T) {
@@ -605,5 +603,28 @@ func TestRenameRecordsAtCompletion(t *testing.T) {
 	e.m.cleanup()
 	if len(e.m.renames) != 0 {
 		t.Errorf("left after the cleanup: %+v", e.m.renames)
+	}
+}
+
+// A page whose registration row cannot be stored is answered done all the same: the page was
+// adopted, and a repeated registration finds it by its state
+func TestStoreAdoptedFails(t *testing.T) {
+	e := newTestEnv(t)
+	id := "6f1c1d5e-3b1a-4c49-9a43-2d1f6b0e7a11"
+	e.sync.pages = map[string]string{id: "neu.md"}
+	if _, err := e.m.db.Exec(`DROP TABLE reservations`); err != nil {
+		t.Fatal(err)
+	}
+	r := &Reservation{ReservationID: id, AccountID: "bob", Type: wiki.TypeDocument, RequestedPath: "neu.md", Path: "neu.md",
+		State: StateDone, Epoch: "e1", Heads: []string{"h1"}, CreatedAt: e.clock, UpdatedAt: e.clock}
+	res := e.m.storeAdopted(r, nil)
+	if res.State != StateDone || res.Path != "neu.md" || res.Epoch != "e1" || !slices.Equal(res.Heads, []string{"h1"}) {
+		t.Errorf("answer %+v", res)
+	}
+	e.m.mu.Lock()
+	stored := e.m.items[id]
+	e.m.mu.Unlock()
+	if stored != nil {
+		t.Error("the reservation is kept in memory without its row")
 	}
 }

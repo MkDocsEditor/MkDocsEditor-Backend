@@ -69,6 +69,37 @@ func (m *Map) Get(key string) (*Value, error) {
 	return newValueInMap(item, m, key), nil
 }
 
+// GetAll retrieves all values of a key, the conflicting values of concurrent puts included.
+// Added to this copy of automerge-go (see README.md).
+func (m *Map) GetAll(key string) ([]*Value, error) {
+	if m.doc == nil {
+		return nil, fmt.Errorf("automerge.Map: tried to read detached map")
+	}
+	if m.path != nil {
+		v, err := m.path.Get()
+		if err != nil {
+			return nil, err
+		}
+		if v.Kind() != KindMap {
+			return nil, fmt.Errorf("automerge.Map: the path is no map")
+		}
+		return v.Map().GetAll(key)
+	}
+
+	cKey, free := toByteSpanStr(key)
+	defer free()
+	cDoc, cObj, unlock := m.lock()
+	defer unlock()
+
+	items, err := wrap(C.AMmapGetAll(cDoc, cObj, cKey, nil)).items()
+	if err != nil {
+		return nil, err
+	}
+	return mapItems(items, func(i *item) *Value {
+		return newValueInMap(i, m, key)
+	}), nil
+}
+
 // Len returns the number of keys set in the map, or 0 on error
 func (m *Map) Len() int {
 	if m.doc == nil {

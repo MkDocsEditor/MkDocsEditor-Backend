@@ -209,6 +209,29 @@ func (d *Doc) Changes(since ...ChangeHash) ([]*Change, error) {
 	}), nil
 }
 
+// MissingDeps returns the hashes of changes the document lacks: the dependencies of changes
+// it holds back because their dependencies are missing, and those of the given heads it does
+// not have. Added to this copy of automerge-go (see README.md).
+func (d *Doc) MissingDeps(heads ...ChangeHash) ([]ChangeHash, error) {
+	cDoc, unlock := d.lock()
+	defer unlock()
+
+	items, err := itemsFromChangeHashes(heads)
+	if err != nil {
+		return nil, err
+	}
+	cHeads, free := createItems(items)
+	defer free()
+
+	items, err = wrap(C.AMgetMissingDeps(cDoc, cHeads)).items()
+	if err != nil {
+		return nil, err
+	}
+	return mapItems(items, func(i *item) ChangeHash {
+		return i.changeHash()
+	}), nil
+}
+
 // Apply the given change(s) to the document
 func (d *Doc) Apply(chs ...*Change) error {
 	if len(chs) == 0 {
