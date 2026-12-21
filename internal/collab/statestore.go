@@ -416,8 +416,11 @@ func (s *StateStore) writeMeta(dir string, meta *DocumentMeta) error {
 		return err
 	}
 	// a compaction whose meta could not be renamed left it (CommitCompaction): the next start
-	// must not put that older meta back
-	if err = os.Remove(name + stateNextSuffix); err != nil && !errors.Is(err, fs.ErrNotExist) {
+	// must not put that older meta back. Compactions only run on uuids that may name an archive.
+	if !archivePart.MatchString(meta.UUID) {
+		return nil
+	}
+	if err = os.Remove(filepath.Join(dir, meta.UUID+stateMetaSuffix+stateNextSuffix)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		log.Printf("Unable to remove the leftover %s: %v", name+stateNextSuffix, err)
 	}
 	return nil
