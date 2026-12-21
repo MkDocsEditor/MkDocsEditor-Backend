@@ -255,8 +255,10 @@ func (s *StateStore) CommitCompaction(meta *DocumentMeta, state []byte, generati
 	}
 	// from here on the new epoch is committed: a crash is finished by recoverCompactions
 	if err = renameFile(doc+stateNextSuffix, doc); err != nil {
-		// nothing committed: the next start must not finish it over later edits
-		for _, f := range []string{doc + stateNextSuffix, metaFile + stateNextSuffix} {
+		// nothing committed: the next start must not finish it over later edits. The meta is
+		// the commit marker, so it goes first: if removing the state fails, the next start
+		// drops the state alone
+		for _, f := range []string{metaFile + stateNextSuffix, doc + stateNextSuffix} {
 			if rerr := os.Remove(f); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
 				log.Printf("Unable to remove %s of the compaction of %s that did not commit: %v", f, meta.Path, rerr)
 			}
@@ -267,7 +269,7 @@ func (s *StateStore) CommitCompaction(meta *DocumentMeta, state []byte, generati
 	if err = renameFile(metaFile+stateNextSuffix, metaFile); err != nil {
 		// the new state is in place, so its meta must be too: the index follows it either
 		// way, and the next write of the meta removes the .next file (writeMeta)
-		if werr := wiki.WriteFileDurable(metaFile, bytes.NewReader(data)); werr != nil {
+		if werr := writeFileDurable(metaFile, bytes.NewReader(data)); werr != nil {
 			incomplete = fmt.Errorf("%w: %v; %v", errCommitIncomplete, err, werr)
 		} else if rerr := os.Remove(metaFile + stateNextSuffix); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
 			log.Printf("Unable to remove the new meta of the compaction of %s: %v", meta.Path, rerr)
@@ -288,8 +290,11 @@ func (s *StateStore) CommitCompaction(meta *DocumentMeta, state []byte, generati
 	return incomplete
 }
 
-// renameFile is os.Rename, replaced by tests to make a step of the commit fail
-var renameFile = os.Rename
+// renameFile and writeFileDurable are replaced by tests to make a step of the commit fail
+var (
+	renameFile       = os.Rename
+	writeFileDurable = wiki.WriteFileDurable
+)
 
 // recoverCompactions finishes the compactions whose new state was complete when the server
 // stopped (a .json.next exists), and drops those that had not committed (only a .automerge.next)

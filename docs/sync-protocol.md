@@ -493,7 +493,7 @@ reconnect after 15 seconds without a message from the server.
 | 4001 | not authenticated (missing or invalid credentials or ticket, `hello` timeout) | log in again, get a new ticket |
 | 4003 | forbidden (actor id of another user, foreign changes) | generate a new actor id only if the server refused the binding; report the bug |
 | 1009 | sync message too large (`too-large`, see "Sync") | do not reconnect automatically: keep the local changes, tell the user |
-| 1013 | too many large sync messages, or another upload against an archived epoch, try again later (`rate-limited`, see "Sync") | reconnect with backoff, at least 10 seconds |
+| 1013 | too many large sync messages, or another upload of the account against the same archived epoch, try again later (`rate-limited`, see "Sync") | reconnect with backoff, at least 10 seconds |
 | 4004 | document not found or deleted | close the editor |
 | 4008 | heartbeat timeout | reconnect |
 | 4009 | document renamed | reconnect to `newDocumentId` |
@@ -1162,9 +1162,10 @@ or after a redirect, [references.md](references.md) section 7), whose archive ex
    change it lacks is bound to the account or unbound, binds the unbound ones, and applies
    the changes.
 4. **Giving up.** Above the limits (also summed over the rounds), after 64 rounds, after
-   60 seconds, when the client's heads are not all there after the merge, or when a change
-   it lacks is by another account's actor, the server drops the archive without saving or
-   binding anything of this upload, logs why, and sends the current epoch's
+   60 seconds, when the client's heads are not all there after the merge, when a change
+   it lacks is by another account's actor, or when the account pauses after a costly upload
+   (see "Locks"), the server drops the archive without saving anything of this upload (and
+   binds no actor of it, except when a binding fails halfway), logs why, and sends the current epoch's
    `initial-content` without `baseHeads`: the client takes the coarse path, as after an
    expiry. Saving part of the upload would make that path apply it twice. A change of
    another account is not refused with `foreign-actor` as in a sync message: an honest
@@ -1268,10 +1269,15 @@ mutex. The archive lock is never taken while holding `s.mu`.
   During `missing` rounds the archive stays loaded and keeps its slot: a slow client can make
   other returning clients wait, for at most the 60 seconds of step 4. These rounds only
   follow a crash that lost acknowledged changes, but any writer can force them with an
-  unknown dependency. So an account has one upload at a time, and after one that needed
-  `missing` rounds or gave up it waits a minute before the next: meanwhile the server
-  answers `error` with code `rate-limited` and closes with 1013 (try again later), and the
-  client reconnects with backoff.
+  unknown dependency. So an account has one upload per page at a time (a second one gets
+  `error` with code `rate-limited` and close code 1013, try again later, and the client
+  reconnects with backoff); uploads to different pages may run together, as when a client
+  returns to many pages that were compacted together. After a costly upload (one that
+  needed `missing` rounds, loaded the archive and gave up, or lost its client in the
+  middle), the account pauses for a minute: the cheap answers (nothing new, an expired
+  archive) still work, but an upload that would load an archive gives up to the coarse
+  path. Actor ids are checked before the archive is loaded, so an invalid upload costs no
+  load.
 - The daily maintenance only try-locks the archive lock of each uuid and skips a busy one
   until the next run.
 

@@ -4,6 +4,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"slices"
@@ -485,6 +487,98 @@ func TestCompactionCommitFailures(t *testing.T) {
 			t.Fatalf("after a restart: epoch %s, want %s", got.Epoch, next.Epoch)
 		}
 	})
+}
+
+// When the meta can neither be renamed nor written in place, the compaction still counts:
+// the index follows the new state, and the next start puts the new meta in place
+func TestCompactionCommitWithoutMeta(t *testing.T) {
+	s, d, stateDir := historyServer(t)
+	growDocument(t, s, d, 200)
+	meta := s.store.Meta("index.md")
+	renameFile = func(from string, to string) error {
+		if strings.HasSuffix(from, stateMetaSuffix+stateNextSuffix) {
+			return errors.New("rename fails")
+		}
+		return os.Rename(from, to)
+	}
+	writeFileDurable = func(string, io.Reader) error { return errors.New("write fails") }
+	t.Cleanup(func() { renameFile, writeFileDurable = os.Rename, wiki.WriteFileDurable })
+	s.compact(meta.UUID)
+	next := s.store.Meta("index.md")
+	if next.Epoch == meta.Epoch || s.store.ArchiveMetaOf(meta.UUID, meta.Epoch) == nil {
+		t.Fatalf("not committed: %+v", next)
+	}
+	if _, err := os.Stat(filepath.Join(stateDir, stateDocumentsDir, meta.UUID+stateMetaSuffix+stateNextSuffix)); err != nil {
+		t.Fatalf("the new meta waits in its .next file: %v", err)
+	}
+	renameFile, writeFileDurable = os.Rename, wiki.WriteFileDurable
+
+	store, err := NewStateStore(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, state, err := store.Load("index.md")
+	if err != nil || got.Epoch != next.Epoch {
+		t.Fatalf("after a restart: %+v (%v)", got, err)
+	}
+	doc, err := automerge.Load(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if text, err := TextAt(doc, mustParseHeads(t, got.DiskBaseHeads)); err != nil || text != "# Home\nline 0\nline 1\n" {
+		t.Fatalf("text at the disk base %q (%v)", text, err)
+	}
+	assertNoNextFiles(t, filepath.Join(stateDir, stateDocumentsDir))
+}
+
+func mustParseHeads(t *testing.T, hexHeads []string) []automerge.ChangeHash {
+	t.Helper()
+	heads, err := parseHeads(hexHeads)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return heads
+}
+
+// A leftover new meta of a compaction goes with the next write of the meta, and with a delete,
+// a discard or a corrupt state, so a restart cannot bring it back
+func TestLeftoverCompactionMetaIsRemoved(t *testing.T) {
+	for name, act := range map[string]func(store *StateStore, meta *DocumentMeta) error{
+		"save":      func(store *StateStore, meta *DocumentMeta) error { return store.Save(meta, []byte("state")) },
+		"save meta": func(store *StateStore, meta *DocumentMeta) error { return store.SaveMeta(meta) },
+		"archive":   func(store *StateStore, meta *DocumentMeta) error { return store.Archive(meta.Path) },
+		"discard":   func(store *StateStore, meta *DocumentMeta) error { return store.Discard(meta) },
+		"corrupt":   func(store *StateStore, meta *DocumentMeta) error { return store.MarkCorrupt(meta) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			store, err := NewStateStore(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			meta := &DocumentMeta{UUID: "u", Path: "page.md", Epoch: "a"}
+			if err = store.Save(meta, []byte("state")); err != nil {
+				t.Fatal(err)
+			}
+			leftover := store.metaFile(store.activeDir(), "u") + stateNextSuffix
+			if err = os.WriteFile(leftover, []byte(`{"uuid":"u","path":"page.md","epoch":"old"}`), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if err = act(store, meta); err != nil {
+				t.Fatal(err)
+			}
+			if _, err = os.Stat(leftover); !errors.Is(err, fs.ErrNotExist) {
+				t.Fatalf("leftover meta still there: %v", err)
+			}
+			store, err = NewStateStore(dir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := store.Meta("page.md"); got != nil && got.Epoch != "a" {
+				t.Fatalf("after a restart: %+v", got)
+			}
+		})
+	}
 }
 
 func assertNoNextFiles(t *testing.T, dir string) {

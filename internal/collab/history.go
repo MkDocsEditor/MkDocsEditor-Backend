@@ -60,15 +60,17 @@ type historyState struct {
 	locks map[string]*sync.Mutex
 
 	uploadsMu sync.Mutex
-	// uploads are the exchanges with clients of archived epochs by account: one at a time,
-	// and a pause after one that cost rounds or gave up
+	// uploads are the exchanges with clients of archived epochs by account: one per page at
+	// a time, and a pause after a costly one
 	uploads map[string]*accountUploads
 }
 
 // accountUploads is the state of the archive exchanges of an account
 type accountUploads struct {
-	active bool
-	until  time.Time
+	// active are the uuids of its running exchanges
+	active map[string]bool
+	// until is the end of the pause after a costly exchange
+	until time.Time
 }
 
 // archiveLoad allows one archived epoch in memory at a time, on top of a slot of loadSlots
@@ -379,12 +381,16 @@ func (s *SyncServer) compactLocked(uuid string) (*DocumentMeta, error) {
 		err = s.store.CommitCompaction(next, newState, generation, snapshot)
 	}
 	s.mu.Unlock()
-	if err != nil && !errors.Is(err, errCommitIncomplete) {
+	if errors.Is(err, errCommitIncomplete) {
+		// committed: the state and the index are the new epoch, only the meta on disk waits
+		// for the next start or the next save
+		log.Printf("Warning: the compaction of %s is committed, but its meta could not be written: %v", meta.Path, err)
+		err = nil
+	}
+	if err != nil {
 		if derr := s.store.DeleteArchive(uuid, meta.Epoch); derr != nil {
 			log.Printf("Unable to delete the archive of the compaction of %s that did not commit: %v", meta.Path, derr)
 		}
-	}
-	if err != nil {
 		return nil, err
 	}
 	log.Printf("Compacted the history of %s: %d operations, now %d (epoch %s, archived %s)", meta.Path, meta.Operations,

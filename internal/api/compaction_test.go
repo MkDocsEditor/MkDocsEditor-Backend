@@ -331,10 +331,16 @@ func TestArchivedEpochChain(t *testing.T) {
 // against an epoch that a compaction then replaced. It returns them and the new epoch.
 func offlineAgainstCompaction(t *testing.T, e *syncEnv, id string) (*testClient, []*automerge.Change, string) {
 	t.Helper()
+	return offlineAgainstCompactionOf(t, e, "index.md", newTestClient(t, e, "bob"))
+}
+
+// offlineAgainstCompactionOf is offlineAgainstCompaction for a page and a client
+func offlineAgainstCompactionOf(t *testing.T, e *syncEnv, rel string, bob *testClient) (*testClient, []*automerge.Change, string) {
+	t.Helper()
+	id := e.docID(rel)
 	alice := newTestClient(t, e, "alice")
 	alice.connect(id)
-	alice.growHistory("index.md", 200)
-	bob := newTestClient(t, e, "bob")
+	alice.growHistory(rel, 200)
 	bob.connect(id)
 	bob.waitFor("the text", func() bool { return bob.textLocked() == "first line\nsecond line\n" })
 	uuid, oldEpoch := bob.uuidOf(), bob.epoch
@@ -389,7 +395,7 @@ func TestArchivedEpochMissingChanges(t *testing.T) {
 }
 
 // A client that never sends what is missing gives up after 64 rounds and takes the coarse path;
-// its account then waits before the next upload
+// during the pause that follows, an upload of the account that needs the archive gives up too
 func TestArchivedEpochGivesUpAfterRounds(t *testing.T) {
 	e := newSyncEnv(t)
 	startCompaction(e, 24*time.Hour, time.Hour)
@@ -412,11 +418,15 @@ func TestArchivedEpochGivesUpAfterRounds(t *testing.T) {
 
 	again := newTestClient(t, e, "bob")
 	again.epoch = bob.oldDocEpoch(t)
-	if err := again.dial(id, archivedFeature); err != nil {
-		t.Fatal(err)
+	bob.mu.Lock()
+	again.doc, again.serverHeads = bob.oldDoc, bob.serverHeads
+	bob.mu.Unlock()
+	again.connect(id, archivedFeature)
+	if again.epoch != newEpoch || again.baseHeads != nil {
+		t.Fatalf("upload in the pause: epoch %s, baseHeads %v", again.epoch, again.baseHeads)
 	}
-	if code := again.waitClosed(); code != collab.CloseTryAgainLater {
-		t.Fatalf("second upload within the pause closed with %d", code)
+	if got := e.serverText("index.md"); strings.Contains(got, "one") {
+		t.Fatalf("upload in the pause merged: %q", got)
 	}
 }
 
@@ -447,5 +457,83 @@ func TestArchivedEpochGivesUpAfterTimeout(t *testing.T) {
 	bob.connect(id, archivedFeature)
 	if bob.epoch != newEpoch || bob.baseHeads != nil {
 		t.Fatalf("epoch %s (want %s), baseHeads %v", bob.epoch, newEpoch, bob.baseHeads)
+	}
+}
+
+// Heads the client names that are not in the archive after the merge give up to the coarse path
+func TestArchivedEpochGivesUpOnMissingClientHeads(t *testing.T) {
+	e := newSyncEnv(t)
+	startCompaction(e, 24*time.Hour, time.Hour)
+	e.writeFile("index.md", "first line\nsecond line\n")
+	id := e.docID("index.md")
+	bob, changes, newEpoch := offlineAgainstCompaction(t, e, id)
+
+	bob.onArchived = func(c *testClient, m map[string]any) {
+		// claims the second change without sending it or anything that depends on it
+		_ = c.ws.WriteJSON(map[string]any{"type": collab.MsgArchivedChanges, "documentId": m["documentId"], "epoch": m["epoch"],
+			"heads": []string{changes[1].Hash().String()}, "changes": ""})
+	}
+	bob.connect(id, archivedFeature)
+	if bob.epoch != newEpoch || bob.baseHeads != nil {
+		t.Fatalf("epoch %s (want %s), baseHeads %v", bob.epoch, newEpoch, bob.baseHeads)
+	}
+}
+
+// A client returning to several compacted pages at once uploads to all of them: the limit is
+// one exchange per page, not per account
+func TestArchivedEpochsOfManyPagesAtOnce(t *testing.T) {
+	e := newSyncEnv(t)
+	startCompaction(e, 24*time.Hour, time.Hour)
+	pages := []string{"index.md", "guide/setup.md"}
+	clients := map[string]*testClient{}
+	for _, rel := range pages {
+		e.writeFile(rel, "first line\nsecond line\n")
+		bob, _, _ := offlineAgainstCompactionOf(t, e, rel, newTestClient(t, e, "bob"))
+		clients[rel] = bob
+	}
+	// the first answer waits, so the exchanges overlap
+	release := make(chan struct{})
+	slow := clients[pages[0]]
+	slow.onArchived = func(c *testClient, m map[string]any) {
+		go func() {
+			<-release
+			c.mu.Lock()
+			defer c.mu.Unlock()
+			c.answerArchivedEpoch(m)
+		}()
+	}
+	if err := slow.dial(e.docID(pages[0]), archivedFeature); err != nil {
+		t.Fatal(err)
+	}
+	slow.waitFor("archived-epoch", func() bool {
+		return slices.ContainsFunc(slow.messages, func(m map[string]any) bool { return m["type"] == collab.MsgArchivedEpoch })
+	})
+	fast := clients[pages[1]]
+	fast.connect(e.docID(pages[1]), archivedFeature)
+
+	// a second exchange for the same page waits
+	twin := newTestClient(t, e, "bob")
+	twin.epoch = slow.epoch
+	slow.mu.Lock()
+	twin.doc = slow.doc
+	slow.mu.Unlock()
+	if err := twin.dial(e.docID(pages[0]), archivedFeature); err != nil {
+		t.Fatal(err)
+	}
+	if code := twin.waitClosed(); code != collab.CloseTryAgainLater {
+		t.Fatalf("second exchange for the same page closed with %d", code)
+	}
+	close(release)
+	slow.waitFor("initial-content", func() bool { return slow.syncState != nil })
+	for _, rel := range pages {
+		c := clients[rel]
+		c.mu.Lock()
+		base, errs := c.baseHeads, slices.Clone(c.errors)
+		c.mu.Unlock()
+		if base == nil || slices.Contains(errs, "rate-limited") {
+			t.Fatalf("%s: baseHeads %v, errors %v", rel, base, errs)
+		}
+		want := "one\nfirst line\nsecond line\ntwo\n"
+		eventually(t, "the file "+rel, func() bool { return e.readFile(rel) == want })
 	}
 }

@@ -340,6 +340,7 @@ func (s *StateStore) Discard(meta *DocumentMeta) error {
 		delete(s.index, meta.Path)
 	}
 	s.bumpLocked(meta.UUID)
+	s.removeLeftoverMetaLocked(meta.UUID, s.activeDir())
 	for _, f := range []func(string, string) string{s.docFile, s.metaFile, s.authorshipFile} {
 		if err := os.Remove(f(s.activeDir(), meta.UUID)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
@@ -416,14 +417,22 @@ func (s *StateStore) writeMeta(dir string, meta *DocumentMeta) error {
 		return err
 	}
 	// a compaction whose meta could not be renamed left it (CommitCompaction): the next start
-	// must not put that older meta back. Compactions only run on uuids that may name an archive.
-	if !archivePart.MatchString(meta.UUID) {
-		return nil
-	}
-	if err = os.Remove(filepath.Join(dir, meta.UUID+stateMetaSuffix+stateNextSuffix)); err != nil && !errors.Is(err, fs.ErrNotExist) {
-		log.Printf("Unable to remove the leftover %s: %v", name+stateNextSuffix, err)
-	}
+	// must not put that older meta back
+	s.removeLeftoverMetaLocked(meta.UUID, dir)
 	return nil
+}
+
+// removeLeftoverMetaLocked removes the new meta a compaction could not rename
+// (<uuid>.json.next), so the next start cannot put it back over a later meta or revive a page
+// that is gone. Compactions only run on uuids that may name an archive. Caller holds s.lock.
+func (s *StateStore) removeLeftoverMetaLocked(uuid string, dir string) {
+	if !archivePart.MatchString(uuid) {
+		return
+	}
+	name := filepath.Join(dir, uuid+stateMetaSuffix+stateNextSuffix)
+	if err := os.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		log.Printf("Unable to remove the leftover %s: %v", name, err)
+	}
 }
 
 // Move updates the path of the document at oldPath, or of every document below it for a folder
@@ -457,6 +466,7 @@ func (s *StateStore) Archive(relPath string) error {
 			continue
 		}
 		s.bumpLocked(meta.UUID)
+		s.removeLeftoverMetaLocked(meta.UUID, s.activeDir())
 		for _, f := range []func(string, string) string{s.docFile, s.metaFile, s.authorshipFile} {
 			if err := os.Rename(f(s.activeDir(), meta.UUID), f(s.deletedDir(), meta.UUID)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				return err
@@ -473,6 +483,7 @@ func (s *StateStore) MarkCorrupt(meta *DocumentMeta) error {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 	s.bumpLocked(meta.UUID)
+	s.removeLeftoverMetaLocked(meta.UUID, s.activeDir())
 	suffix := ".corrupt-" + time.Now().UTC().Format("20060102T150405Z")
 	for _, f := range []func(string, string) string{s.docFile, s.metaFile, s.authorshipFile} {
 		name := f(s.activeDir(), meta.UUID)

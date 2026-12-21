@@ -85,6 +85,10 @@ type archiveUpload struct {
 	doc     *automerge.Doc
 	slots   bool
 	pending map[string]*automerge.Change
+	// loaded is true once the exchange loaded the archive; cooling forbids that, see
+	// beginUpload
+	loaded  bool
+	cooling bool
 }
 
 // release gives the slots back
@@ -120,21 +124,28 @@ func (s *SyncServer) acquireArchiveSlots() bool {
 // close.
 func (c *wsConn) mergeArchived(documentID string, uuid string, epoch string) ([]string, bool) {
 	s := c.server
-	if !s.beginUpload(c.user.ID) {
-		c.sendError(ErrCodeRateLimited, "another upload of changes against an archived epoch runs: try again later")
+	cooling, ok := s.beginUpload(c.user.ID, uuid)
+	if !ok {
+		c.sendError(ErrCodeRateLimited, "another upload of changes against this archived epoch runs: try again later")
 		c.close(CloseTryAgainLater, "upload busy")
 		return nil, false
 	}
-	costly := false
-	defer func() { s.endUpload(c.user.ID, costly) }()
-	heads, ok, rounds := c.exchangeArchived(documentID, uuid, epoch)
-	costly = rounds > 1 || ok && heads == nil && rounds > 0
+	u := &archiveUpload{scan: &docScan{lim: syncMessageLimits()}, pending: map[string]*automerge.Change{}, cooling: cooling}
+	defer u.release()
+	heads, ok, rounds := c.exchangeArchived(u, documentID, uuid, epoch)
+	// costly: it held the archive slot through rounds of missing changes, or loaded the
+	// archive for nothing, or the client dropped out in the middle
+	costly := rounds > 1 || rounds >= 1 && heads == nil && (u.loaded || !ok)
+	s.endUpload(c.user.ID, uuid, costly)
 	return heads, ok
 }
 
-// beginUpload starts the archive exchange of an account; false while another one runs or
-// during the pause after a costly one
-func (s *SyncServer) beginUpload(accountID string) bool {
+// beginUpload starts the archive exchange of an account for a uuid. ok is false while another
+// exchange of the account for the uuid runs; exchanges for other pages may run at the same time,
+// as when a client returns to many pages that were compacted together. cooling is true during
+// the pause after a costly exchange of the account: the cheap answers still work, but an
+// exchange that would load an archive gives up to the coarse path.
+func (s *SyncServer) beginUpload(accountID string, uuid string) (cooling bool, ok bool) {
 	h := &s.history
 	h.uploadsMu.Lock()
 	defer h.uploadsMu.Unlock()
@@ -143,39 +154,37 @@ func (s *SyncServer) beginUpload(accountID string) bool {
 	}
 	u := h.uploads[accountID]
 	if u == nil {
-		u = &accountUploads{}
+		u = &accountUploads{active: map[string]bool{}}
 		h.uploads[accountID] = u
 	}
-	if u.active || time.Now().Before(u.until) {
-		return false
+	if u.active[uuid] {
+		return false, false
 	}
-	u.active = true
-	return true
+	u.active[uuid] = true
+	return time.Now().Before(u.until), true
 }
 
-// endUpload ends the archive exchange of an account, with a pause after a costly one
-func (s *SyncServer) endUpload(accountID string, costly bool) {
+// endUpload ends an archive exchange, with a pause of the account after a costly one
+func (s *SyncServer) endUpload(accountID string, uuid string, costly bool) {
 	h := &s.history
 	h.uploadsMu.Lock()
 	defer h.uploadsMu.Unlock()
 	u := h.uploads[accountID]
-	u.active = false
+	delete(u.active, uuid)
 	if costly {
 		u.until = time.Now().Add(archiveCooldown)
-	} else if time.Now().After(u.until) {
+	} else if len(u.active) == 0 && time.Now().After(u.until) {
 		delete(h.uploads, accountID)
 	}
 }
 
 // exchangeArchived is mergeArchived after the check of the account; it also returns the
 // rounds the exchange took
-func (c *wsConn) exchangeArchived(documentID string, uuid string, epoch string) ([]string, bool, int) {
+func (c *wsConn) exchangeArchived(u *archiveUpload, documentID string, uuid string, epoch string) ([]string, bool, int) {
 	s := c.server
 	lock := s.archiveLock(uuid)
 	lock.Lock()
 	defer lock.Unlock()
-	u := &archiveUpload{scan: &docScan{lim: syncMessageLimits()}, pending: map[string]*automerge.Change{}}
-	defer u.release()
 	u.meta = s.store.ArchiveMetaOf(uuid, epoch)
 	if u.meta == nil {
 		// expired meanwhile
@@ -311,13 +320,21 @@ func (c *wsConn) receiveArchived(u *archiveUpload, msg *ArchivedChangesMessage, 
 		if err != nil {
 			return nil, nil, fmt.Errorf("%w: a change cannot be read", errBadUpload)
 		}
+		// before the archive is loaded, so invalid uploads cost no load
+		if err := ValidateActorID(ch.ActorID()); err != nil {
+			return nil, nil, fmt.Errorf("%w: %v", errBadUpload, err)
+		}
 		changes = append(changes, ch)
 	}
 	if u.doc == nil {
+		if u.cooling {
+			log.Printf("%s: %s uploads against an archived epoch during the pause after a costly upload", c.clientID, c.user.Username)
+			return nil, nil, errGiveUp
+		}
 		if !s.acquireArchiveSlots() {
 			return nil, nil, errors.New("server is shutting down")
 		}
-		u.slots = true
+		u.slots, u.loaded = true, true
 		meta, state, err := s.store.LoadArchive(u.meta.UUID, u.meta.Epoch)
 		if err != nil {
 			return nil, nil, err
@@ -330,9 +347,6 @@ func (c *wsConn) receiveArchived(u *archiveUpload, msg *ArchivedChangesMessage, 
 	for _, ch := range changes {
 		if _, err := u.doc.Change(ch.Hash()); err == nil {
 			continue
-		}
-		if err := ValidateActorID(ch.ActorID()); err != nil {
-			return nil, nil, fmt.Errorf("%w: %v", errBadUpload, err)
 		}
 		u.pending[ch.Hash().String()] = ch
 	}
@@ -367,9 +381,13 @@ func (c *wsConn) receiveArchived(u *archiveUpload, msg *ArchivedChangesMessage, 
 			return nil, nil, errGiveUp
 		}
 	}
-	// the actors last, so a give-up binds nothing. A change of another user's actor is not
-	// refused like in a sync message: an honest client has it when the server lost it in a
-	// crash, and would be refused on every reconnect. It takes the coarse path instead.
+	// the actors last, after every other check, and the owners before any binding, so a
+	// give-up for another account's actor binds nothing. Only a Bind that fails afterwards (an
+	// invalid id, or a race with another binding of the same id) can leave earlier actors of
+	// this upload bound to the account: they are its own client's, so that is harmless. A
+	// change of another user's actor is not refused like in a sync message: an honest client
+	// has it when the server lost it in a crash, and would be refused on every reconnect. It
+	// takes the coarse path instead.
 	actors := map[string]bool{}
 	for _, ch := range u.pending {
 		actors[ch.ActorID()] = true
