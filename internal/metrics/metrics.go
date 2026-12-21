@@ -57,6 +57,7 @@ const (
 	RejectForeignActor   = "foreign-actor"
 	RejectReadOnly       = "read-only"
 	RejectTooLarge       = "too-large"
+	RejectRateLimited    = "rate-limited"
 )
 
 var (

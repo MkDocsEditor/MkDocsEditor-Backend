@@ -359,7 +359,7 @@ clients returns `409 Conflict` unless the request has `?force=true`. The same ap
 a section that contains such a document.
 
 **`error`**: `{"type":"error","code":"…","message":"…"}`. Codes: `bad-request`,
-`unauthorized`, `foreign-actor`, `read-only`, `too-large` (see "Limits" below), `internal`. A fatal error is followed by a
+`unauthorized`, `foreign-actor`, `read-only`, `too-large` and `rate-limited` (see "Limits" below), `internal`. A fatal error is followed by a
 close frame.
 
 ### Sync
@@ -382,20 +382,30 @@ characters and delete them again), and applying it takes as long as loading a do
 many. Per message, summed over its changes: at most 1 000 000 operations, 100 000 changes, 64
 actors (the authors of the changes and the other actors they name) and 16 MiB of deflated
 columns; at most one `have`, whose bloom filter has at most 10 bits per entry and 10 probes and
-exactly the bits its entries need (Automerge writes 10 and 7). Per document, at most 10 000
-changes (1 000 000 operations, 16 MiB) may wait for changes they depend on; a document that is
-loaded drops those that were saved while waiting, and clients send them again. Per user,
-messages above 10 000 operations share a rate of 200 000 operations per second after a burst of
-4 000 000; one that would wait more than 10 seconds is refused.
+exactly the bits its entries need (Automerge writes 10 and 7).
 
-A message above a limit is not applied: the server sends `error` with code `too-large` and
+Changes whose dependencies the server does not have yet wait in the document until they arrive
+(normally only for a moment). They count for the connection that sent them: one connection may
+have at most 1 000 waiting changes (100 000 operations, 4 MiB, summed over the messages that
+brought them); a message that goes above that is applied, then the connection is closed with
+`too-large` and `1009`, and only that one. When the waiting changes of all connections of a
+document reach 10 000 (1 000 000 operations, 16 MiB), the server drops them and starts the sync
+of every editor again; the clients send the changes they still have. A document that is loaded
+drops the changes that were saved while waiting, too.
+
+Per user, messages above 10 000 operations share a rate of 200 000 operations per second after
+a burst of 4 000 000. A message that would wait more than 10 seconds for its share is not
+applied: the server sends `error` with code `rate-limited` and closes with `1013`. That limit is
+temporary: the client reconnects with backoff (at least 10 seconds) and sends the message again.
+
+A message above a per-message limit is not applied: the server sends `error` with code `too-large` and
 closes with `1009` (a malformed bloom filter is `bad-request`, `4400`). Its changes stay in the
 client's copy. The client must not reconnect in a loop: it would send them again. It tells the
 user that the page has changes the server does not take, and keeps them locally (the text can
 be copied out). Normal editing stays far below the limits; a client hits them with one paste
 or offline edit of more than about a million characters (inserted plus deleted, each character
-is an operation), with an offline history of more than 100 000 changes or from more than 64
-actors in one message, or with many such pages at once (the rate). Those changes stay refused
+is an operation), or with an offline history of more than 100 000 changes or from more than 64
+actors in one message. Those changes stay refused
 with `1009`; a client can still save the text by applying it as a text diff to the server's
 `documentState`, as after a new epoch ("Epochs and offline edits"): the diff holds only what
 changed in the end, not every character typed and deleted. A message above 10 000 operations also waits for one of two
@@ -426,6 +436,7 @@ reconnect after 15 seconds without a message from the server.
 | 4001 | not authenticated (missing or invalid credentials or ticket, `hello` timeout) | log in again, get a new ticket |
 | 4003 | forbidden (actor id of another user, foreign changes) | generate a new actor id only if the server refused the binding; report the bug |
 | 1009 | sync message too large (`too-large`, see "Sync") | do not reconnect automatically: keep the local changes, tell the user |
+| 1013 | too many large sync messages, try again later (`rate-limited`, see "Sync") | reconnect with backoff, at least 10 seconds |
 | 4004 | document not found or deleted | close the editor |
 | 4008 | heartbeat timeout | reconnect |
 | 4009 | document renamed | reconnect to `newDocumentId` |

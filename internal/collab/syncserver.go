@@ -767,8 +767,9 @@ type wsConn struct {
 	// viewerpositions.go
 	at       *PresenceIndexes
 	warnedRO bool
-	// shadowQueue counts the changes of a reader that wait in its shadow
-	shadowQueue depQueue
+	// waiting counts the changes of this connection that wait for missing dependencies, in the
+	// document or in the reader's shadow
+	waiting depQueue
 	// instanceID identifies the client instance, see resolveInstanceLocked. deviceName is what
 	// others see as its device, instanceColor is a color that client chose for this instance.
 	instanceID    string
@@ -1197,9 +1198,10 @@ func (c *wsConn) handleSync(m SyncMessage) bool {
 	}
 	if counts.ops > heavySyncMessageOps {
 		if !c.server.heavy.wait(c.user.ID, counts.ops, c.done) {
-			c.rejectSync(metrics.RejectTooLarge, "")
-			c.sendError(ErrCodeTooLarge, "too many large sync messages: send them more slowly")
-			c.close(CloseMessageTooBig, "sync messages too large")
+			// temporary: the client reconnects after a while and sends the message again
+			c.rejectSync(metrics.RejectRateLimited, "")
+			c.sendError(ErrCodeRateLimited, "too many large sync messages: try again later")
+			c.close(CloseTryAgainLater, "too many large sync messages")
 			return false
 		}
 		// taken before the session lock, see loadSlots
@@ -1224,11 +1226,6 @@ func (c *wsConn) handleSync(m SyncMessage) bool {
 	if c.shadow != nil {
 		return c.handleReaderSyncLocked(raw, changes, counts.ops)
 	}
-	if len(changes) > 0 && session.depQueue.full() {
-		c.rejectQueued(session.meta.Path)
-		return false
-	}
-
 	newActors, ok := c.bindChangeActors(changes)
 	if !ok {
 		return false
@@ -1243,14 +1240,19 @@ func (c *wsConn) handleSync(m SyncMessage) bool {
 		return false
 	}
 	metrics.SyncApplyDuration.Observe(time.Since(start).Seconds())
+	tooManyWaiting := false
 	if len(changes) > 0 {
-		session.depQueue.update(session.doc, changes, counts.ops, len(raw))
+		tooManyWaiting = session.countWaitingLocked(c, changes, counts.ops, len(raw))
 	}
 	for _, actor := range newActors {
 		session.announceActorLocked(actor, c.user.ID, nil)
 	}
 	heads := session.doc.Heads()
 	if sameHeads(before, heads) {
+		if tooManyWaiting {
+			c.rejectWaitingLocked()
+			return false
+		}
 		c.syncLocked()
 		return true
 	}
@@ -1270,6 +1272,10 @@ func (c *wsConn) handleSync(m SyncMessage) bool {
 	session.scheduleFlushLocked()
 	session.broadcastSyncLocked()
 	session.renameActorsChangedLocked(changes)
+	if tooManyWaiting {
+		c.rejectWaitingLocked()
+		return false
+	}
 	return true
 }
 
@@ -1277,10 +1283,6 @@ func (c *wsConn) handleSync(m SyncMessage) bool {
 // shadow. It returns false if the connection must close. Caller holds session.mu.
 func (c *wsConn) handleReaderSyncLocked(raw []byte, changes []*automerge.Change, ops int64) bool {
 	hasChanges := len(changes) > 0
-	if hasChanges && c.shadowQueue.full() {
-		c.rejectQueued(c.session.meta.Path)
-		return false
-	}
 	if hasChanges {
 		c.rejectSync(metrics.RejectReadOnly, c.session.meta.Path)
 	}
@@ -1293,23 +1295,26 @@ func (c *wsConn) handleReaderSyncLocked(raw []byte, changes []*automerge.Change,
 		return false
 	}
 	if hasChanges {
-		c.shadowQueue.update(c.shadow, changes, ops, len(raw))
+		c.waiting.add(waitingIn(c.shadow, changes), ops, len(raw))
+		if c.waiting.over(connWaiting) {
+			c.rejectWaitingLocked()
+			return false
+		}
 	}
 	c.syncLocked()
 	return true
 }
 
-// rejectQueued closes a connection that sends changes while too many changes of the document
-// wait for changes they depend on. Caller holds session.mu.
-func (c *wsConn) rejectQueued(path string) {
-	log.Printf("%s: too many changes wait for missing dependencies in %s", c.clientID, path)
-	c.rejectSync(metrics.RejectTooLarge, path)
+// rejectWaitingLocked closes a connection when too many of its changes wait for changes they
+// depend on (in the document, or in the reader's shadow). Only this connection is closed: the
+// changes are its own, not those of others. Caller holds session.mu.
+func (c *wsConn) rejectWaitingLocked() {
+	log.Printf("%s: too many changes wait for missing dependencies in %s", c.clientID, c.session.meta.Path)
+	c.rejectSync(metrics.RejectTooLarge, c.session.meta.Path)
 	c.sendError(ErrCodeTooLarge, "too many changes wait for changes they depend on")
 	c.close(CloseMessageTooBig, "too many waiting changes")
 }
 
-// bindChangeActors checks that every change comes from an actor of this user and returns the
-// actors that were not bound before. It returns false after answering the client.
 func (c *wsConn) bindChangeActors(changes []*automerge.Change) ([]string, bool) {
 	var newActors []string
 	for _, ch := range changes {

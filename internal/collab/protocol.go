@@ -33,6 +33,7 @@ const (
 	ErrCodeReadOnly     = "read-only"
 	ErrCodeInternal     = "internal"
 	ErrCodeTooLarge     = "too-large"
+	ErrCodeRateLimited  = "rate-limited"
 )
 
 // Websocket close codes
@@ -41,6 +42,7 @@ const (
 	CloseGoingAway       = 1001
 	CloseMessageTooBig   = 1009
 	CloseInternalError   = 1011
+	CloseTryAgainLater   = 1013
 	CloseUnauthorized    = 4001
 	CloseForbidden       = 4003
 	CloseNotFound        = 4004

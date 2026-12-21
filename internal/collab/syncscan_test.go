@@ -247,11 +247,9 @@ func TestScanSyncMessageAuthorsAndCompressed(t *testing.T) {
 	}
 }
 
-// Changes that wait for missing dependencies are counted until nothing is missing; a document
-// that is loaded drops them
-func TestDepQueue(t *testing.T) {
-	defer func(n int) { maxQueuedChanges = n }(maxQueuedChanges)
-	maxQueuedChanges = 2
+// waitingDoc returns a server document and three changes of a client to it, in order
+func waitingDoc(t *testing.T) (*automerge.Doc, []*automerge.Change) {
+	t.Helper()
 	server := clientPage(t, "aa01", "x")
 	client, err := server.Fork()
 	if err != nil {
@@ -275,31 +273,146 @@ func TestDepQueue(t *testing.T) {
 		}
 		changes = append(changes, ch)
 	}
+	return server, changes
+}
+
+// Changes that wait for missing dependencies are counted until nothing is missing
+func TestDepQueue(t *testing.T) {
+	server, changes := waitingDoc(t)
 	var q depQueue
 	// the second and third change without the first: both wait
 	for _, ch := range changes[1:] {
-		if err = server.Apply(ch); err != nil {
+		if err := server.Apply(ch); err != nil {
 			t.Fatal(err)
 		}
-		q.update(server, []*automerge.Change{ch}, 1, 100)
+		q.add(waitingIn(server, []*automerge.Change{ch}), 1, 100)
 	}
-	if q.changes != 2 || !q.full() {
+	if q.changes != 2 || !q.over(waitLimits{changes: 2, ops: 10, bytes: 1000}) || q.over(waitLimits{changes: 3, ops: 10, bytes: 1000}) {
 		t.Errorf("waiting: %+v", q)
 	}
-	dropped, err := dropQueued(server)
+	// the first arrives: nothing waits any more
+	if err := server.Apply(changes[0]); err != nil {
+		t.Fatal(err)
+	}
+	q.add(waitingIn(server, changes[:1]), 1, 100)
+	if q != (depQueue{}) {
+		t.Errorf("after the missing change: %+v", q)
+	}
+}
+
+// A loaded document drops the changes that waited; one that cannot be copied keeps them, and
+// stays loaded
+func TestDropWaiting(t *testing.T) {
+	server, changes := waitingDoc(t)
+	if got := dropWaiting("x.md", server); got != server {
+		t.Error("a document without waiting changes is copied")
+	}
+	if err := server.Apply(changes[2]); err != nil {
+		t.Fatal(err)
+	}
+	loaded, err := automerge.Load(server.Save())
 	if err != nil {
 		t.Fatal(err)
 	}
-	if missing, _ := dropped.MissingDeps(); len(missing) != 0 {
-		t.Errorf("a loaded document keeps waiting changes: %v", missing)
+	if missing, _ := loaded.MissingDeps(); len(missing) == 0 {
+		t.Fatal("the saved state lost the waiting change")
 	}
-	// the first arrives: nothing waits any more
-	if err = server.Apply(changes[0]); err != nil {
+	dropped := dropWaiting("x.md", loaded)
+	if missing, _ := dropped.MissingDeps(); len(missing) != 0 {
+		t.Errorf("waiting changes kept: %v", missing)
+	}
+	if text, _ := ContentText(dropped); text != "x" {
+		t.Errorf("text %q", text)
+	}
+
+	defer func(f func(*automerge.Doc) (*automerge.Doc, error)) { forkAtHeads = f }(forkAtHeads)
+	forkAtHeads = func(*automerge.Doc) (*automerge.Doc, error) { return nil, errors.New("no memory") }
+	if got := dropWaiting("x.md", loaded); got != loaded {
+		t.Error("a failed copy replaces the document")
+	}
+}
+
+// The waiting changes are counted per connection and per document: too many of one connection
+// close it, too many of the document are dropped, and every editor syncs again
+func TestCountWaiting(t *testing.T) {
+	defer func(c, d waitLimits) { connWaiting, docWaiting = c, d }(connWaiting, docWaiting)
+	connWaiting = waitLimits{changes: 2, ops: 1000, bytes: 1 << 20}
+	docWaiting = waitLimits{changes: 3, ops: 1000, bytes: 1 << 20}
+	server, changes := waitingDoc(t)
+	ds := &docSession{doc: server, meta: &DocumentMeta{Path: "x.md"}, conns: map[*wsConn]struct{}{}}
+	conn := func() *wsConn {
+		c := &wsConn{session: ds, syncState: automerge.NewSyncState(ds.doc), done: make(chan struct{}), outgoing: make(chan outgoingMessage, 10)}
+		ds.conns[c] = struct{}{}
+		return c
+	}
+	bob, alice := conn(), conn()
+	apply := func(c *wsConn, ch *automerge.Change) bool {
+		t.Helper()
+		if err := ds.doc.Apply(ch); err != nil {
+			t.Fatal(err)
+		}
+		return ds.countWaitingLocked(c, []*automerge.Change{ch}, 1, 10)
+	}
+	if apply(bob, changes[2]) {
+		t.Error("one waiting change closes")
+	}
+	if !apply(bob, changes[1]) {
+		t.Error("two waiting changes of bob do not close him")
+	}
+	if alice.waiting.changes != 0 || ds.waiting.changes != 2 {
+		t.Errorf("counted: alice %+v, document %+v", alice.waiting, ds.waiting)
+	}
+	// a third waiting change, of another connection: the document drops them all
+	other, err := ds.doc.Fork()
+	if err != nil {
 		t.Fatal(err)
 	}
-	q.update(server, changes[:1], 1, 100)
-	if q != (depQueue{}) {
-		t.Errorf("after the missing change: %+v", q)
+	if err = other.SetActorID("cc01"); err != nil {
+		t.Fatal(err)
+	}
+	if err = other.Path(ContentKey).Text().Insert(0, "c"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = other.Commit("one"); err != nil {
+		t.Fatal(err)
+	}
+	if err = other.Path(ContentKey).Text().Insert(0, "c"); err != nil {
+		t.Fatal(err)
+	}
+	hash, err := other.Commit("two")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, err := other.Change(hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before := ds.doc
+	if apply(alice, ch) {
+		t.Error("alice's single waiting change closes her")
+	}
+	if ds.doc == before || ds.waiting != (depQueue{}) {
+		t.Errorf("not dropped: %+v", ds.waiting)
+	}
+	if missing, _ := ds.doc.MissingDeps(); len(missing) != 0 {
+		t.Errorf("waiting changes kept: %v", missing)
+	}
+	for c := range ds.conns {
+		if c.waiting != (depQueue{}) || len(c.outgoing) == 0 {
+			t.Errorf("connection not reset: %+v, %d messages", c.waiting, len(c.outgoing))
+		}
+	}
+	// the first change arrives: bob's changes apply when he sends them again
+	for _, ch := range changes {
+		if apply(bob, ch) {
+			t.Error("changes that do not wait close")
+		}
+	}
+	if text, _ := ContentText(ds.doc); text != "210x" {
+		t.Errorf("text %q", text)
+	}
+	if bob.waiting != (depQueue{}) {
+		t.Errorf("bob still counted: %+v", bob.waiting)
 	}
 }
 
