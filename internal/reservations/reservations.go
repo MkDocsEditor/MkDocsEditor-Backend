@@ -1,0 +1,827 @@
+// Package reservations holds the files that clients register before they send them, so people
+// can add files while offline, see docs/offline-resources.md: the table in reservations.db, the
+// partial files, the decision where an item goes, the chunked upload, the limits and expiry.
+//
+// The package knows the tree (wiki) and reaches the sync server through the Collab interface.
+// Its mutex is the innermost lock of the backend (s.mu, fsLock, ds.mu, then this one): the
+// methods that the tree manager and the sync server call while holding their locks
+// (IsReserved, Blocks, ReservedBelow, Move) take only this mutex.
+package reservations
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"log"
+	"net/url"
+	"os"
+	"path"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/collab"
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/references"
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
+
+	// pure Go SQLite driver, registers "sqlite"
+	_ "modernc.org/sqlite"
+)
+
+// DatabaseFileName is the name of the reservations database in the state directory
+const DatabaseFileName = "reservations.db"
+
+// partsDir is the folder of the partial files in the state directory
+const partsDir = "reservations"
+
+// States of a reservation
+const (
+	StateRegistered = "registered"
+	StateReceiving  = "receiving"
+	StateDone       = "done"
+	StateRejected   = "rejected"
+	StateExpired    = "expired"
+	StateCancelled  = "cancelled"
+)
+
+// Reasons of rejections, see docs/offline-resources.md section 13
+const (
+	ReasonTooLarge     = "too-large"
+	ReasonQuota        = "quota"
+	ReasonInvalidName  = "invalid-name"
+	ReasonBlocked      = "blocked"
+	ReasonPageDeleted  = "page-deleted"
+	ReasonParentIsFile = "parent-is-file"
+	ReasonForeignActor = "foreign-actor"
+	ReasonHashMismatch = "hash-mismatch"
+	// ReasonForeignReservation and ReasonChanged reject an item without changing the stored
+	// reservation: its id belongs to another account, or it has bytes of another file
+	ReasonForeignReservation = "foreign-reservation"
+	ReasonChanged            = "changed"
+)
+
+// Reasons of conflicts (409) of PUT .../content/; rejections at completion use the reasons of
+// rejections (parent-is-file, blocked, invalid-name)
+const (
+	ConflictChanged = "changed"
+	ConflictOffset  = "offset"
+	ConflictSize    = "size"
+	ConflictState   = "state"
+)
+
+const (
+	// MaxItems is the largest number of items of one registration
+	MaxItems = 100
+	// MaxDeclaredSize is the largest size a registration may declare at all (1 TiB); above
+	// maxUploadBytes it is rejected too-large, above this the request is malformed
+	MaxDeclaredSize = 1 << 40
+	// MaxDocuments is the largest number of pages one item may name
+	MaxDocuments = 100
+	// MaxChunkBytes is the largest body of one PUT of file bytes
+	MaxChunkBytes = 8 << 20
+	// maxDeviceLength is the longest device name, in characters
+	maxDeviceLength = 64
+	// maxMimeTypeLength is the longest mime type a client may declare
+	maxMimeTypeLength = 255
+	// maxFreeNameAttempts limits the search for a free name
+	maxFreeNameAttempts = 1000
+
+	// ListWindow is how long finished registrations stay in the list
+	ListWindow = 24 * time.Hour
+	// Retention is how long the table keeps finished registrations, so late retries are
+	// answered
+	Retention = 90 * 24 * time.Hour
+	// cleanupInterval is how often registrations expire and old rows go
+	cleanupInterval = time.Hour
+
+	DefaultMaxUploadBytes  = 64 << 20
+	DefaultMaxPendingBytes = 1 << 30
+	DefaultMaxPending      = 500
+	DefaultPendingDays     = 30
+)
+
+// uuidPattern is the canonical lowercase form of a UUID, as clients write it
+var uuidPattern = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$`)
+
+// sha256Pattern is a SHA-256 in lowercase hex
+var sha256Pattern = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// ValidReservationID reports whether id is a UUID in canonical lowercase form. A reservation id
+// becomes a file name, so it is never used unchecked.
+func ValidReservationID(id string) bool {
+	return uuidPattern.MatchString(id)
+}
+
+// Config are the limits, see docs/offline-resources.md section 5
+type Config struct {
+	MaxUploadBytes  int64
+	MaxPendingBytes int64
+	MaxPending      int
+	PendingDays     int
+}
+
+func (c Config) withDefaults() Config {
+	if c.MaxUploadBytes <= 0 {
+		c.MaxUploadBytes = DefaultMaxUploadBytes
+	}
+	if c.MaxPendingBytes <= 0 {
+		c.MaxPendingBytes = DefaultMaxPendingBytes
+	}
+	if c.MaxPending <= 0 {
+		c.MaxPending = DefaultMaxPending
+	}
+	if c.PendingDays <= 0 {
+		c.PendingDays = DefaultPendingDays
+	}
+	return c
+}
+
+// Collab is what the reservations need of the sync server
+type Collab interface {
+	// BindActor binds an unbound actor id to an account, collab.ErrForeignActor if it is
+	// someone else's
+	BindActor(actorID string, accountID string) error
+	// ActorOwner returns the subject of an actor id, "" if unbound
+	ActorOwner(actorID string) string
+	// DocumentPathByUUID returns the current path of the page with the active state uuid. It
+	// takes neither the lock of the sync server nor fsLock.
+	DocumentPathByUUID(uuid string) (string, bool)
+	// DocumentByID returns the current path and the state uuid of the page with the id and
+	// epoch. It takes the lock of the sync server, so it is never called with fsLock held.
+	DocumentByID(id string, epoch string) (string, string, bool)
+	// ResolveRedirect returns where the item with an old id is now
+	ResolveRedirect(id string, epoch string) (*references.ItemRef, collab.RedirectEntry, bool)
+	// ReservationsChanged sends reservations-changed (debounced)
+	ReservationsChanged()
+}
+
+// DocumentLink names a page that links to a registered file: by the uuid of its state, or by
+// id and epoch, with the actor of the client in it
+type DocumentLink struct {
+	UUID        string `json:"uuid,omitempty"`
+	ID          string `json:"id,omitempty"`
+	Epoch       string `json:"epoch,omitempty"`
+	ActorID     string `json:"actorId"`
+	Path        string `json:"path"`
+	Destination string `json:"destination"`
+	// CurrentPath is where the page was at the registration and PageUUID the uuid of its
+	// state, set by the server
+	CurrentPath string `json:"currentPath,omitempty"`
+	PageUUID    string `json:"pageUuid,omitempty"`
+}
+
+// Reservation is a registered item
+type Reservation struct {
+	ReservationID string
+	AccountID     string
+	Type          string
+	// RequestedPath is the path the client asked for
+	RequestedPath string
+	// Path is the final path, "" when the item was rejected before a path was decided
+	Path      string
+	State     string
+	Reason    string
+	Message   string
+	SHA256    string
+	Size      int64
+	MimeType  string
+	Received  int64
+	Device    string
+	Documents []DocumentLink
+	Renamed   bool
+	CreatedAt time.Time
+	UpdatedAt time.Time
+}
+
+// pending reports whether the reservation is still on its way (it holds its path)
+func (r *Reservation) pending() bool {
+	return r.State == StateRegistered || r.State == StateReceiving
+}
+
+// counts reports whether the reservation counts towards the limits of its account: pending ones
+// by number and size, rejected ones only by number
+func (r *Reservation) counts() bool {
+	return r.pending() || r.State == StateRejected && r.Reason != ReasonQuota
+}
+
+func (r *Reservation) clone() *Reservation {
+	c := *r
+	c.Documents = append([]DocumentLink(nil), r.Documents...)
+	return &c
+}
+
+// ErrorKind says how a request failed
+type ErrorKind int
+
+const (
+	// KindInvalid is a malformed request (400)
+	KindInvalid ErrorKind = iota
+	// KindNotFound is an unknown reservation (404)
+	KindNotFound
+	// KindForbidden is a reservation of another account (403)
+	KindForbidden
+	// KindConflict is a request that does not fit the state of the reservation (409)
+	KindConflict
+	// KindHashMismatch is a file whose bytes do not have the registered sha256 (422)
+	KindHashMismatch
+)
+
+// Error is a failed request
+type Error struct {
+	Kind    ErrorKind
+	Reason  string
+	Message string
+	// Received is the number of bytes the server has, for conflicts of uploads
+	Received int64
+}
+
+func (e *Error) Error() string {
+	return e.Message
+}
+
+func invalid(format string, args ...any) *Error {
+	return &Error{Kind: KindInvalid, Message: fmt.Sprintf(format, args...)}
+}
+
+// Manager is the table of reservations
+type Manager struct {
+	tm   *wiki.TreeManager
+	sync Collab
+	cfg  Config
+	db   *sql.DB
+	dir  string
+	// now is the clock, replaced in tests
+	now func() time.Time
+
+	// mu guards items and reserved, and the writes of the table
+	mu    sync.Mutex
+	items map[string]*Reservation
+	// reserved maps the paths of pending reservations to their ids
+	reserved map[string]string
+
+	// uploads serialises the requests of one reservation
+	uploads keyedMutex
+
+	stop chan struct{}
+	done chan struct{}
+}
+
+// migrations are applied in order; the schema version is PRAGMA user_version.
+// Never change a released migration, only append new ones.
+var migrations = []string{
+	// 1: the registrations
+	`
+CREATE TABLE reservations (
+	reservation_id TEXT PRIMARY KEY,
+	account_id     TEXT NOT NULL,
+	type           TEXT NOT NULL,
+	requested_path TEXT NOT NULL,
+	path           TEXT NOT NULL,
+	state          TEXT NOT NULL,
+	reason         TEXT NOT NULL DEFAULT '',
+	message        TEXT NOT NULL DEFAULT '',
+	sha256         TEXT NOT NULL DEFAULT '',
+	size           INTEGER NOT NULL DEFAULT 0,
+	mime_type      TEXT NOT NULL DEFAULT '',
+	received       INTEGER NOT NULL DEFAULT 0,
+	device         TEXT NOT NULL DEFAULT '',
+	documents      TEXT NOT NULL DEFAULT '[]',
+	renamed        INTEGER NOT NULL DEFAULT 0,
+	created_at     INTEGER NOT NULL,
+	updated_at     INTEGER NOT NULL
+);
+`,
+}
+
+// Open opens (and creates) the reservations of the state directory and cleans up what a crash
+// left behind
+func Open(stateDir string, tm *wiki.TreeManager, sync Collab, cfg Config) (*Manager, error) {
+	return open(stateDir, tm, sync, cfg, time.Now)
+}
+
+func open(stateDir string, tm *wiki.TreeManager, sync Collab, cfg Config, now func() time.Time) (*Manager, error) {
+	dir := filepath.Join(stateDir, partsDir)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return nil, err
+	}
+	dbPath := filepath.Join(stateDir, DatabaseFileName)
+	f, err := os.OpenFile(dbPath, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	_ = f.Close()
+	q := url.Values{}
+	for _, p := range []string{"journal_mode(WAL)", "synchronous(NORMAL)", "busy_timeout(5000)"} {
+		q.Add("_pragma", p)
+	}
+	q.Set("_txlock", "immediate")
+	db, err := sql.Open("sqlite", "file:"+dbPath+"?"+q.Encode())
+	if err != nil {
+		return nil, err
+	}
+	if err = migrate(db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("%s: %w", dbPath, err)
+	}
+	m := &Manager{
+		tm:       tm,
+		sync:     sync,
+		cfg:      cfg.withDefaults(),
+		db:       db,
+		dir:      dir,
+		now:      now,
+		items:    map[string]*Reservation{},
+		reserved: map[string]string{},
+		stop:     make(chan struct{}),
+		done:     make(chan struct{}),
+	}
+	if err = m.load(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("%s: %w", dbPath, err)
+	}
+	m.cleanupParts()
+	go m.worker()
+	return m, nil
+}
+
+func migrate(db *sql.DB) error {
+	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	defer cancel()
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var version int
+	if err = tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return err
+	}
+	if version > len(migrations) {
+		return fmt.Errorf("the database has schema version %d, this backend knows only %d: it was used by a newer version", version, len(migrations))
+	}
+	if version == len(migrations) {
+		return nil
+	}
+	for i := version; i < len(migrations); i++ {
+		if _, err = tx.ExecContext(ctx, migrations[i]); err != nil {
+			return fmt.Errorf("migration %d: %w", i+1, err)
+		}
+	}
+	if _, err = tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version = %d", len(migrations))); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// load reads the table into memory
+func (m *Manager) load() error {
+	rows, err := m.db.Query(`SELECT reservation_id, account_id, type, requested_path, path, state, reason, message,
+		sha256, size, mime_type, received, device, documents, renamed, created_at, updated_at FROM reservations`)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = rows.Close() }()
+	for rows.Next() {
+		r := &Reservation{}
+		var documents string
+		var renamed int
+		var created, updated int64
+		if err = rows.Scan(&r.ReservationID, &r.AccountID, &r.Type, &r.RequestedPath, &r.Path, &r.State, &r.Reason, &r.Message,
+			&r.SHA256, &r.Size, &r.MimeType, &r.Received, &r.Device, &documents, &renamed, &created, &updated); err != nil {
+			return err
+		}
+		if err = json.Unmarshal([]byte(documents), &r.Documents); err != nil {
+			log.Printf("Reservation %s: the pages it names cannot be read: %v", r.ReservationID, err)
+		}
+		r.Renamed = renamed != 0
+		r.CreatedAt, r.UpdatedAt = time.UnixMilli(created).UTC(), time.UnixMilli(updated).UTC()
+		m.items[r.ReservationID] = r
+		if r.pending() {
+			m.reserved[r.Path] = r.ReservationID
+		}
+	}
+	return rows.Err()
+}
+
+// saveLocked writes a reservation into the table and memory. Caller holds mu.
+func (m *Manager) saveLocked(r *Reservation) error {
+	documents, err := json.Marshal(r.Documents)
+	if err != nil {
+		return err
+	}
+	if r.Documents == nil {
+		documents = []byte("[]")
+	}
+	renamed := 0
+	if r.Renamed {
+		renamed = 1
+	}
+	if _, err = m.db.Exec(`INSERT OR REPLACE INTO reservations (reservation_id, account_id, type, requested_path, path, state,
+		reason, message, sha256, size, mime_type, received, device, documents, renamed, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		r.ReservationID, r.AccountID, r.Type, r.RequestedPath, r.Path, r.State, r.Reason, r.Message, r.SHA256, r.Size,
+		r.MimeType, r.Received, r.Device, string(documents), renamed, r.CreatedAt.UnixMilli(), r.UpdatedAt.UnixMilli()); err != nil {
+		return err
+	}
+	if old := m.items[r.ReservationID]; old != nil && old.pending() && m.reserved[old.Path] == r.ReservationID {
+		delete(m.reserved, old.Path)
+	}
+	m.items[r.ReservationID] = r
+	if r.pending() {
+		m.reserved[r.Path] = r.ReservationID
+	}
+	return nil
+}
+
+// deleteLocked removes a reservation from the table and memory. Caller holds mu.
+func (m *Manager) deleteLocked(id string) error {
+	if _, err := m.db.Exec(`DELETE FROM reservations WHERE reservation_id = ?`, id); err != nil {
+		return err
+	}
+	if old := m.items[id]; old != nil && old.pending() && m.reserved[old.Path] == id {
+		delete(m.reserved, old.Path)
+	}
+	delete(m.items, id)
+	return nil
+}
+
+// get returns a copy of a reservation, nil if there is none
+func (m *Manager) get(id string) *Reservation {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if r := m.items[id]; r != nil {
+		return r.clone()
+	}
+	return nil
+}
+
+// partFile is the file of the bytes received so far
+func (m *Manager) partFile(id string) (string, error) {
+	return within(m.dir, id+".part")
+}
+
+// removePart deletes the received bytes of a reservation
+func (m *Manager) removePart(id string) {
+	part, err := m.partFile(id)
+	if err != nil {
+		log.Printf("Unable to delete the partial file of reservation %s: %v", id, err)
+		return
+	}
+	if err := os.Remove(part); err != nil && !errors.Is(err, os.ErrNotExist) {
+		log.Printf("Unable to delete the partial file of reservation %s: %v", id, err)
+	}
+}
+
+// Close stops the cleanup and closes the database
+func (m *Manager) Close() {
+	select {
+	case <-m.stop:
+		return
+	default:
+	}
+	close(m.stop)
+	<-m.done
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.db.Close(); err != nil {
+		log.Printf("Unable to close the reservations database: %v", err)
+	}
+}
+
+// IsReserved reports whether a file is on its way to the path
+func (m *Manager) IsReserved(relPath string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	_, ok := m.reserved[relPath]
+	return ok
+}
+
+// ReservedFor reports whether something new may not be created at the path: nothing at a
+// reserved path, and no file or page where a reserved file needs its folder. A folder there is
+// fine. It is the ReservedPaths hook of the tree manager.
+func (m *Manager) ReservedFor(relPath string, folder bool) bool {
+	if folder {
+		return m.IsReserved(relPath)
+	}
+	return m.Blocks(relPath)
+}
+
+// Blocks reports whether the path is reserved or a reservation lies below it: nothing else may
+// be created or moved there
+func (m *Manager) Blocks(relPath string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.blocksLocked(relPath, "")
+}
+
+// blocksLocked is Blocks, ignoring the reservation except. Caller holds mu.
+func (m *Manager) blocksLocked(relPath string, except string) bool {
+	for p, id := range m.reserved {
+		if id != except && wiki.IsInside(p, relPath) {
+			return true
+		}
+	}
+	return false
+}
+
+// blocks is blocksLocked with mu taken
+func (m *Manager) blocks(relPath string, except string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.blocksLocked(relPath, except)
+}
+
+// reservedBy reports whether another reservation than except is pending for exactly the path
+func (m *Manager) reservedBy(relPath string, except string) bool {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id, ok := m.reserved[relPath]
+	return ok && id != except
+}
+
+// ReservedBelow returns the reserved paths at or below dir, sorted
+func (m *Manager) ReservedBelow(dir string) []string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var out []string
+	for p := range m.reserved {
+		if wiki.IsInside(p, dir) {
+			out = append(out, p)
+		}
+	}
+	sort.Strings(out)
+	return out
+}
+
+// ReservedState returns the state of the pending reservation of the path
+func (m *Manager) ReservedState(relPath string) (string, bool) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	id, ok := m.reserved[relPath]
+	if !ok {
+		return "", false
+	}
+	return m.items[id].State, true
+}
+
+// Move moves the reservations at or below oldRel to newRel, with the move of a folder. Caller
+// holds the lock of the sync server and fsLock.
+func (m *Manager) Move(oldRel string, newRel string) {
+	m.mu.Lock()
+	changed := false
+	for _, r := range m.items {
+		p, ok := wiki.MovePath(r.Path, oldRel, newRel)
+		if !ok || r.Path == "" {
+			continue
+		}
+		moved := r.clone()
+		moved.Path = p
+		if err := m.saveLocked(moved); err != nil {
+			log.Printf("Unable to move reservation %s to %s: %v", r.ReservationID, p, err)
+			continue
+		}
+		changed = changed || moved.pending()
+	}
+	m.mu.Unlock()
+	if changed {
+		m.sync.ReservationsChanged()
+	}
+}
+
+// ID returns the item id of a path
+func (m *Manager) ID(relPath string) string {
+	if relPath == "" {
+		return ""
+	}
+	return m.tm.IDOfRelPath(relPath)
+}
+
+// ExpiresAt returns when a pending reservation expires without activity, the zero time for
+// others
+func (m *Manager) ExpiresAt(r *Reservation) time.Time {
+	if !r.pending() && r.State != StateRejected {
+		return time.Time{}
+	}
+	return r.UpdatedAt.Add(m.pendingFor())
+}
+
+func (m *Manager) pendingFor() time.Duration {
+	return time.Duration(m.cfg.PendingDays) * 24 * time.Hour
+}
+
+// List returns the file registrations that are not finished and those that finished in the
+// last 24 hours, oldest first
+func (m *Manager) List() []*Reservation {
+	now := m.now()
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	out := []*Reservation{}
+	for _, r := range m.items {
+		if r.Type != wiki.TypeResource {
+			continue
+		}
+		if r.pending() || r.State == StateRejected || now.Sub(r.UpdatedAt) < ListWindow {
+			out = append(out, r.clone())
+		}
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].CreatedAt.Equal(out[j].CreatedAt) {
+			return out[i].CreatedAt.Before(out[j].CreatedAt)
+		}
+		return out[i].ReservationID < out[j].ReservationID
+	})
+	return out
+}
+
+// Received returns the number of bytes received of a reservation
+func (m *Manager) Received(id string) (int64, bool) {
+	r := m.get(id)
+	if r == nil {
+		return 0, false
+	}
+	return r.Received, true
+}
+
+// Cancel gives up a file: the reservation and the received bytes are dropped. Only the uploader
+// or an admin may cancel. An unknown or finished reservation is no error.
+func (m *Manager) Cancel(accountID string, admin bool, id string) error {
+	if !ValidReservationID(id) {
+		return invalid("the reservation id must be a UUID in lowercase canonical form")
+	}
+	unlock := m.uploads.lock(id)
+	defer unlock()
+	m.mu.Lock()
+	r := m.items[id]
+	if r == nil || !r.pending() && r.State != StateRejected {
+		m.mu.Unlock()
+		return nil
+	}
+	if r.AccountID != accountID && !admin {
+		m.mu.Unlock()
+		return &Error{Kind: KindForbidden, Message: "only the uploader or an admin may cancel this upload"}
+	}
+	c := r.clone()
+	c.State, c.UpdatedAt = StateCancelled, m.now().UTC()
+	err := m.saveLocked(c)
+	m.mu.Unlock()
+	if err != nil {
+		return err
+	}
+	m.removePart(id)
+	m.sync.ReservationsChanged()
+	return nil
+}
+
+// worker expires registrations and removes old rows
+func (m *Manager) worker() {
+	defer close(m.done)
+	m.cleanup()
+	ticker := time.NewTicker(cleanupInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-m.stop:
+			return
+		case <-ticker.C:
+			m.cleanup()
+		}
+	}
+}
+
+// cleanup expires the registrations without activity for pendingDays and removes the rows that
+// finished longer than the retention ago
+func (m *Manager) cleanup() {
+	now := m.now().UTC()
+	var expired []string
+	m.mu.Lock()
+	for id, r := range m.items {
+		switch {
+		case (r.pending() || r.State == StateRejected) && now.Sub(r.UpdatedAt) >= m.pendingFor():
+			e := r.clone()
+			e.State, e.UpdatedAt = StateExpired, now
+			if err := m.saveLocked(e); err != nil {
+				log.Printf("Unable to expire reservation %s: %v", id, err)
+				continue
+			}
+			expired = append(expired, id)
+		case !r.pending() && r.State != StateRejected && now.Sub(r.UpdatedAt) >= Retention:
+			if err := m.deleteLocked(id); err != nil {
+				log.Printf("Unable to remove reservation %s: %v", id, err)
+			}
+		}
+	}
+	m.mu.Unlock()
+	for _, id := range expired {
+		m.removePart(id)
+	}
+	if len(expired) > 0 {
+		log.Printf("%d file registrations expired", len(expired))
+		m.sync.ReservationsChanged()
+	}
+}
+
+// cleanupParts deletes partial files without a pending registration and makes the received
+// bytes of the registrations match their partial files, after a crash
+func (m *Manager) cleanupParts() {
+	entries, err := os.ReadDir(m.dir)
+	if err != nil {
+		log.Printf("Unable to read %s: %v", m.dir, err)
+		return
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	for _, e := range entries {
+		id, ok := strings.CutSuffix(e.Name(), ".part")
+		if r := m.items[id]; ok && r != nil && r.pending() {
+			continue
+		}
+		if err = os.Remove(filepath.Join(m.dir, e.Name())); err != nil {
+			log.Printf("Unable to delete %s: %v", e.Name(), err)
+		}
+	}
+	for id, r := range m.items {
+		if !r.pending() {
+			continue
+		}
+		var size int64
+		part, err := m.partFile(id)
+		if err == nil {
+			var info os.FileInfo
+			if info, err = os.Stat(part); err == nil {
+				size = info.Size()
+			}
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
+			log.Printf("Unable to read the partial file of reservation %s: %v", id, err)
+		}
+		received := min(size, r.Received)
+		if size > received {
+			if err := os.Truncate(part, received); err != nil {
+				log.Printf("Unable to truncate the partial file of reservation %s: %v", id, err)
+				received = 0
+				m.removePart(id)
+			}
+		}
+		if received == r.Received {
+			continue
+		}
+		c := r.clone()
+		c.Received = received
+		if received == 0 {
+			c.State = StateRegistered
+		}
+		if err := m.saveLocked(c); err != nil {
+			log.Printf("Unable to reset reservation %s: %v", id, err)
+		}
+	}
+}
+
+// keyedMutex is a mutex per key
+type keyedMutex struct {
+	mu    sync.Mutex
+	locks map[string]*keyedLock
+}
+
+type keyedLock struct {
+	mu    sync.Mutex
+	users int
+}
+
+// lock locks the key and returns the unlock function
+func (k *keyedMutex) lock(key string) func() {
+	k.mu.Lock()
+	if k.locks == nil {
+		k.locks = map[string]*keyedLock{}
+	}
+	l := k.locks[key]
+	if l == nil {
+		l = &keyedLock{}
+		k.locks[key] = l
+	}
+	l.users++
+	k.mu.Unlock()
+	l.mu.Lock()
+	return func() {
+		l.mu.Unlock()
+		k.mu.Lock()
+		l.users--
+		if l.users == 0 {
+			delete(k.locks, key)
+		}
+		k.mu.Unlock()
+	}
+}
+
+// splitName splits a file name into stem and extension: "beet.jpg" is "beet" and ".jpg"
+func splitName(name string) (string, string) {
+	ext := path.Ext(name)
+	if ext == name {
+		return name, ""
+	}
+	return strings.TrimSuffix(name, ext), ext
+}

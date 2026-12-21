@@ -269,6 +269,36 @@ var (
 	}, []string{"type"})
 )
 
+// Reservations: files and pages clients register before they send them, see
+// docs/offline-resources.md
+var (
+	ReservationRegistrations = factory.NewCounterVec(prometheus.CounterOpts{
+		Namespace: Namespace,
+		Name:      "reservation_registrations_total",
+		Help:      "Items of POST /reservations/, by type (resource, document, section) and the state of the answer (registered, done, rejected).",
+	}, []string{"type", "state"})
+	ReservationBytesReceived = factory.NewCounter(prometheus.CounterOpts{
+		Namespace: Namespace,
+		Name:      "reservation_bytes_received_total",
+		Help:      "Bytes of registered files received with PUT /reservations/{id}/content/.",
+	})
+	ReservationCompletions = factory.NewCounter(prometheus.CounterOpts{
+		Namespace: Namespace,
+		Name:      "reservation_completions_total",
+		Help:      "Registered files that were completely received and written into the wiki.",
+	})
+	ReservationRenames = factory.NewCounterVec(prometheus.CounterOpts{
+		Namespace: Namespace,
+		Name:      "reservation_renames_total",
+		Help:      "Registered items that got another path than requested, by when (registration, completion).",
+	}, []string{"when"})
+	ReservationRejections = factory.NewCounterVec(prometheus.CounterOpts{
+		Namespace: Namespace,
+		Name:      "reservation_rejections_total",
+		Help:      "Rejected registrations and uploads, by reason (too-large, quota, hash-mismatch, ...).",
+	}, []string{"reason"})
+)
+
 // Values of the label "state" of NativeHeap
 const (
 	NativeHeapInUse = "in-use"

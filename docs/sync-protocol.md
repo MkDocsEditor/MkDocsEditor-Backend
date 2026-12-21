@@ -721,6 +721,10 @@ Every role may connect. The server then sends:
 - `{"type": "feed-changed"}`: the feed has new or changed entries, at most once per
   10 seconds. The client fetches the first page of `GET /feed/` again, see
   [dashboard.md](dashboard.md#feed).
+- `{"type": "reservations-changed"}`: the list of `GET /reservations/` changed (a file was
+  registered, received bytes, was done, rejected, cancelled or expired, or a move changed the
+  path and id of a registration), to everyone, at most once per second. The client fetches
+  the list again, see [offline-resources.md](offline-resources.md) section 5.
 - `{"type": "heartbeat"}`, as on the document websocket.
 
 The client sends `{"type": "heartbeat"}` at least every 5 seconds. Without any

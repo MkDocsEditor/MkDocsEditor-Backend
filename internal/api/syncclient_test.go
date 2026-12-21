@@ -83,7 +83,10 @@ func (e *syncEnv) start() {
 	}
 	ss.FlushDelay = 50 * time.Millisecond
 	e.ss = ss
-	e.rs = NewRestService(configuration.CurrentConfig.Server, e.tm, ss, e.authn)
+	e.rs, err = NewRestService(configuration.CurrentConfig.Server, e.tm, ss, e.authn)
+	if err != nil {
+		e.t.Fatal(err)
+	}
 	if e.gitOpts != nil {
 		repo, err := gitstore.Open(filepath.Join(e.project, "docs"), gitstore.Signature{Name: "Backend", Email: "backend@example.com"})
 		if err != nil {
@@ -105,9 +108,9 @@ func (e *syncEnv) start() {
 
 func (e *syncEnv) stop() {
 	if e.http != nil {
-		e.rs.models.Close()
 		e.http.CloseClientConnections()
 		e.http.Close()
+		e.rs.Close()
 		e.ss.Close()
 		if e.git != nil {
 			e.git.Close()

@@ -56,7 +56,11 @@ func newRestTestEnvWithAuth(t *testing.T, accounts bool, configure ...func(c *co
 		t.Fatal(err)
 	}
 	t.Cleanup(ss.Close)
-	rs := NewRestService(configuration.CurrentConfig.Server, tm, ss, authenticator)
+	rs, err := NewRestService(configuration.CurrentConfig.Server, tm, ss, authenticator)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(rs.Close)
 	return &restTestEnv{t: t, project: project, tm: tm, rs: rs}
 }
 

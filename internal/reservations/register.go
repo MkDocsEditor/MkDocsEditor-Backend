@@ -1,0 +1,647 @@
+package reservations
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"io/fs"
+	"log"
+	"os"
+	"path"
+	"path/filepath"
+	"slices"
+	"strconv"
+	"strings"
+	"unicode"
+	"unicode/utf8"
+
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/collab"
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/metrics"
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
+)
+
+// Item modes of files
+const (
+	ModeCreate  = "create"
+	ModeReplace = "replace"
+)
+
+type (
+	// RegisterRequest is the body of POST /reservations/
+	RegisterRequest struct {
+		Device string `json:"device"`
+		Items  []Item `json:"items"`
+	}
+
+	// Item is one item of a registration
+	Item struct {
+		ReservationID string         `json:"reservationId"`
+		Type          string         `json:"type"`
+		Path          string         `json:"path"`
+		SHA256        string         `json:"sha256,omitempty"`
+		Size          int64          `json:"size,omitempty"`
+		MimeType      string         `json:"mimeType,omitempty"`
+		Mode          string         `json:"mode,omitempty"`
+		Base          *Base          `json:"base,omitempty"`
+		Documents     []DocumentLink `json:"documents,omitempty"`
+		DocumentState string         `json:"documentState,omitempty"`
+	}
+
+	// Base is the version a replace replaces
+	Base struct {
+		SHA256 string `json:"sha256"`
+	}
+
+	// Result is the answer for one item
+	Result struct {
+		ReservationID string         `json:"reservationId"`
+		State         string         `json:"state"`
+		Path          string         `json:"path,omitempty"`
+		ID            string         `json:"id,omitempty"`
+		Renamed       bool           `json:"renamed"`
+		Received      *int64         `json:"received,omitempty"`
+		Resource      *wiki.Resource `json:"resource,omitempty"`
+		Reason        string         `json:"reason,omitempty"`
+		Message       string         `json:"message,omitempty"`
+	}
+
+	// rejection is why an item is rejected
+	rejection struct {
+		reason  string
+		message string
+	}
+
+	// prepared is what is known about an item before the tree lock: the pages it names and
+	// whether it is rejected already
+	prepared struct {
+		documents []DocumentLink
+		rejected  *rejection
+	}
+)
+
+func reject(reason string, format string, args ...any) *rejection {
+	return &rejection{reason: reason, message: fmt.Sprintf(format, args...)}
+}
+
+// Register registers the items of an account, see docs/offline-resources.md section 5. The
+// results are in the order of the items. A malformed request (KindInvalid) changes nothing;
+// everything else is answered per item.
+func (m *Manager) Register(accountID string, req *RegisterRequest) ([]*Result, error) {
+	if len(req.Items) > MaxItems {
+		return nil, invalid("at most %d items per registration", MaxItems)
+	}
+	if err := m.validate(req.Items); err != nil {
+		return nil, err
+	}
+	device := cleanDevice(req.Device)
+
+	// the pages and actors, before the tree lock: finding a page by id takes the lock of the
+	// sync server, which comes before fsLock
+	preps := make([]*prepared, len(req.Items))
+	for i := range req.Items {
+		preps[i] = m.prepare(accountID, &req.Items[i])
+	}
+
+	results := make([]*Result, len(req.Items))
+	m.tm.LockFS()
+	treeChanged := false
+	for i := range req.Items {
+		var created bool
+		results[i], created = m.place(accountID, device, &req.Items[i], preps[i])
+		treeChanged = treeChanged || created
+	}
+	if treeChanged {
+		m.tm.CreateItemTree()
+	}
+	// the resources of items that were done with a file already there
+	for _, r := range results {
+		if r.State == StateDone && r.Resource == nil && r.ID != "" {
+			r.Resource = m.tm.GetResource(r.ID)
+		}
+	}
+	m.tm.UnlockFS()
+
+	for i, r := range results {
+		metrics.ReservationRegistrations.WithLabelValues(req.Items[i].Type, r.State).Inc()
+		if r.State == StateRejected {
+			metrics.ReservationRejections.WithLabelValues(r.Reason).Inc()
+		}
+	}
+	if len(results) > 0 {
+		m.sync.ReservationsChanged()
+	}
+	return results, nil
+}
+
+// validate checks the form of the items and that they fit the reservations the table has
+func (m *Manager) validate(items []Item) error {
+	seen := map[string]bool{}
+	for i := range items {
+		it := &items[i]
+		if !ValidReservationID(it.ReservationID) {
+			return invalid("item %d: reservationId must be a UUID in lowercase canonical form", i)
+		}
+		if seen[it.ReservationID] {
+			return invalid("item %d: reservationId %s appears twice", i, it.ReservationID)
+		}
+		seen[it.ReservationID] = true
+		switch it.Type {
+		case wiki.TypeResource:
+		case wiki.TypeDocument, wiki.TypeSection:
+			return invalid("item %d: pages and folders cannot be registered yet", i)
+		default:
+			return invalid("item %d: type must be resource, document or section", i)
+		}
+		switch it.Mode {
+		case ModeCreate, "":
+		case ModeReplace:
+			return invalid("item %d: replacing a file cannot be registered yet", i)
+		default:
+			return invalid("item %d: mode must be create or replace", i)
+		}
+		if it.Path == "" || len(it.Path) > 4096 {
+			return invalid("item %d: path is required", i)
+		}
+		if !sha256Pattern.MatchString(it.SHA256) {
+			return invalid("item %d: sha256 must be 64 lowercase hex digits", i)
+		}
+		if it.Size <= 0 || it.Size > MaxDeclaredSize {
+			return invalid("item %d: size must be positive and at most %d", i, int64(MaxDeclaredSize))
+		}
+		if len(it.MimeType) > maxMimeTypeLength || strings.ContainsFunc(it.MimeType, unicode.IsControl) {
+			return invalid("item %d: invalid mimeType", i)
+		}
+		if len(it.Documents) > MaxDocuments {
+			return invalid("item %d: at most %d documents", i, MaxDocuments)
+		}
+		for j, d := range it.Documents {
+			if err := collab.ValidateActorID(d.ActorID); err != nil {
+				return invalid("item %d, document %d: invalid actorId", i, j)
+			}
+			if d.UUID == "" && (d.ID == "" || d.Epoch == "") {
+				return invalid("item %d, document %d: give uuid, or id and epoch", i, j)
+			}
+			if len(d.UUID)+len(d.ID)+len(d.Epoch)+len(d.Path)+len(d.Destination) > 8192 {
+				return invalid("item %d, document %d: too long", i, j)
+			}
+		}
+	}
+	return nil
+}
+
+// prepare finds the pages an item names and checks its actors. Unbound actors are bound to the
+// account now.
+func (m *Manager) prepare(accountID string, it *Item) *prepared {
+	p := &prepared{}
+	if it.Size > m.cfg.MaxUploadBytes {
+		p.rejected = reject(ReasonTooLarge, "the file is larger than %d bytes", m.cfg.MaxUploadBytes)
+		return p
+	}
+	if _, err := validatePath(it.Path); err != nil {
+		p.rejected = err
+		return p
+	}
+	if strings.HasSuffix(strings.ToLower(it.Path), wiki.MarkdownFileExtension) {
+		p.rejected = reject(ReasonInvalidName, "a file cannot be a page (.md)")
+		return p
+	}
+	found := 0
+	for _, d := range it.Documents {
+		if owner := m.sync.ActorOwner(d.ActorID); owner != "" && owner != accountID {
+			p.rejected = reject(ReasonForeignActor, "actor %s belongs to another account", d.ActorID)
+			return p
+		}
+	}
+	for _, d := range it.Documents {
+		if err := m.sync.BindActor(d.ActorID, accountID); err != nil {
+			if errors.Is(err, collab.ErrForeignActor) {
+				p.rejected = reject(ReasonForeignActor, "actor %s belongs to another account", d.ActorID)
+				return p
+			}
+			log.Printf("Unable to bind actor %s: %v", d.ActorID, err)
+		}
+		d.CurrentPath, d.PageUUID = "", ""
+		if d.UUID != "" {
+			if p, ok := m.sync.DocumentPathByUUID(d.UUID); ok {
+				d.CurrentPath, d.PageUUID = p, d.UUID
+			}
+		} else {
+			d.CurrentPath, d.PageUUID, _ = m.sync.DocumentByID(d.ID, d.Epoch)
+		}
+		if d.CurrentPath != "" {
+			found++
+		}
+		p.documents = append(p.documents, d)
+	}
+	if len(it.Documents) > 0 && found == 0 {
+		p.rejected = reject(ReasonPageDeleted, "every page that links to the file was deleted")
+	}
+	return p
+}
+
+// recheckDocuments checks again, under fsLock, that the pages the item names are still there: one
+// that moved since prepare is found again by the uuid of its state, one deleted since no longer
+// counts. It returns page-deleted when none is left. Caller holds fsLock.
+func (m *Manager) recheckDocuments(p *prepared) *rejection {
+	if len(p.documents) == 0 {
+		return nil
+	}
+	found := 0
+	for i := range p.documents {
+		d := &p.documents[i]
+		if d.CurrentPath != "" && !m.inTree(d.CurrentPath) {
+			d.CurrentPath = ""
+			if d.PageUUID != "" {
+				// the state store and the tree only: no lock of the sync server under fsLock
+				if p, ok := m.sync.DocumentPathByUUID(d.PageUUID); ok && m.inTree(p) {
+					d.CurrentPath = p
+				}
+			}
+		}
+		if d.CurrentPath != "" {
+			found++
+		}
+	}
+	if found == 0 {
+		return reject(ReasonPageDeleted, "every page that links to the file was deleted")
+	}
+	return nil
+}
+
+// inTree reports whether a page is in the tree
+func (m *Manager) inTree(relPath string) bool {
+	return m.tm.GetDocument(m.tm.IDOfRelPath(relPath)) != nil
+}
+
+// place decides the state of an item: the current state of a repeated registration, or a new
+// reservation. created is true when it created folders. Caller holds fsLock: every change that
+// takes a path holds it, so a path that is free here stays free until the item is saved. mu is
+// only held for short moments, so the late fix (which asks for reserved paths while holding a
+// session lock) never waits for a file to be hashed.
+func (m *Manager) place(accountID string, device string, it *Item, p *prepared) (*Result, bool) {
+	now := m.now().UTC()
+	m.mu.Lock()
+	current := m.items[it.ReservationID]
+	m.mu.Unlock()
+	var existing *Reservation
+	if current != nil {
+		existing = current.clone()
+	}
+	// checked here, under fsLock, so a registration of the same id at the same time cannot slip
+	// in between; neither answer changes the stored reservation
+	if existing != nil && existing.AccountID != accountID {
+		return &Result{ReservationID: it.ReservationID, State: StateRejected, Reason: ReasonForeignReservation,
+			Message: "the reservation id belongs to another account"}, false
+	}
+	changed := existing != nil && (existing.SHA256 != it.SHA256 || existing.Size != it.Size)
+	if changed && (existing.State == StateDone || existing.pending() && existing.Received > 0) {
+		received := existing.Received
+		return &Result{ReservationID: it.ReservationID, State: StateRejected, Reason: ReasonChanged, Received: &received,
+			Message: "the reservation already has bytes of another file: cancel it first, or register with a new reservationId"}, false
+	}
+	if existing != nil && existing.State == StateDone {
+		return m.lockedResult(existing), false
+	}
+	if p.rejected == nil {
+		p.rejected = m.recheckDocuments(p)
+	}
+	r := &Reservation{
+		ReservationID: it.ReservationID,
+		AccountID:     accountID,
+		Type:          it.Type,
+		RequestedPath: it.Path,
+		SHA256:        it.SHA256,
+		Size:          it.Size,
+		MimeType:      it.MimeType,
+		Device:        device,
+		Documents:     p.documents,
+		CreatedAt:     now,
+		UpdatedAt:     now,
+	}
+	if existing != nil {
+		r.CreatedAt = existing.CreatedAt
+	}
+	rej := p.rejected
+	if rej == nil {
+		m.mu.Lock()
+		rej = m.checkQuotaLocked(r)
+		m.mu.Unlock()
+	}
+	if rej != nil {
+		return m.storeRejection(r, current, rej), false
+	}
+	if existing != nil && existing.pending() {
+		// a repeated registration: the reservation stays, with the newest metadata
+		r.Path, r.State, r.Received, r.Renamed = existing.Path, existing.State, existing.Received, existing.Renamed
+		if existing.Received > 0 {
+			r.SHA256, r.Size = existing.SHA256, existing.Size
+		}
+		return m.store(r, current), false
+	}
+
+	// a new reservation, or a new try of a rejected, expired or cancelled one
+	decision, rej := m.decidePath(it.Path, it.SHA256, it.Size, r.ReservationID, 1)
+	if rej != nil {
+		return m.storeRejection(r, current, rej), decision.created
+	}
+	r.Path = decision.path
+	r.Renamed = decision.path != it.Path
+	r.State = StateRegistered
+	if decision.done {
+		r.State, r.Received = StateDone, r.Size
+	}
+	res := m.store(r, current)
+	if res.State != StateRejected && r.Renamed {
+		metrics.ReservationRenames.WithLabelValues("registration").Inc()
+	}
+	return res, decision.created
+}
+
+// store saves a reservation unless it changed since it was read as current (a cancel at the
+// same time), and returns the answer for the reservation as it is now
+func (m *Manager) store(r *Reservation, current *Reservation) *Result {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if now := m.items[r.ReservationID]; now != current && now != nil {
+		return m.result(now)
+	}
+	if err := m.saveLocked(r); err != nil {
+		log.Printf("Unable to save reservation %s: %v", r.ReservationID, err)
+		return &Result{ReservationID: r.ReservationID, State: StateRejected, Reason: "internal", Message: "the server cannot store the registration"}
+	}
+	return m.result(r)
+}
+
+// storeRejection stores a rejected registration; a reservation it had is released
+func (m *Manager) storeRejection(r *Reservation, current *Reservation, rej *rejection) *Result {
+	r.State, r.Reason, r.Message, r.Received = StateRejected, rej.reason, rej.message, 0
+	// the path a client asked for, for the list, unless it is no valid path
+	if rej.reason != ReasonInvalidName && rej.reason != ReasonBlocked {
+		r.Path = r.RequestedPath
+	}
+	res := m.store(r, current)
+	if res.State == StateRejected && current != nil && current.pending() {
+		m.removePart(r.ReservationID)
+	}
+	return res
+}
+
+// lockedResult is result with mu taken
+func (m *Manager) lockedResult(r *Reservation) *Result {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.result(r)
+}
+
+// result is the answer for a reservation. Caller holds mu.
+func (m *Manager) result(r *Reservation) *Result {
+	res := &Result{ReservationID: r.ReservationID, State: r.State, Path: r.Path, Renamed: r.Renamed, Reason: r.Reason, Message: r.Message}
+	switch r.State {
+	case StateRegistered, StateReceiving:
+		res.State = StateRegistered
+		received := r.Received
+		res.Received = &received
+	case StateRejected:
+		return res
+	}
+	res.ID = m.ID(r.Path)
+	return res
+}
+
+// checkQuotaLocked checks the limits of the account with the new registration. Caller holds mu.
+func (m *Manager) checkQuotaLocked(r *Reservation) *rejection {
+	count, bytes := 1, min(r.Size, m.cfg.MaxUploadBytes)
+	for _, other := range m.items {
+		if other.AccountID != r.AccountID || other.ReservationID == r.ReservationID || !other.counts() {
+			continue
+		}
+		count++
+		if other.pending() {
+			// rejected registrations hold no path and no bytes: they count only by number
+			bytes += min(other.Size, m.cfg.MaxUploadBytes)
+		}
+	}
+	if count > m.cfg.MaxPending {
+		return reject(ReasonQuota, "more than %d pending files", m.cfg.MaxPending)
+	}
+	if bytes > m.cfg.MaxPendingBytes {
+		return reject(ReasonQuota, "more than %d bytes of pending files", m.cfg.MaxPendingBytes)
+	}
+	return nil
+}
+
+// validatePath checks the form of a path a client asked for: relative to the docs folder, no
+// empty, hidden or invalid segments
+func validatePath(p string) ([]string, *rejection) {
+	if strings.HasPrefix(p, "/") || strings.HasSuffix(p, "/") || path.Clean(p) != p {
+		return nil, reject(ReasonInvalidName, "the path must be relative to the docs folder, without ./ and ../")
+	}
+	segments := strings.Split(p, "/")
+	for _, s := range segments {
+		if err := wiki.ValidateName(s); err != nil || !utf8.ValidString(s) {
+			return nil, reject(ReasonInvalidName, "invalid name %q", s)
+		}
+	}
+	return segments, nil
+}
+
+// pathDecision is where an item goes
+type pathDecision struct {
+	path string
+	// done is true when the same file is already at the path
+	done bool
+	// created is true when folders were created
+	created bool
+}
+
+// decidePathLocked decides the final path of a file, see docs/offline-resources.md section 6:
+// the requested folder mapped through the redirect table, missing folders created, a taken name
+// replaced by the next free one. The same file at the requested path is no conflict: the item is
+// done. except is the reservation itself; first is the first number to try (1 is the name
+// itself, 2 is name-2). Caller holds fsLock, not mu.
+func (m *Manager) decidePath(requested string, sha string, size int64, except string, first int) (pathDecision, *rejection) {
+	if _, rej := validatePath(requested); rej != nil {
+		return pathDecision{}, rej
+	}
+	rel := m.mapMovedFolder(requested)
+	blocked := m.tm.BlockedPaths()
+	if isBlocked(blocked, rel) {
+		return pathDecision{}, reject(ReasonBlocked, "%s is excluded from the wiki", rel)
+	}
+	dir, name := path.Split(rel)
+	dir = strings.TrimSuffix(dir, "/")
+	missing, rej := m.checkParents(dir, except)
+	if rej != nil {
+		return pathDecision{}, rej
+	}
+	var decision pathDecision
+	stem, ext := splitName(name)
+	for i := max(first, 1); ; i++ {
+		if i > maxFreeNameAttempts {
+			return pathDecision{}, reject(ReasonInvalidName, "no free name for %s", rel)
+		}
+		candidate := name
+		if i > 1 {
+			candidate = stem + "-" + strconv.Itoa(i) + ext
+		}
+		p := path.Join(dir, candidate)
+		if isBlocked(blocked, p) || m.blocks(p, except) {
+			continue
+		}
+		if !missing {
+			abs, err := m.abs(p)
+			if err != nil {
+				return pathDecision{}, reject(ReasonInvalidName, "%v", err)
+			}
+			info, err := os.Lstat(abs)
+			if err == nil {
+				// only a file of the same size is hashed: this runs under fsLock
+				if i == 1 && info.Mode().IsRegular() && sha != "" && info.Size() == size && fileHash(abs) == sha {
+					return pathDecision{path: p, done: true}, nil
+				}
+				continue
+			}
+			if !errors.Is(err, fs.ErrNotExist) {
+				log.Printf("Unable to check %s: %v", p, err)
+				continue
+			}
+		}
+		decision.path = p
+		break
+	}
+	if missing {
+		if err := m.mkdirAll(dir); err != nil {
+			log.Printf("Unable to create the folder %s: %v", dir, err)
+			return pathDecision{}, reject(ReasonInvalidName, "the folder %s cannot be created", dir)
+		}
+		decision.created = true
+	}
+	return decision, nil
+}
+
+// checkParentsLocked checks the folders of a path: no parent may be a file, a symlink or the
+// path of a reserved file. missing is true when a folder does not exist yet. Caller holds fsLock.
+func (m *Manager) checkParents(dir string, except string) (missing bool, rej *rejection) {
+	if dir == "" {
+		return false, nil
+	}
+	segments := strings.Split(dir, "/")
+	for i := range segments {
+		p := strings.Join(segments[:i+1], "/")
+		if m.reservedBy(p, except) {
+			return false, reject(ReasonParentIsFile, "a file is on its way to %s", p)
+		}
+		if missing {
+			continue
+		}
+		abs, err := m.abs(p)
+		if err != nil {
+			return false, reject(ReasonInvalidName, "%v", err)
+		}
+		info, err := os.Lstat(abs)
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			missing = true
+		case err != nil:
+			log.Printf("Unable to check the folder %s: %v", p, err)
+			return false, reject(ReasonInvalidName, "the folder %s cannot be read", p)
+		case info.Mode()&fs.ModeSymlink != 0:
+			return false, reject(ReasonBlocked, "%s is a symbolic link", p)
+		case !info.IsDir():
+			return false, reject(ReasonParentIsFile, "%s is a file", p)
+		}
+	}
+	return missing, nil
+}
+
+// mapMovedFolder maps a path whose folder (or a parent of it) was moved to where the folder is
+// now, as a move would have taken the item along. A folder that exists stays.
+func (m *Manager) mapMovedFolder(rel string) string {
+	dir := path.Dir(rel)
+	for dir != "." && dir != "" {
+		abs, err := m.abs(dir)
+		if err != nil {
+			log.Printf("Unable to map %s: %v", rel, err)
+			return rel
+		}
+		if info, err := os.Stat(abs); err == nil && info.IsDir() {
+			return rel
+		}
+		if item, _, ok := m.sync.ResolveRedirect(m.tm.IDOfRelPath(dir), ""); ok && item.Type == wiki.TypeSection {
+			if mapped, ok := wiki.MovePath(rel, dir, item.Path); ok {
+				return mapped
+			}
+		}
+		dir = path.Dir(dir)
+	}
+	return rel
+}
+
+// isBlocked reports whether a path is on the blacklist or an extra_css file, or inside one
+func isBlocked(blocked []string, p string) bool {
+	return slices.ContainsFunc(blocked, func(b string) bool { return wiki.IsInside(p, b) })
+}
+
+// abs is the absolute path of a path relative to the docs folder
+func (m *Manager) abs(rel string) (string, error) {
+	return within(m.tm.RootPath(), filepath.FromSlash(rel))
+}
+
+// mkdirAll creates a folder relative to the docs folder, with its parents
+func (m *Manager) mkdirAll(rel string) error {
+	abs, err := m.abs(rel)
+	if err != nil {
+		return err
+	}
+	return os.MkdirAll(abs, 0o755)
+}
+
+// within joins rel onto root and fails when the result is not inside root (or root itself).
+// Paths are validated before they get here (canonical uuids, valid names, no symbolic links),
+// so this only guards against a mistake in that validation.
+func within(root string, rel string) (string, error) {
+	root = filepath.Clean(root)
+	// Join cleans the result: no .. is left in it
+	p := filepath.Join(root, rel)
+	if !strings.HasPrefix(p, root) {
+		return "", fmt.Errorf("the path %s is outside of %s", rel, root)
+	}
+	// a sibling with the same beginning (docs-other next to docs) is outside too
+	if p != root && !strings.HasPrefix(p, strings.TrimSuffix(root, string(filepath.Separator))+string(filepath.Separator)) {
+		return "", fmt.Errorf("the path %s is outside of %s", rel, root)
+	}
+	return p, nil
+}
+
+// fileHash returns the sha256 of a file in hex, "" if it cannot be read
+func fileHash(p string) string {
+	f, err := os.Open(p)
+	if err != nil {
+		log.Printf("Unable to hash %s: %v", p, err)
+		return ""
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err = io.Copy(h, f); err != nil {
+		log.Printf("Unable to hash %s: %v", p, err)
+		return ""
+	}
+	return hex.EncodeToString(h.Sum(nil))
+}
+
+// cleanDevice makes a device name plain text of at most 64 characters
+func cleanDevice(s string) string {
+	s = strings.Map(func(r rune) rune {
+		if unicode.IsControl(r) {
+			return ' '
+		}
+		return r
+	}, strings.ToValidUTF8(s, ""))
+	s = strings.TrimSpace(s)
+	if utf8.RuneCountInString(s) > maxDeviceLength {
+		s = string([]rune(s)[:maxDeviceLength])
+	}
+	return s
+}

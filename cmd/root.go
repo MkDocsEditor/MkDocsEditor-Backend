@@ -98,7 +98,10 @@ func runServer(cmd *cobra.Command, _ []string) error {
 	}
 	defer fileWatcher.Close()
 
-	restService := api.NewRestService(conf.Server, treeManager, syncServer, authenticator)
+	restService, err := api.NewRestService(conf.Server, treeManager, syncServer, authenticator)
+	if err != nil {
+		return err
+	}
 
 	metricsServer, err := startMetricsServer(conf)
 	if err != nil {

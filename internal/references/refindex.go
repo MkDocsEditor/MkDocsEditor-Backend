@@ -39,6 +39,10 @@ type TreeLookup struct {
 	Sections  map[string]*wiki.Section
 	// DocumentList is sorted by path
 	DocumentList []*wiki.Document
+	// Pending, when set, reports whether a path that is not in the tree belongs to a file on its
+	// way to the server (a reservation): moves rewrite links to it like links to existing
+	// files, see docs/offline-resources.md section 9
+	Pending func(relPath string) bool
 }
 
 func NewTreeLookup(root *wiki.Section) *TreeLookup {
@@ -60,6 +64,11 @@ func NewTreeLookup(root *wiki.Section) *TreeLookup {
 	}
 	sort.Slice(l.DocumentList, func(i, j int) bool { return l.DocumentList[i].RelPath < l.DocumentList[j].RelPath })
 	return l
+}
+
+// exists reports whether a path is in the tree or pending
+func (l *TreeLookup) exists(p string) bool {
+	return l.Resolve(p) != nil || l.Pending != nil && l.Pending(p)
 }
 
 // Resolve returns the item a resolved path points to, see docs/references.md section 3

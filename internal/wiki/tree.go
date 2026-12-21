@@ -143,6 +143,10 @@ type TreeManager struct {
 	// model resource; both guarded by buildLock
 	models        ModelPreviews
 	modelRevision func(*Resource) string
+
+	// reserved says whether a path is reserved for a file on its way to the server, see
+	// SetReservedPaths; guarded by fsLock
+	reserved func(relPath string, folder bool) bool
 }
 
 // NewTreeManager creates a TreeManager for the configured docs path and builds the initial tree
@@ -175,6 +179,18 @@ func (tm *TreeManager) LockFS() {
 // UnlockFS ends LockFS
 func (tm *TreeManager) UnlockFS() {
 	tm.fsLock.Unlock()
+}
+
+// SetReservedPaths sets the function that says whether a path relative to the docs folder is
+// reserved for a file on its way to the server, see docs/offline-resources.md section 9. folder
+// is true for a new folder, which may be one a reserved file needs; files and pages may not lie
+// above one. Every creation through the TreeManager refuses a reserved path with
+// ErrAlreadyExists. The function is called with fsLock held, so it must not call LockFS or a
+// method that changes the docs folder.
+func (tm *TreeManager) SetReservedPaths(f func(relPath string, folder bool) bool) {
+	tm.fsLock.Lock()
+	defer tm.fsLock.Unlock()
+	tm.reserved = f
 }
 
 // RootPath returns the path of the docs folder
@@ -490,8 +506,8 @@ func FileExists(filePath string) (bool, error) {
 	return false, err
 }
 
-// prepares the path of a new child item of the given parent section
-func (tm *TreeManager) newChildPath(parentSectionID string, fileName string) (string, error) {
+// prepares the path of a new child item of the given parent section. Caller holds fsLock.
+func (tm *TreeManager) newChildPath(parentSectionID string, fileName string, folder bool) (string, error) {
 	if err := ValidateName(fileName); err != nil {
 		return "", err
 	}
@@ -504,7 +520,7 @@ func (tm *TreeManager) newChildPath(parentSectionID string, fileName string) (st
 	if err != nil {
 		return "", err
 	}
-	if exists {
+	if exists || tm.reserved != nil && tm.reserved(tm.relPath(filePath), folder) {
 		return "", fmt.Errorf("%w: %s", ErrAlreadyExists, fileName)
 	}
 	return filePath, nil
@@ -515,7 +531,7 @@ func (tm *TreeManager) CreateSection(parentSectionID string, sectionName string)
 	tm.fsLock.Lock()
 	defer tm.fsLock.Unlock()
 
-	sectionPath, err := tm.newChildPath(parentSectionID, sectionName)
+	sectionPath, err := tm.newChildPath(parentSectionID, sectionName, true)
 	if err != nil {
 		return nil, err
 	}
@@ -550,7 +566,7 @@ func (tm *TreeManager) CreateDocument(parentSectionID string, documentName strin
 	if err := ValidateName(documentName); err != nil {
 		return nil, err
 	}
-	documentPath, err := tm.newChildPath(parentSectionID, documentName+MarkdownFileExtension)
+	documentPath, err := tm.newChildPath(parentSectionID, documentName+MarkdownFileExtension, false)
 	if err != nil {
 		return nil, err
 	}
@@ -574,7 +590,7 @@ func (tm *TreeManager) CreateResource(parentSectionID string, resourceName strin
 	tm.fsLock.Lock()
 	defer tm.fsLock.Unlock()
 
-	resourcePath, err := tm.newChildPath(parentSectionID, resourceName)
+	resourcePath, err := tm.newChildPath(parentSectionID, resourceName, false)
 	if err != nil {
 		return nil, err
 	}

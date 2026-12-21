@@ -18,9 +18,20 @@ server:
   # X-Forwarded-Proto headers are trusted. Default: none, the TCP peer is the client.
   #trustedProxies:
   #  - "10.42.0.0/16"
-  # (optional) The largest file in bytes an agent can upload with the MCP tool request_upload
-  # (docs/mcp.md). Default: 67108864 (64 MiB). A reverse proxy needs a matching body limit.
+  # (optional) The largest file in bytes of an upload: the MCP tool request_upload (docs/mcp.md),
+  # POST /resource/ and files registered at /reservations/ (docs/offline-resources.md).
+  # Default: 67108864 (64 MiB). A reverse proxy needs a matching body limit (at least 8 MiB, the
+  # largest chunk of PUT /reservations/{id}/content/, and this limit for the other routes).
   #maxUploadBytes: 1073741824
+  # (optional) Limits of the files clients register before they send them, for offline use, see
+  # docs/offline-resources.md
+  #reservations:
+  #  # Sum of the declared sizes of the pending files of an account. Default: 1073741824 (1 GiB)
+  #  maxPendingBytes: 1073741824
+  #  # Number of pending files of an account. Default: 500
+  #  maxPending: 500
+  #  # Days without activity after which a registration expires. Default: 30
+  #  pendingDays: 30
   # (optional) Prometheus metrics and the sync event log, see docs/metrics.md
   #metrics:
   #  # Serve /metrics on a port of its own. It has no authentication and tells usernames, so do

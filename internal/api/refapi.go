@@ -31,6 +31,10 @@ type (
 		// MovedTo and SuggestedDestination are set for broken references to old paths of moved items
 		MovedTo              *references.ItemRef `json:"movedTo,omitempty"`
 		SuggestedDestination string              `json:"suggestedDestination,omitempty"`
+		// Pending is set for broken references to a path a registered file is on its way to,
+		// with the state of the registration, see docs/offline-resources.md section 9
+		Pending          bool   `json:"pending,omitempty"`
+		ReservationState string `json:"reservationState,omitempty"`
 	}
 
 	// DocumentReferences is the answer of GET /document/{id}/references/
@@ -95,7 +99,9 @@ func (rs *RestService) toReference(r references.ResolvedRef) *Reference {
 		ref.Status = RefStatusBroken
 		ref.Reason = r.Reason
 		ref.Path = r.Dest.Path
-		if moved, ok := rs.sync.MovedTarget(r.Source.RelPath, r.Dest); ok {
+		if state, ok := rs.reservations.ReservedState(r.Dest.Path); ok && !r.Dest.Outside {
+			ref.Pending, ref.ReservationState = true, state
+		} else if moved, ok := rs.sync.MovedTarget(r.Source.RelPath, r.Dest); ok {
 			ref.MovedTo, ref.SuggestedDestination = moved.Item, moved.Destination
 		}
 	}

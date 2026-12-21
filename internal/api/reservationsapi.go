@@ -1,0 +1,284 @@
+package api
+
+import (
+	"errors"
+	"fmt"
+	"log"
+	"net/http"
+	"path"
+	"path/filepath"
+	"strconv"
+	"time"
+
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/auth"
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/reservations"
+	"github.com/labstack/echo/v5"
+)
+
+// Files and pages that clients register before they send them, so people can work offline. See
+// docs/offline-resources.md.
+
+const (
+	// CodeHashMismatch is a registered file whose bytes have another sha256
+	CodeHashMismatch = "hash-mismatch"
+	// headerReservationReceived tells how many bytes of a registered file the server has
+	headerReservationReceived = "Reservation-Received"
+	// maxRegistrationBodyBytes limits the body of POST /reservations/
+	maxRegistrationBodyBytes = 8 << 20
+)
+
+type (
+	// ReservationsResponse is the answer of POST /reservations/
+	ReservationsResponse struct {
+		Results []*reservations.Result `json:"results"`
+	}
+
+	// Uploader is the account that registered a file
+	Uploader struct {
+		AccountID   string `json:"accountId"`
+		DisplayName string `json:"displayName"`
+		Color       string `json:"color"`
+	}
+
+	// ReservationEntry is a registration in GET /reservations/
+	ReservationEntry struct {
+		ReservationID string     `json:"reservationId"`
+		Type          string     `json:"type"`
+		Path          string     `json:"path"`
+		ID            string     `json:"id"`
+		State         string     `json:"state"`
+		Size          int64      `json:"size"`
+		Received      int64      `json:"received"`
+		MimeType      string     `json:"mimeType"`
+		Uploader      Uploader   `json:"uploader"`
+		Device        string     `json:"device"`
+		CreatedAt     time.Time  `json:"createdAt"`
+		UpdatedAt     time.Time  `json:"updatedAt"`
+		ExpiresAt     *time.Time `json:"expiresAt,omitempty"`
+		Reason        string     `json:"reason,omitempty"`
+		Message       string     `json:"message,omitempty"`
+	}
+
+	// ReservationList is the answer of GET /reservations/
+	ReservationList struct {
+		Reservations []*ReservationEntry `json:"reservations"`
+	}
+)
+
+// registerReservationRoutes adds the endpoints below /reservations/. They are not below
+// /uploads/, whose authentication the middleware skips.
+func (rs *RestService) registerReservationRoutes(echoRest *echo.Echo) {
+	echoRest.GET("/reservations/", rs.getReservations)
+	echoRest.POST("/reservations/", rs.postReservations)
+	echoRest.HEAD("/reservations/:"+urlParamID+"/", rs.headReservation)
+	echoRest.DELETE("/reservations/:"+urlParamID+"/", rs.deleteReservation)
+	echoRest.PUT("/reservations/:"+urlParamID+"/content/", rs.putReservationContent)
+}
+
+// requireWrite answers 403 unless the request may change content: editors and admins, app
+// tokens with the scope write. The middleware lets readers do HEAD requests.
+func (rs *RestService) requireWrite(c *echo.Context) error {
+	user := UserFromContext(c)
+	if !user.CanWrite() {
+		return apiError(c, http.StatusForbidden, CodeForbidden, "user '"+user.Username+"' has the role '"+user.Role+"' and may not change anything", nil)
+	}
+	if t := AppTokenFromContext(c); t != nil && t.Scope != auth.ScopeWrite {
+		return apiError(c, http.StatusForbidden, CodeForbidden, "the app token has the scope 'read' and may not change anything", nil)
+	}
+	return nil
+}
+
+// reservationError writes the answer of a failed reservations request
+func (rs *RestService) reservationError(c *echo.Context, err error) error {
+	var re *reservations.Error
+	if !errors.As(err, &re) {
+		var tooLarge *http.MaxBytesError
+		if errors.As(err, &tooLarge) {
+			return apiError(c, http.StatusRequestEntityTooLarge, CodePayloadTooLarge, "the request body is too large", map[string]any{"maxBytes": tooLarge.Limit})
+		}
+		return rs.ReturnError(c, err)
+	}
+	details := map[string]any{}
+	if re.Reason != "" {
+		details["reason"] = re.Reason
+	}
+	switch re.Kind {
+	case reservations.KindNotFound:
+		return apiError(c, http.StatusNotFound, CodeNotFound, re.Message, nil)
+	case reservations.KindForbidden:
+		return apiError(c, http.StatusForbidden, CodeForbidden, re.Message, nil)
+	case reservations.KindConflict:
+		details["received"] = re.Received
+		return apiError(c, http.StatusConflict, CodeConflict, re.Message, details)
+	case reservations.KindHashMismatch:
+		return apiError(c, http.StatusUnprocessableEntity, CodeHashMismatch, re.Message, details)
+	}
+	if len(details) == 0 {
+		details = nil
+	}
+	return apiError(c, http.StatusBadRequest, CodeBadRequest, re.Message, details)
+}
+
+// GET /reservations/: the file registrations others are waiting for
+func (rs *RestService) getReservations(c *echo.Context) error {
+	list := rs.reservations.List()
+	result := &ReservationList{Reservations: make([]*ReservationEntry, 0, len(list))}
+	users := map[string]Uploader{}
+	for _, r := range list {
+		uploader, ok := users[r.AccountID]
+		if !ok {
+			uploader = rs.uploader(r.AccountID)
+			users[r.AccountID] = uploader
+		}
+		e := &ReservationEntry{
+			ReservationID: r.ReservationID,
+			Type:          r.Type,
+			Path:          r.Path,
+			ID:            rs.reservations.ID(r.Path),
+			State:         r.State,
+			Size:          r.Size,
+			Received:      r.Received,
+			MimeType:      r.MimeType,
+			Uploader:      uploader,
+			Device:        r.Device,
+			CreatedAt:     r.CreatedAt,
+			UpdatedAt:     r.UpdatedAt,
+			Reason:        r.Reason,
+			Message:       r.Message,
+		}
+		if expires := rs.reservations.ExpiresAt(r); !expires.IsZero() {
+			e.ExpiresAt = &expires
+		}
+		result.Reservations = append(result.Reservations, e)
+	}
+	return c.JSONPretty(http.StatusOK, result, jsonIndent)
+}
+
+// uploader describes the account of a registration
+func (rs *RestService) uploader(accountID string) Uploader {
+	u := rs.authenticator.UserByID(accountID)
+	if u == nil && accountID == auth.AnonymousID {
+		u = auth.Anonymous()
+	}
+	if u == nil {
+		return Uploader{AccountID: accountID}
+	}
+	name := u.DisplayName
+	if name == "" {
+		name = u.Username
+	}
+	return Uploader{AccountID: u.ID, DisplayName: name, Color: u.Color}
+}
+
+// POST /reservations/: register files before their bytes
+func (rs *RestService) postReservations(c *echo.Context) error {
+	if err := rs.requireWrite(c); err != nil {
+		return err
+	}
+	req := c.Request()
+	req.Body = http.MaxBytesReader(c.Response(), req.Body, maxRegistrationBodyBytes)
+	var body reservations.RegisterRequest
+	if err := c.Bind(&body); err != nil {
+		return rs.ReturnError(c, err)
+	}
+	results, err := rs.reservations.Register(UserFromContext(c).ID, &body)
+	if err != nil {
+		return rs.reservationError(c, err)
+	}
+	return c.JSONPretty(http.StatusOK, &ReservationsResponse{Results: results}, jsonIndent)
+}
+
+// HEAD /reservations/:id/: how many bytes the server has
+func (rs *RestService) headReservation(c *echo.Context) error {
+	if err := rs.requireWrite(c); err != nil {
+		return err
+	}
+	received, ok := rs.reservations.Received(c.Param(urlParamID))
+	if !ok {
+		return c.NoContent(http.StatusNotFound)
+	}
+	c.Response().Header().Set(headerReservationReceived, strconv.FormatInt(received, 10))
+	return c.NoContent(http.StatusOK)
+}
+
+// DELETE /reservations/:id/: give up a file
+func (rs *RestService) deleteReservation(c *echo.Context) error {
+	if err := rs.requireWrite(c); err != nil {
+		return err
+	}
+	user := UserFromContext(c)
+	if err := rs.reservations.Cancel(user.ID, user.IsAdmin(), c.Param(urlParamID)); err != nil {
+		return rs.reservationError(c, err)
+	}
+	return c.NoContent(http.StatusNoContent)
+}
+
+// PUT /reservations/:id/content/: the bytes of a registered file, whole or in chunks
+func (rs *RestService) putReservationContent(c *echo.Context) error {
+	if err := rs.requireWrite(c); err != nil {
+		return err
+	}
+	id := c.Param(urlParamID)
+	var rng *reservations.Range
+	if h := c.Request().Header.Get("Content-Range"); h != "" {
+		var err error
+		if rng, err = reservations.ParseContentRange(h); err != nil {
+			return rs.reservationError(c, err)
+		}
+	}
+	user := UserFromContext(c)
+	body := http.MaxBytesReader(c.Response(), c.Request().Body, reservations.MaxChunkBytes)
+	upload, err := rs.reservations.Receive(user.ID, id, rng, body)
+	if received, ok := rs.reservations.Received(id); ok {
+		c.Response().Header().Set(headerReservationReceived, strconv.FormatInt(received, 10))
+	}
+	if err != nil {
+		return rs.reservationError(c, err)
+	}
+	if upload.State != reservations.StateDone {
+		return c.NoContent(http.StatusNoContent)
+	}
+	status := http.StatusOK
+	if upload.Completed {
+		status = http.StatusCreated
+	}
+	if upload.Completed && upload.Resource != nil {
+		// also when the file was there already: after a crash or a failed commit, the retry
+		// finds it with the same sha256 and commits it now (a commit without changes is none)
+		rs.commitTreeWithBody(user, "Upload %s", uploadCommitBody(upload.RequestedPath, upload.Resource.RelPath), upload.Resource.Path)
+	}
+	if upload.Resource == nil {
+		return c.JSONPretty(status, upload.Result, jsonIndent)
+	}
+	return c.JSONPretty(status, upload.Resource, jsonIndent)
+}
+
+// uploadCommitBody says why a file is not at the path its uploader asked for
+func uploadCommitBody(requested string, final string) string {
+	if requested == final {
+		return ""
+	}
+	movedFolder := path.Dir(requested) != path.Dir(final)
+	renamed := path.Base(requested) != path.Base(final)
+	switch {
+	case movedFolder && renamed:
+		return "Requested as " + requested + ": its folder was moved and the name was taken."
+	case movedFolder:
+		return "Requested as " + requested + ": its folder was moved."
+	}
+	return "Renamed from " + requested + ": the name was taken."
+}
+
+// commitTreeWithBody is commitTreeAs with a message body
+func (rs *RestService) commitTreeWithBody(user *auth.User, format string, body string, absPath string) {
+	if rs.git == nil {
+		return
+	}
+	rel, err := filepath.Rel(rs.treeManager.RootPath(), absPath)
+	if err != nil || !filepath.IsLocal(rel) {
+		log.Printf("Not committing %s: outside the docs folder", absPath)
+		return
+	}
+	rel = filepath.ToSlash(rel)
+	rs.git.CommitTreeChangeWithBody(user, fmt.Sprintf(format, rel), body, rel)
+}
