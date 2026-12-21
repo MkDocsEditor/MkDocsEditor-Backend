@@ -321,6 +321,13 @@ second) when this list changes, also when a move changed a reservation's path an
 The uploader (or an admin) gives up a file: the reservation and the received bytes are dropped,
 `204`, also when it is already gone. Links stay in the text.
 
+Another editor may cancel a `registered` or `receiving` file with `?sha256=<hex>`, the hash of
+the file. Only a device that has the bytes knows it: `GET /reservations/` and the registration
+answers never show it. This is for a device that discards the staged files of another account
+(section 16). The server compares the hashes in constant time; a wrong or missing hash answers
+`403`, a malformed one `400`. Readers get `403`, and rejected registrations stay with their
+uploader.
+
 ### Limits
 
 - `server.maxUploadBytes` (default 64 MiB) for each file: registrations above it are rejected
@@ -810,13 +817,15 @@ them.
 - **Another account** signed in on the same device or browser sees only a count ("2 files of
   another account are waiting"), never registers or sends them, and can discard them only behind
   a strong warning ("They are not uploaded and will be lost for Anna").
-  Discarding them deletes only the local copies: the device cannot `DELETE` Anna's reservations
-  without her session. The files she registered already stay `registered` on the server until they expire
-  after `pendingDays` (section 17), or until Anna (from another device) or an admin cancels them.
-  Until then they hold their paths: creates, renames and moves there answer `409` with
-  `details.reserved` (section 9), and every client shows the placeholder "Waiting for upload from
-  Anna" (section 11). Her pages and folders are not affected: they are created at registration,
-  so unregistered ones exist only on the device.
+  Discarding them also cancels the files Anna registered already: the signed-in account sends
+  `DELETE /reservations/{id}/?sha256=<hex>` for each, which the device can because it has the
+  bytes (section 5). Readers cannot; on a device without a signed-in editor, and when the device
+  is offline, Anna's registrations stay `registered` until they expire after `pendingDays`
+  (section 17), or until Anna (from another device) or an admin cancels them. Until then they
+  hold their paths: creates, renames and moves there answer `409` with `details.reserved`
+  (section 9), and every client shows the placeholder "Waiting for upload from Anna"
+  (section 11). Her pages and folders are not affected: they are created at registration, so
+  unregistered ones exist only on the device.
 - An expired or revoked session never deletes anything either.
 - **Removing a server** on Android still deletes its data, behind the warning dialog that counts
   unsynced pages and staged items (section 19).

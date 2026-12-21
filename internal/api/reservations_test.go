@@ -528,6 +528,52 @@ func TestReservationQuotaPages(t *testing.T) {
 	}
 }
 
+// Another editor cancels a pending file with its sha256: a device that discards the staged
+// files of another account (docs/offline-resources.md section 16)
+func TestReservationCancelWithFile(t *testing.T) {
+	e := newSyncEnv(t)
+	data := []byte("alice's staged file")
+	id := newReservationID(t)
+	e.register("alice", fileItem(id, "guide/staged.png", data))
+	cancel := func(user string, query string) int {
+		return e.doBody(http.MethodDelete, "/reservations/"+id+"/"+query, user, "").Code
+	}
+	if code := cancel("bob", ""); code != http.StatusForbidden {
+		t.Errorf("without sha256 = %d", code)
+	}
+	if code := cancel("bob", "?sha256="+sha256Hex([]byte("other"))); code != http.StatusForbidden {
+		t.Errorf("another sha256 = %d", code)
+	}
+	if code := cancel("bob", "?sha256=ABC"); code != http.StatusBadRequest {
+		t.Errorf("malformed sha256 = %d", code)
+	}
+	if code := cancel("carol", "?sha256="+sha256Hex(data)); code != http.StatusForbidden {
+		t.Errorf("a reader = %d", code)
+	}
+	if r := e.reservation("alice", id); r == nil || r.State != reservations.StateRegistered {
+		t.Fatalf("before: %+v", r)
+	}
+	if code := cancel("bob", "?sha256="+sha256Hex(data)); code != http.StatusNoContent {
+		t.Errorf("with the sha256 = %d", code)
+	}
+	if r := e.reservation("alice", id); r == nil || r.State != reservations.StateCancelled {
+		t.Errorf("after: %+v", r)
+	}
+	if e.doBody(http.MethodPost, "/section/", "bob", `{"parent":"`+e.docID("guide")+`","name":"staged.png"}`).Code != http.StatusOK {
+		t.Error("the path is still reserved")
+	}
+
+	// only pending files: a rejected registration stays for its uploader
+	rejected := newReservationID(t)
+	if r := e.register("alice", fileItem(rejected, "guide/x.md", data))[0]; r.State != reservations.StateRejected {
+		t.Fatalf("register: %+v", r)
+	}
+	id = rejected
+	if code := cancel("bob", "?sha256="+sha256Hex(data)); code != http.StatusForbidden {
+		t.Errorf("a rejected registration = %d", code)
+	}
+}
+
 // A reservation blocks every other way to create something at its path
 func TestReservationBlocksCreation(t *testing.T) {
 	e := newSyncEnv(t)

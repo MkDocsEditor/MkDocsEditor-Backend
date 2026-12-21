@@ -519,7 +519,7 @@ func TestRenameRecords(t *testing.T) {
 	}
 
 	// cancelled: the records are inactive, but stay with the registration
-	if err = e.m.Cancel("bob", false, id1); err != nil {
+	if err = e.m.Cancel("bob", false, id1, ""); err != nil {
 		t.Fatal(err)
 	}
 	if got := e.m.RenameRecords(page); len(got) != 0 || e.m.RenamedFrom(page, "guide/image.png") || len(e.m.RenamePages()) != 0 {
@@ -556,7 +556,7 @@ func TestRenameRecords(t *testing.T) {
 	}
 
 	// the records go with the registration
-	if err = e.m.Cancel("bob", false, id1); err != nil {
+	if err = e.m.Cancel("bob", false, id1, ""); err != nil {
 		t.Fatal(err)
 	}
 	e.clock = e.clock.Add(Retention + time.Hour)

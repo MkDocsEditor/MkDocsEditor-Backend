@@ -10,6 +10,7 @@ package reservations
 
 import (
 	"context"
+	"crypto/subtle"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -732,11 +733,17 @@ func (m *Manager) Received(id string) (int64, bool) {
 	return r.Received, true
 }
 
-// Cancel gives up a file: the reservation and the received bytes are dropped. Only the uploader
-// or an admin may cancel. An unknown or finished reservation is no error.
-func (m *Manager) Cancel(accountID string, admin bool, id string) error {
+// Cancel gives up a file: the reservation and the received bytes are dropped. The uploader or an
+// admin may cancel. Another account may cancel a pending file when it gives the file's sha256
+// (sha, "" for none), which only a device that has the file knows: a device that discards the
+// staged files of another account, see docs/offline-resources.md section 16. An unknown or
+// finished reservation is no error.
+func (m *Manager) Cancel(accountID string, admin bool, id string, sha string) error {
 	if !ValidReservationID(id) {
 		return invalid("the reservation id must be a UUID in lowercase canonical form")
+	}
+	if sha != "" && !sha256Pattern.MatchString(sha) {
+		return invalid("sha256 must be 64 lowercase hex digits")
 	}
 	unlock := m.uploads.lock(id)
 	defer unlock()
@@ -746,9 +753,15 @@ func (m *Manager) Cancel(accountID string, admin bool, id string) error {
 		m.mu.Unlock()
 		return nil
 	}
+	byFile := false
 	if r.AccountID != accountID && !admin {
-		m.mu.Unlock()
-		return &Error{Kind: KindForbidden, Message: "only the uploader or an admin may cancel this upload"}
+		// the hashes are compared in constant time: the answer tells nothing about the sha256
+		byFile = sha != "" && r.pending() && r.Type == wiki.TypeResource &&
+			subtle.ConstantTimeCompare([]byte(sha), []byte(r.SHA256)) == 1
+		if !byFile {
+			m.mu.Unlock()
+			return &Error{Kind: KindForbidden, Message: "only the uploader, an admin or a device with the file may cancel this upload"}
+		}
 	}
 	c := r.clone()
 	c.State, c.UpdatedAt = StateCancelled, m.now().UTC()
@@ -756,6 +769,9 @@ func (m *Manager) Cancel(accountID string, admin bool, id string) error {
 	m.mu.Unlock()
 	if err != nil {
 		return err
+	}
+	if byFile {
+		log.Printf("Reservation %s of account %s was cancelled by account %s, which has the file", id, r.AccountID, accountID)
 	}
 	m.removePart(id)
 	m.sync.ReservationsChanged()

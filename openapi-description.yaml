@@ -3591,8 +3591,20 @@ paths:
       description: |
         The uploader (or an admin) drops the registration and the received bytes. Links to the
         path stay in the pages. Also `204` when the registration is unknown or finished.
+
+        Another editor may cancel a `registered` or `receiving` file with `sha256`, the hash of
+        the file: a device that discards the staged files of another account
+        (docs/offline-resources.md section 16). A wrong or missing hash answers `403`.
       operationId: deleteReservation
       tags: [ Reservations ]
+      parameters:
+        - name: sha256
+          in: query
+          required: false
+          description: "The sha256 of the file, 64 lowercase hex digits; lets another editor cancel it"
+          schema:
+            type: string
+            pattern: "^[0-9a-f]{64}$"
       responses:
         "204":
           description: "Cancelled, or nothing to cancel"

@@ -217,13 +217,14 @@ func (rs *RestService) headReservation(c *echo.Context) error {
 	return c.NoContent(http.StatusOK)
 }
 
-// DELETE /reservations/:id/: give up a file
+// DELETE /reservations/:id/: give up a file; ?sha256= lets another editor who has the file
+// cancel it
 func (rs *RestService) deleteReservation(c *echo.Context) error {
 	if err := rs.requireWrite(c); err != nil {
 		return err
 	}
 	user := UserFromContext(c)
-	if err := rs.reservations.Cancel(user.ID, user.IsAdmin(), c.Param(urlParamID)); err != nil {
+	if err := rs.reservations.Cancel(user.ID, user.IsAdmin(), c.Param(urlParamID), c.QueryParam("sha256")); err != nil {
 		return rs.reservationError(c, err)
 	}
 	return c.NoContent(http.StatusNoContent)
