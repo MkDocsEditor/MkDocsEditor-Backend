@@ -254,11 +254,24 @@ func (s *StateStore) CommitCompaction(meta *DocumentMeta, state []byte, generati
 		return err
 	}
 	// from here on the new epoch is committed: a crash is finished by recoverCompactions
-	if err = os.Rename(doc+stateNextSuffix, doc); err != nil {
+	if err = renameFile(doc+stateNextSuffix, doc); err != nil {
+		// nothing committed: the next start must not finish it over later edits
+		for _, f := range []string{doc + stateNextSuffix, metaFile + stateNextSuffix} {
+			if rerr := os.Remove(f); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+				log.Printf("Unable to remove %s of the compaction of %s that did not commit: %v", f, meta.Path, rerr)
+			}
+		}
 		return err
 	}
-	if err = os.Rename(metaFile+stateNextSuffix, metaFile); err != nil {
-		return fmt.Errorf("%w: %v", errCommitIncomplete, err)
+	var incomplete error
+	if err = renameFile(metaFile+stateNextSuffix, metaFile); err != nil {
+		// the new state is in place, so its meta must be too: the index follows it either
+		// way, and the next write of the meta removes the .next file (writeMeta)
+		if werr := wiki.WriteFileDurable(metaFile, bytes.NewReader(data)); werr != nil {
+			incomplete = fmt.Errorf("%w: %v; %v", errCommitIncomplete, err, werr)
+		} else if rerr := os.Remove(metaFile + stateNextSuffix); rerr != nil && !errors.Is(rerr, fs.ErrNotExist) {
+			log.Printf("Unable to remove the new meta of the compaction of %s: %v", meta.Path, rerr)
+		}
 	}
 	if err = syncDir(s.activeDir()); err != nil {
 		log.Printf("Unable to sync the state folder after the compaction of %s: %v", meta.Path, err)
@@ -272,8 +285,11 @@ func (s *StateStore) CommitCompaction(meta *DocumentMeta, state []byte, generati
 	} else if err = os.Remove(s.authorshipFile(s.activeDir(), meta.UUID)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		log.Printf("Unable to remove the authorship snapshot of the old epoch of %s: %v", meta.Path, err)
 	}
-	return nil
+	return incomplete
 }
+
+// renameFile is os.Rename, replaced by tests to make a step of the commit fail
+var renameFile = os.Rename
 
 // recoverCompactions finishes the compactions whose new state was complete when the server
 // stopped (a .json.next exists), and drops those that had not committed (only a .automerge.next)

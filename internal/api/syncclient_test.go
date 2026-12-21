@@ -198,6 +198,8 @@ type testClient struct {
 	baseHeads []string
 	// oldDoc is the document of the epoch before the last switch
 	oldDoc *automerge.Doc
+	// onArchived answers archived-epoch instead of answerArchivedEpoch, with mu held
+	onArchived func(c *testClient, m map[string]any)
 }
 
 func newTestClient(t *testing.T, env *syncEnv, user string) *testClient {
@@ -353,7 +355,11 @@ func (c *testClient) process(m map[string]any) {
 	case collab.MsgError:
 		c.errors = append(c.errors, m["code"].(string))
 	case collab.MsgArchivedEpoch:
-		c.answerArchivedEpoch(m)
+		if c.onArchived != nil {
+			c.onArchived(c, m)
+		} else {
+			c.answerArchivedEpoch(m)
+		}
 	}
 }
 

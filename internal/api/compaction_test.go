@@ -1,6 +1,7 @@
 package api
 
 import (
+	"encoding/base64"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -128,6 +129,15 @@ func TestArchivedEpochChangesMergePrecisely(t *testing.T) {
 	}
 	plain.disconnect()
 
+	// so does a reader, also with the feature
+	reader := newTestClient(t, e, "carol")
+	reader.epoch = oldEpoch
+	reader.connect(id, archivedFeature)
+	if reader.epoch != newEpoch || reader.baseHeads != nil {
+		t.Fatalf("reader: epoch %s, baseHeads %v", reader.epoch, reader.baseHeads)
+	}
+	reader.disconnect()
+
 	bob.connect(id, archivedFeature)
 	if bob.epoch != newEpoch {
 		t.Fatalf("bob is in epoch %s, want %s", bob.epoch, newEpoch)
@@ -170,7 +180,7 @@ func TestArchivedEpochChangesMergePrecisely(t *testing.T) {
 		t.Fatalf("after the second upload: %q", got)
 	}
 
-	// changes of another user's actor are refused
+	// changes of another user's actor are not merged: the client takes the coarse path
 	mallory := newTestClient(t, e, "alice")
 	mallory.epoch = oldEpoch
 	bob.mu.Lock()
@@ -189,11 +199,9 @@ func TestArchivedEpochChangesMergePrecisely(t *testing.T) {
 		t.Fatal(err)
 	}
 	mallory.doc = forged
-	if err = mallory.dial(id, archivedFeature); err != nil {
-		t.Fatal(err)
-	}
-	if code := mallory.waitClosed(); code != collab.CloseForbidden {
-		t.Fatalf("forged upload closed with %d", code)
+	mallory.connect(id, archivedFeature)
+	if mallory.epoch != newEpoch || mallory.baseHeads != nil {
+		t.Fatalf("forged upload: epoch %s, baseHeads %v", mallory.epoch, mallory.baseHeads)
 	}
 	if got := e.serverText("index.md"); strings.Contains(got, "forged") {
 		t.Fatalf("forged text merged: %q", got)
@@ -316,5 +324,128 @@ func TestArchivedEpochChain(t *testing.T) {
 		if !meta.Transferred {
 			t.Errorf("archive of %s not transferred", epoch)
 		}
+	}
+}
+
+// offlineAgainstCompaction sets up bob with two offline changes (the second depends on the first)
+// against an epoch that a compaction then replaced. It returns them and the new epoch.
+func offlineAgainstCompaction(t *testing.T, e *syncEnv, id string) (*testClient, []*automerge.Change, string) {
+	t.Helper()
+	alice := newTestClient(t, e, "alice")
+	alice.connect(id)
+	alice.growHistory("index.md", 200)
+	bob := newTestClient(t, e, "bob")
+	bob.connect(id)
+	bob.waitFor("the text", func() bool { return bob.textLocked() == "first line\nsecond line\n" })
+	uuid, oldEpoch := bob.uuidOf(), bob.epoch
+	bob.mu.Lock()
+	bob.serverHeads = bob.doc.Heads()
+	bob.mu.Unlock()
+	bob.disconnect()
+	bob.insertText(0, "one\n")
+	bob.appendText("two\n")
+	bob.mu.Lock()
+	changes, err := bob.doc.Changes(bob.serverHeads...)
+	bob.mu.Unlock()
+	if err != nil || len(changes) != 2 {
+		t.Fatalf("offline changes %d (%v)", len(changes), err)
+	}
+	alice.disconnect()
+	return bob, changes, waitForEpochChange(t, e, uuid, oldEpoch)
+}
+
+// sendArchivedChanges answers archived-epoch with the given changes. Caller holds mu.
+func (c *testClient) sendArchivedChanges(m map[string]any, changes ...*automerge.Change) {
+	_ = c.ws.WriteJSON(map[string]any{"type": collab.MsgArchivedChanges, "documentId": m["documentId"], "epoch": m["epoch"],
+		"heads": headsOf(c.doc), "changes": base64.StdEncoding.EncodeToString(automerge.SaveChanges(changes))})
+}
+
+// A change the archive lacks is asked for with missing, and the merge is still precise
+func TestArchivedEpochMissingChanges(t *testing.T) {
+	e := newSyncEnv(t)
+	startCompaction(e, 24*time.Hour, time.Hour)
+	e.writeFile("index.md", "first line\nsecond line\n")
+	id := e.docID("index.md")
+	bob, changes, newEpoch := offlineAgainstCompaction(t, e, id)
+
+	var missing []any
+	bob.onArchived = func(c *testClient, m map[string]any) {
+		if got := asSlice(m["missing"]); len(got) > 0 {
+			missing = got
+			c.sendArchivedChanges(m, changes[0])
+			return
+		}
+		c.sendArchivedChanges(m, changes[1])
+	}
+	bob.connect(id, archivedFeature)
+	if bob.epoch != newEpoch || bob.baseHeads == nil {
+		t.Fatalf("epoch %s (want %s), baseHeads %v", bob.epoch, newEpoch, bob.baseHeads)
+	}
+	if len(missing) != 1 || missing[0] != changes[0].Hash().String() {
+		t.Fatalf("missing %v, want [%s]", missing, changes[0].Hash())
+	}
+	want := "one\nfirst line\nsecond line\ntwo\n"
+	eventually(t, "the file", func() bool { return e.readFile("index.md") == want })
+}
+
+// A client that never sends what is missing gives up after 64 rounds and takes the coarse path;
+// its account then waits before the next upload
+func TestArchivedEpochGivesUpAfterRounds(t *testing.T) {
+	e := newSyncEnv(t)
+	startCompaction(e, 24*time.Hour, time.Hour)
+	e.writeFile("index.md", "first line\nsecond line\n")
+	id := e.docID("index.md")
+	bob, changes, newEpoch := offlineAgainstCompaction(t, e, id)
+
+	rounds := 0
+	bob.onArchived = func(c *testClient, m map[string]any) {
+		rounds++
+		c.sendArchivedChanges(m, changes[1])
+	}
+	bob.connect(id, archivedFeature)
+	if bob.epoch != newEpoch || bob.baseHeads != nil || rounds != 64 {
+		t.Fatalf("epoch %s (want %s), baseHeads %v, %d rounds", bob.epoch, newEpoch, bob.baseHeads, rounds)
+	}
+	if got := e.serverText("index.md"); strings.Contains(got, "one") || strings.Contains(got, "two") {
+		t.Fatalf("part of a given-up upload merged: %q", got)
+	}
+
+	again := newTestClient(t, e, "bob")
+	again.epoch = bob.oldDocEpoch(t)
+	if err := again.dial(id, archivedFeature); err != nil {
+		t.Fatal(err)
+	}
+	if code := again.waitClosed(); code != collab.CloseTryAgainLater {
+		t.Fatalf("second upload within the pause closed with %d", code)
+	}
+}
+
+// oldDocEpoch returns the epoch the client had before the last switch
+func (c *testClient) oldDocEpoch(t *testing.T) string {
+	t.Helper()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	for _, m := range c.messages {
+		if m["type"] == collab.MsgArchivedEpoch {
+			return m["epoch"].(string)
+		}
+	}
+	t.Fatal("no archived-epoch")
+	return ""
+}
+
+// A client that does not answer gives up after the timeout and takes the coarse path
+func TestArchivedEpochGivesUpAfterTimeout(t *testing.T) {
+	e := newSyncEnv(t)
+	startCompaction(e, 24*time.Hour, time.Hour)
+	e.ss.ArchiveUploadTimeout = 200 * time.Millisecond
+	e.writeFile("index.md", "first line\nsecond line\n")
+	id := e.docID("index.md")
+	bob, _, newEpoch := offlineAgainstCompaction(t, e, id)
+
+	bob.onArchived = func(*testClient, map[string]any) {}
+	bob.connect(id, archivedFeature)
+	if bob.epoch != newEpoch || bob.baseHeads != nil {
+		t.Fatalf("epoch %s (want %s), baseHeads %v", bob.epoch, newEpoch, bob.baseHeads)
 	}
 }

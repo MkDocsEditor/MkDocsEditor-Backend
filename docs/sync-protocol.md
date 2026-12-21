@@ -493,7 +493,7 @@ reconnect after 15 seconds without a message from the server.
 | 4001 | not authenticated (missing or invalid credentials or ticket, `hello` timeout) | log in again, get a new ticket |
 | 4003 | forbidden (actor id of another user, foreign changes) | generate a new actor id only if the server refused the binding; report the bug |
 | 1009 | sync message too large (`too-large`, see "Sync") | do not reconnect automatically: keep the local changes, tell the user |
-| 1013 | too many large sync messages, try again later (`rate-limited`, see "Sync") | reconnect with backoff, at least 10 seconds |
+| 1013 | too many large sync messages, or another upload against an archived epoch, try again later (`rate-limited`, see "Sync") | reconnect with backoff, at least 10 seconds |
 | 4004 | document not found or deleted | close the editor |
 | 4008 | heartbeat timeout | reconnect |
 | 4009 | document renamed | reconnect to `newDocumentId` |
@@ -1153,17 +1153,23 @@ or after a redirect, [references.md](references.md) section 7), whose archive ex
 2. **Nothing new.** If the sent heads are the archive's `heads` and it is `transferred`, the
    server answers `initial-content` with `baseHeads` at once, without loading the archive.
 3. **Merge.** Otherwise, under the archive lock and in a load slot, the server loads the
-   archive, drops the sent changes it has (by hash), checks that the actor of every other
-   change is bound to the account or unbound (else `foreign-actor`, as for a sync message),
-   and applies them. If the archive lacks changes they depend on (only when the server lost
-   changes it had acknowledged, in a crash within the 2-second save window, and the client
-   stayed offline through the compaction), it answers `archived-epoch` with those hashes in
-   `missing`. The client sends them with all their ancestors that are not ancestors of the
-   `archiveHeads` it has, so one round is enough; the server keeps what it got so far.
-4. **Giving up.** Above the limits (also summed over the rounds), after 64 rounds or after
-   60 seconds, the server drops the archive without saving anything of this upload, and sends
-   the current epoch's `initial-content` without `baseHeads`: the client takes the coarse
-   path, as after an expiry. Saving part of the upload would make that path apply it twice.
+   archive and drops the sent changes it has (by hash). If the archive lacks changes the others
+   depend on (only when the server lost changes it had acknowledged, in a crash within the
+   2-second save window, and the client stayed offline through the compaction), it answers
+   `archived-epoch` with those hashes in `missing`. The client sends them with all their
+   ancestors that are not ancestors of the `archiveHeads` it has, so one round is enough; the
+   server keeps what it got so far. When nothing is missing, it checks that the actor of every
+   change it lacks is bound to the account or unbound, binds the unbound ones, and applies
+   the changes.
+4. **Giving up.** Above the limits (also summed over the rounds), after 64 rounds, after
+   60 seconds, when the client's heads are not all there after the merge, or when a change
+   it lacks is by another account's actor, the server drops the archive without saving or
+   binding anything of this upload, logs why, and sends the current epoch's
+   `initial-content` without `baseHeads`: the client takes the coarse path, as after an
+   expiry. Saving part of the upload would make that path apply it twice. A change of
+   another account is not refused with `foreign-actor` as in a sync message: an honest
+   client has one when the server lost it in a crash, and would be refused on every
+   reconnect.
 5. **The text diff, on the archive side.** With `transferred: true`, the archive's text when it
    is loaded is the text at the last marker's archive heads. The server applies the new changes
    in groups: consecutive changes (in causal order) of one actor are applied together, and the
@@ -1261,7 +1267,11 @@ mutex. The archive lock is never taken while holding `s.mu`.
   `s.mu` and the current document's `ds.mu` only for the fork, the splices and the merge.
   During `missing` rounds the archive stays loaded and keeps its slot: a slow client can make
   other returning clients wait, for at most the 60 seconds of step 4. These rounds only
-  follow a crash that lost acknowledged changes.
+  follow a crash that lost acknowledged changes, but any writer can force them with an
+  unknown dependency. So an account has one upload at a time, and after one that needed
+  `missing` rounds or gave up it waits a minute before the next: meanwhile the server
+  answers `error` with code `rate-limited` and closes with 1013 (try again later), and the
+  client reconnects with backoff.
 - The daily maintenance only try-locks the archive lock of each uuid and skips a busy one
   until the next run.
 
@@ -1304,7 +1314,7 @@ The clients must change before compaction is turned on (no compatibility path):
   - answer `missing` with the changes since the `archiveHeads` it has (automerge-java 0.0.9
     has no `getChangeByHash`; web may use it, with the ancestors);
   - after a reconnect, upload again (the server drops what it has); after `error` with code
-    `internal`, reconnect with backoff;
+    `internal`, or `rate-limited` with close code 1013, reconnect with backoff;
   - take the diff base from `baseHeads` whenever `initial-content` has them; without
     `baseHeads`, take the coarse different-epoch path from the server heads;
   - take a new actor id at the switch to the new epoch (both clients do already).

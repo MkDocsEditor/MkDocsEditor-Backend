@@ -58,6 +58,17 @@ type historyState struct {
 	locksMu sync.Mutex
 	// locks are the archive locks by uuid
 	locks map[string]*sync.Mutex
+
+	uploadsMu sync.Mutex
+	// uploads are the exchanges with clients of archived epochs by account: one at a time,
+	// and a pause after one that cost rounds or gave up
+	uploads map[string]*accountUploads
+}
+
+// accountUploads is the state of the archive exchanges of an account
+type accountUploads struct {
+	active bool
+	until  time.Time
 }
 
 // archiveLoad allows one archived epoch in memory at a time, on top of a slot of loadSlots
@@ -233,7 +244,8 @@ func (s *SyncServer) compactionWorker() {
 	}
 }
 
-// compactionHook is called by compactions at their stages, for tests
+// compactionHook is called by compactions at their stages, for tests only. It is a package
+// variable: tests that set it must not run in parallel with other compactions.
 var compactionHook func(stage string, uuid string)
 
 func callCompactionHook(stage string, uuid string) {
@@ -476,15 +488,22 @@ func parseMarker(message string, epoch string) ([]automerge.ChangeHash, bool) {
 
 // findMarker returns the last transfer marker of an epoch in a document and the archive heads it
 // names. cached is a hint (the hash the sidecar remembers); the changes after it are searched for
-// a newer marker, since the sidecar may be older than the document after a crash.
-func findMarker(doc *automerge.Doc, cached string, epoch string) (automerge.ChangeHash, []automerge.ChangeHash, error) {
+// a newer marker, since the sidecar may be older than the document after a crash. Only changes
+// of server actors count: anyone who may write could commit a change with such a message.
+func (s *SyncServer) findMarker(doc *automerge.Doc, cached string, epoch string) (automerge.ChangeHash, []automerge.ChangeHash, error) {
+	marker := func(ch *automerge.Change) ([]automerge.ChangeHash, bool) {
+		if s.actors.Owner(ch.ActorID()) != ActorUserServer {
+			return nil, false
+		}
+		return parseMarker(ch.Message(), epoch)
+	}
 	var found automerge.ChangeHash
 	var heads []automerge.ChangeHash
 	var since []automerge.ChangeHash
 	if cached != "" {
 		if h, err := automerge.NewChangeHash(cached); err == nil {
 			if ch, err := doc.Change(h); err == nil {
-				if hh, ok := parseMarker(ch.Message(), epoch); ok {
+				if hh, ok := marker(ch); ok {
 					found, heads, since = h, hh, []automerge.ChangeHash{h}
 				}
 			}
@@ -495,7 +514,7 @@ func findMarker(doc *automerge.Doc, cached string, epoch string) (automerge.Chan
 		return found, nil, err
 	}
 	for _, ch := range changes {
-		if hh, ok := parseMarker(ch.Message(), epoch); ok {
+		if hh, ok := marker(ch); ok {
 			found, heads = ch.Hash(), hh
 		}
 	}

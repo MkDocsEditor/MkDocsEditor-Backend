@@ -2,10 +2,12 @@ package collab
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -358,5 +360,278 @@ func TestArchiveTransferIsIdempotent(t *testing.T) {
 	}
 	if got := s.store.Meta("index.md").TransferMarkers[meta.Epoch]; got == "" {
 		t.Error("no cached transfer marker")
+	}
+}
+
+// Archive names hold only letters, digits, - and _: the epoch can come from a client
+func TestArchiveNames(t *testing.T) {
+	store, err := NewStateStore(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range [][2]string{{"u", ""}, {"", "e"}, {"u", "../x"}, {"u", "a.b"}, {"u/x", "e"}, {"u", `a\b`}, {"u", "*"}, {"u", string(make([]byte, 65))}} {
+		if _, err := store.archiveName(bad[0], bad[1]); err == nil {
+			t.Errorf("archiveName(%q, %q) accepted", bad[0], bad[1])
+		}
+		if store.ArchiveMetaOf(bad[0], bad[1]) != nil {
+			t.Errorf("ArchiveMetaOf(%q, %q) found something", bad[0], bad[1])
+		}
+	}
+	if _, err := store.archiveName("0123abcd-ef", "Epoch_1"); err != nil {
+		t.Error(err)
+	}
+}
+
+// LoadChange refuses bytes that are no change, and the upload scan refuses more changes than
+// its limit, summed over calls
+func TestUploadedChangesAreChecked(t *testing.T) {
+	for _, garbage := range [][]byte{nil, []byte("garbage"), {0x85, 0x6f, 0x4a, 0x83, 1, 2, 3, 4, 1, 0}} {
+		if _, err := automerge.LoadChange(garbage); err == nil {
+			t.Errorf("LoadChange(%x) accepted", garbage)
+		}
+	}
+	doc := automerge.New()
+	for i := range 3 {
+		if err := doc.Path(ContentKey).Set(fmt.Sprint(i)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := doc.Commit("c"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	changes, err := doc.Changes()
+	if err != nil {
+		t.Fatal(err)
+	}
+	lim := syncMessageLimits()
+	lim.changes = 2
+	scan := &docScan{lim: lim}
+	chunks, err := scanChangeChunks(automerge.SaveChanges(changes[:2]), scan)
+	if err != nil || len(chunks) != 2 {
+		t.Fatalf("%d chunks (%v)", len(chunks), err)
+	}
+	for i, chunk := range chunks {
+		ch, err := automerge.LoadChange(chunk)
+		if err != nil || ch.Hash() != changes[i].Hash() {
+			t.Fatalf("chunk %d: %v", i, err)
+		}
+	}
+	if _, err = scanChangeChunks(changes[2].Save(), scan); !isScanLimit(err) {
+		t.Errorf("the third change: %v, want a limit", err)
+	}
+	if _, err = scanChangeChunks([]byte("garbage that is long"), &docScan{lim: syncMessageLimits()}); err == nil {
+		t.Error("garbage accepted")
+	}
+}
+
+// When the rename of the new state fails, nothing of the compaction stays; when the rename of
+// the new meta fails, the meta is written in place and the index follows the new epoch
+func TestCompactionCommitFailures(t *testing.T) {
+	failRename := func(t *testing.T, suffix string) {
+		renameFile = func(from string, to string) error {
+			if strings.HasSuffix(from, suffix) {
+				return errors.New("rename fails")
+			}
+			return os.Rename(from, to)
+		}
+		t.Cleanup(func() { renameFile = os.Rename })
+	}
+	t.Run("state", func(t *testing.T) {
+		s, d, stateDir := historyServer(t)
+		growDocument(t, s, d, 200)
+		meta := s.store.Meta("index.md")
+		failRename(t, stateDocSuffix+stateNextSuffix)
+		s.compact(meta.UUID)
+		if got := s.store.Meta("index.md"); got.Epoch != meta.Epoch {
+			t.Fatalf("epoch %s, want %s", got.Epoch, meta.Epoch)
+		}
+		if s.store.ArchiveMetaOf(meta.UUID, meta.Epoch) != nil {
+			t.Error("archive kept")
+		}
+		assertNoNextFiles(t, filepath.Join(stateDir, stateDocumentsDir))
+		store, err := NewStateStore(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := store.Meta("index.md"); got.Epoch != meta.Epoch {
+			t.Fatalf("after a restart: epoch %s, want %s", got.Epoch, meta.Epoch)
+		}
+	})
+	t.Run("meta", func(t *testing.T) {
+		s, d, stateDir := historyServer(t)
+		growDocument(t, s, d, 200)
+		meta := s.store.Meta("index.md")
+		generation := s.store.Generation(meta.UUID)
+		failRename(t, stateMetaSuffix+stateNextSuffix)
+		s.compact(meta.UUID)
+		next := s.store.Meta("index.md")
+		if next.Epoch == meta.Epoch || s.store.Generation(meta.UUID) == generation {
+			t.Fatalf("index not at the new epoch: %+v", next)
+		}
+		if s.store.ArchiveMetaOf(meta.UUID, meta.Epoch) == nil {
+			t.Error("archive dropped")
+		}
+		assertNoNextFiles(t, filepath.Join(stateDir, stateDocumentsDir))
+		text, _, err := s.ReadContent(d)
+		if err != nil || text != "# Home\nline 0\nline 1\n" {
+			t.Fatalf("text %q (%v)", text, err)
+		}
+		store, err := NewStateStore(stateDir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := store.Meta("index.md"); got.Epoch != next.Epoch {
+			t.Fatalf("after a restart: epoch %s, want %s", got.Epoch, next.Epoch)
+		}
+	})
+}
+
+func assertNoNextFiles(t *testing.T, dir string) {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), stateNextSuffix) {
+			t.Errorf("%s left over", e.Name())
+		}
+	}
+}
+
+// archivedClientChange returns a change of the actor against the archived epoch
+func archivedClientChange(t *testing.T, s *SyncServer, meta *DocumentMeta, actor string, text string) (*ArchiveMeta, *automerge.Doc, []*automerge.Change) {
+	t.Helper()
+	archive, state, err := s.store.LoadArchive(meta.UUID, meta.Epoch)
+	if err != nil {
+		t.Fatal(err)
+	}
+	doc, err := automerge.Load(state)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client, err := doc.Fork()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = client.SetActorID(actor); err != nil {
+		t.Fatal(err)
+	}
+	if err = client.Path(ContentKey).Text().Insert(0, text); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = client.Commit("offline"); err != nil {
+		t.Fatal(err)
+	}
+	changes, err := client.Changes(doc.Heads()...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return archive, doc, changes
+}
+
+// A change with the message of a transfer marker by anyone but the server is no marker
+func TestForgedTransferMarkerIsIgnored(t *testing.T) {
+	s, d, _ := historyServer(t)
+	growDocument(t, s, d, 200)
+	meta := s.store.Meta("index.md")
+	s.compact(meta.UUID)
+	err := s.withSession(d, func(ds *docSession) error {
+		if err := ds.doc.SetActorID("dddd"); err != nil {
+			return err
+		}
+		head := ds.doc.Heads()[0]
+		if _, err := ds.doc.Commit(markerMessage(meta.Epoch, []automerge.ChangeHash{head}), automerge.CommitOptions{AllowEmpty: true}); err != nil {
+			return err
+		}
+		ds.scheduleFlushLocked()
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive, doc, changes := archivedClientChange(t, s, meta, "cccc", "offline\n")
+	if _, err = s.transferArchive(meta.UUID, archive, doc, changes); err != nil {
+		t.Fatal(err)
+	}
+	if text, _, err := s.ReadContent(d); err != nil || text != "offline\n# Home\nline 0\nline 1\n" {
+		t.Fatalf("text %q (%v)", text, err)
+	}
+}
+
+// renameStub records the rename records copied to a fresh actor
+type renameStub struct{ copied [][3]string }
+
+func (r *renameStub) IsReserved(string) bool               { return false }
+func (r *renameStub) Blocks(string) bool                   { return false }
+func (r *renameStub) ReservedBelow(string) []string        { return nil }
+func (r *renameStub) Move(string, string)                  {}
+func (r *renameStub) RenameRecords(string) []RenameRecord  { return nil }
+func (r *renameStub) StoreRename(RenameRecord)             {}
+func (r *renameStub) RenamedFrom(string, string) bool      { return false }
+func (r *renameStub) HasRenameActor(string, []string) bool { return false }
+func (r *renameStub) RenamePages() []string                { return nil }
+func (r *renameStub) HasRenameRecords(string) bool         { return false }
+func (r *renameStub) PageMoved(string, []string)           {}
+func (r *renameStub) CopyRenameActor(page, from, to string) {
+	r.copied = append(r.copied, [3]string{page, from, to})
+}
+
+// An actor that already wrote in the current epoch after the marker transfers with a fresh
+// actor of the same account and app token, and its rename records follow it
+func TestTransferUsesFreshActorWhenTheActorWroteMeanwhile(t *testing.T) {
+	s, d, _ := historyServer(t)
+	stub := &renameStub{}
+	s.SetReservations(stub)
+	actor := "cccc"
+	if err := s.actors.store.StoreActorBinding(actor, auth.ActorBinding{Subject: "acc", AppTokenID: "tok", AppTokenName: "Claude"}); err != nil {
+		t.Fatal(err)
+	}
+	s.actors.actors[actor] = auth.ActorBinding{Subject: "acc", AppTokenID: "tok", AppTokenName: "Claude"}
+	growDocument(t, s, d, 200)
+	meta := s.store.Meta("index.md")
+	s.compact(meta.UUID)
+	err := s.withSession(d, func(ds *docSession) error {
+		if err := ds.doc.SetActorID(actor); err != nil {
+			return err
+		}
+		if err := ds.doc.Path(ContentKey).Text().Append("live\n"); err != nil {
+			return err
+		}
+		if _, err := ds.doc.Commit("live"); err != nil {
+			return err
+		}
+		ds.scheduleFlushLocked()
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	archive, doc, changes := archivedClientChange(t, s, meta, actor, "offline\n")
+	if _, err = s.transferArchive(meta.UUID, archive, doc, changes); err != nil {
+		t.Fatal(err)
+	}
+	if text, _, err := s.ReadContent(d); err != nil || text != "offline\n# Home\nline 0\nline 1\nlive\n" {
+		t.Fatalf("text %q (%v)", text, err)
+	}
+	if len(stub.copied) != 1 || stub.copied[0][0] != meta.UUID || stub.copied[0][1] != actor {
+		t.Fatalf("copied rename records %v", stub.copied)
+	}
+	fresh := stub.copied[0][2]
+	if b, ok := s.actors.Binding(fresh); !ok || b.Subject != "acc" || b.AppTokenID != "tok" || b.AppTokenName != "Claude" {
+		t.Fatalf("fresh actor %s bound to %+v", fresh, b)
+	}
+	err = s.withSession(d, func(ds *docSession) error {
+		all, err := ds.doc.Changes()
+		if err != nil {
+			return err
+		}
+		if !slices.ContainsFunc(all, func(ch *automerge.Change) bool { return ch.ActorID() == fresh }) {
+			t.Error("no change of the fresh actor")
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
 }

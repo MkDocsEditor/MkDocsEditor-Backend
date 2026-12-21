@@ -1,6 +1,7 @@
 package collab
 
 import (
+	"cmp"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -24,6 +25,9 @@ const (
 	archiveUploadTimeout = 60 * time.Second
 	// maxArchiveRounds limits the rounds of missing changes
 	maxArchiveRounds = 64
+	// archiveCooldown is the pause of an account after an exchange that needed rounds of
+	// missing changes or gave up: it held the only archive slot meanwhile
+	archiveCooldown = time.Minute
 )
 
 var (
@@ -116,6 +120,57 @@ func (s *SyncServer) acquireArchiveSlots() bool {
 // close.
 func (c *wsConn) mergeArchived(documentID string, uuid string, epoch string) ([]string, bool) {
 	s := c.server
+	if !s.beginUpload(c.user.ID) {
+		c.sendError(ErrCodeRateLimited, "another upload of changes against an archived epoch runs: try again later")
+		c.close(CloseTryAgainLater, "upload busy")
+		return nil, false
+	}
+	costly := false
+	defer func() { s.endUpload(c.user.ID, costly) }()
+	heads, ok, rounds := c.exchangeArchived(documentID, uuid, epoch)
+	costly = rounds > 1 || ok && heads == nil && rounds > 0
+	return heads, ok
+}
+
+// beginUpload starts the archive exchange of an account; false while another one runs or
+// during the pause after a costly one
+func (s *SyncServer) beginUpload(accountID string) bool {
+	h := &s.history
+	h.uploadsMu.Lock()
+	defer h.uploadsMu.Unlock()
+	if h.uploads == nil {
+		h.uploads = map[string]*accountUploads{}
+	}
+	u := h.uploads[accountID]
+	if u == nil {
+		u = &accountUploads{}
+		h.uploads[accountID] = u
+	}
+	if u.active || time.Now().Before(u.until) {
+		return false
+	}
+	u.active = true
+	return true
+}
+
+// endUpload ends the archive exchange of an account, with a pause after a costly one
+func (s *SyncServer) endUpload(accountID string, costly bool) {
+	h := &s.history
+	h.uploadsMu.Lock()
+	defer h.uploadsMu.Unlock()
+	u := h.uploads[accountID]
+	u.active = false
+	if costly {
+		u.until = time.Now().Add(archiveCooldown)
+	} else if time.Now().After(u.until) {
+		delete(h.uploads, accountID)
+	}
+}
+
+// exchangeArchived is mergeArchived after the check of the account; it also returns the
+// rounds the exchange took
+func (c *wsConn) exchangeArchived(documentID string, uuid string, epoch string) ([]string, bool, int) {
+	s := c.server
 	lock := s.archiveLock(uuid)
 	lock.Lock()
 	defer lock.Unlock()
@@ -124,44 +179,40 @@ func (c *wsConn) mergeArchived(documentID string, uuid string, epoch string) ([]
 	u.meta = s.store.ArchiveMetaOf(uuid, epoch)
 	if u.meta == nil {
 		// expired meanwhile
-		return nil, true
+		return nil, true, 0
 	}
 	c.send(&ArchivedEpochMessage{Type: MsgArchivedEpoch, DocumentID: documentID, Epoch: epoch, ArchiveHeads: u.meta.Heads})
 	deadline := time.Now().Add(s.ArchiveUploadTimeout)
 	for round := 1; ; round++ {
 		msg, ok := c.readArchivedChanges(deadline)
 		if !ok {
-			return nil, false
+			return nil, false, round
 		}
 		if msg == nil {
 			log.Printf("%s: gave up the changes of %s against the archived epoch %s: timeout", c.clientID, c.user.Username, epoch)
-			return nil, true
+			return nil, true, round
 		}
 		if msg.Epoch != epoch {
 			c.fail(CloseProtocolError, ErrCodeBadRequest, "archived-changes for another epoch")
-			return nil, false
+			return nil, false, round
 		}
 		heads, missing, err := c.receiveArchived(u, msg, round)
 		switch {
 		case errors.Is(err, errGiveUp):
 			log.Printf("%s: gave up the changes of %s against the archived epoch %s", c.clientID, c.user.Username, epoch)
-			return nil, true
-		case errors.Is(err, ErrForeignActor):
-			c.rejectSync(metrics.RejectForeignActor, "")
-			c.fail(CloseForbidden, ErrCodeForeignActor, err.Error())
-			return nil, false
+			return nil, true, round
 		case errors.Is(err, errBadUpload):
 			c.fail(CloseProtocolError, ErrCodeBadRequest, err.Error())
-			return nil, false
+			return nil, false, round
 		case err != nil:
 			log.Printf("%s: unable to merge the changes of %s against the archived epoch %s: %v", c.clientID, c.user.Username, epoch, err)
 			c.fail(CloseInternalError, ErrCodeInternal, "unable to merge the changes of the archived epoch")
-			return nil, false
+			return nil, false, round
 		}
 		if len(missing) > 0 {
 			if round >= maxArchiveRounds {
 				log.Printf("%s: gave up the changes of %s against the archived epoch %s after %d rounds", c.clientID, c.user.Username, epoch, round)
-				return nil, true
+				return nil, true, round
 			}
 			c.send(&ArchivedEpochMessage{Type: MsgArchivedEpoch, DocumentID: documentID, Epoch: epoch, ArchiveHeads: u.meta.Heads, Missing: missing})
 			continue
@@ -178,13 +229,13 @@ func (c *wsConn) mergeArchived(documentID string, uuid string, epoch string) ([]
 				metrics.DocumentArchiveTransfers.WithLabelValues(metrics.ResultError).Inc()
 				log.Printf("%s: unable to transfer the changes of the archived epoch %s of %s: %v", c.clientID, epoch, uuid, err)
 				c.fail(CloseInternalError, ErrCodeInternal, "unable to merge the changes of the archived epoch")
-				return nil, false
+				return nil, false, round
 			}
 			metrics.DocumentArchiveTransfers.WithLabelValues(metrics.ResultOK).Inc()
 			s.refreshArchiveGauges()
 			heads = msg.Heads
 		}
-		return heads, true
+		return heads, true, round
 	}
 }
 
@@ -280,10 +331,7 @@ func (c *wsConn) receiveArchived(u *archiveUpload, msg *ArchivedChangesMessage, 
 		if _, err := u.doc.Change(ch.Hash()); err == nil {
 			continue
 		}
-		if _, err := s.actors.Bind(ch.ActorID(), c.user.ID); err != nil {
-			if errors.Is(err, ErrForeignActor) {
-				return nil, nil, fmt.Errorf("%w: the changes contain changes of another user's actor %s", ErrForeignActor, ch.ActorID())
-			}
+		if err := ValidateActorID(ch.ActorID()); err != nil {
 			return nil, nil, fmt.Errorf("%w: %v", errBadUpload, err)
 		}
 		u.pending[ch.Hash().String()] = ch
@@ -316,6 +364,25 @@ func (c *wsConn) receiveArchived(u *archiveUpload, msg *ArchivedChangesMessage, 
 	heads, _ := parseHeads(msg.Heads)
 	for _, h := range heads {
 		if !known(h) {
+			return nil, nil, errGiveUp
+		}
+	}
+	// the actors last, so a give-up binds nothing. A change of another user's actor is not
+	// refused like in a sync message: an honest client has it when the server lost it in a
+	// crash, and would be refused on every reconnect. It takes the coarse path instead.
+	actors := map[string]bool{}
+	for _, ch := range u.pending {
+		actors[ch.ActorID()] = true
+	}
+	for actor := range actors {
+		if owner := s.actors.Owner(actor); owner != "" && owner != c.user.ID {
+			log.Printf("%s: the changes of %s against the archived epoch contain changes of the actor %s of %s", c.clientID, c.user.Username, actor, owner)
+			return nil, nil, errGiveUp
+		}
+	}
+	for actor := range actors {
+		if _, err := s.actors.Bind(actor, c.user.ID); err != nil {
+			log.Printf("%s: unable to bind the actor %s of the changes against the archived epoch: %v", c.clientID, actor, err)
 			return nil, nil, errGiveUp
 		}
 	}
@@ -476,7 +543,7 @@ func (s *SyncServer) peekMarker(uuid string, current *DocumentMeta, target strin
 		if err != nil {
 			return nil, err
 		}
-		_, heads, err := findMarker(doc, meta.TransferMarkers[epoch], epoch)
+		_, heads, err := s.findMarker(doc, meta.TransferMarkers[epoch], epoch)
 		return heads, err
 	}
 	d := s.treeManager.GetDocument(s.treeManager.IDOfRelPath(current.Path))
@@ -489,7 +556,7 @@ func (s *SyncServer) peekMarker(uuid string, current *DocumentMeta, target strin
 			return fmt.Errorf("the document %s changed", current.Path)
 		}
 		var err error
-		_, heads, err = findMarker(ds.doc, ds.meta.TransferMarkers[epoch], epoch)
+		_, heads, err = s.findMarker(ds.doc, ds.meta.TransferMarkers[epoch], epoch)
 		return err
 	})
 	return heads, err
@@ -599,20 +666,42 @@ func actorsSince(doc *automerge.Doc, heads ...automerge.ChangeHash) (map[string]
 	return out, nil
 }
 
-// newActorFor creates a new actor of the subject of another actor
+// newActorFor creates a new actor of the subject of another actor, with the label of its app
+// token if it has one
 func (s *SyncServer) newActorFor(actor string) (string, error) {
-	owner := s.actors.Owner(actor)
-	if owner == "" || strings.HasPrefix(owner, ":") {
-		return s.actors.NewServerActor(cmpOr(owner, ActorUserServer))
+	b, _ := s.actors.Binding(actor)
+	if b.Subject == "" || strings.HasPrefix(b.Subject, ":") {
+		return s.actors.NewServerActor(cmp.Or(b.Subject, ActorUserServer))
 	}
-	return s.actors.NewAgentActor(Agent{AccountID: owner})
+	return s.actors.NewAgentActor(Agent{AccountID: b.Subject, TokenID: b.AppTokenID, TokenName: b.AppTokenName})
 }
 
-func cmpOr(a, b string) string {
-	if a != "" {
-		return a
+// transferActors returns the actor a transfer writes the changes of an actor with: the same,
+// or one new actor per actor that already wrote after the marker (two writers with one actor
+// would break the document), whose rename records follow it. announce is called once per
+// actor.
+func (s *SyncServer) transferActors(uuid string, relPath string, taken map[string]bool, announce func(actor string)) func(string) (string, error) {
+	replaced := map[string]string{}
+	return func(actor string) (string, error) {
+		if r, ok := replaced[actor]; ok {
+			return r, nil
+		}
+		use := actor
+		if taken[actor] {
+			fresh, err := s.newActorFor(actor)
+			if err != nil {
+				return "", err
+			}
+			log.Printf("The actor %s of a transfer into %s has changes after the marker, using %s", actor, relPath, fresh)
+			if s.reservations != nil {
+				s.reservations.CopyRenameActor(uuid, actor, fresh)
+			}
+			use = fresh
+		}
+		replaced[actor] = use
+		announce(use)
+		return use, nil
 	}
-	return b
 }
 
 // transferIntoLive applies the groups to the current document at the marker, merges them and
@@ -627,7 +716,7 @@ func (s *SyncServer) transferIntoLive(uuid string, relPath string, target string
 		if ds.meta.UUID != uuid || ds.meta.Epoch != target {
 			return fmt.Errorf("the document %s changed", relPath)
 		}
-		marker, heads, err := findMarker(ds.doc, ds.meta.TransferMarkers[epoch], epoch)
+		marker, heads, err := s.findMarker(ds.doc, ds.meta.TransferMarkers[epoch], epoch)
 		if err != nil {
 			return err
 		}
@@ -638,28 +727,9 @@ func (s *SyncServer) transferIntoLive(uuid string, relPath string, target string
 		if err != nil {
 			return err
 		}
-		replaced := map[string]string{}
-		actorFor := func(actor string) (string, error) {
-			if r, ok := replaced[actor]; ok {
-				return r, nil
-			}
-			use := actor
-			if taken[actor] {
-				// two writers with one actor would break the document
-				fresh, err := s.newActorFor(actor)
-				if err != nil {
-					return "", err
-				}
-				log.Printf("The actor %s of a transfer into %s has changes after the marker, using %s", actor, relPath, fresh)
-				if s.reservations != nil {
-					s.reservations.CopyRenameActor(uuid, actor, fresh)
-				}
-				use = fresh
-			}
-			replaced[actor] = use
-			ds.announceActorLocked(use, s.actors.Owner(use), nil)
-			return use, nil
-		}
+		actorFor := s.transferActors(uuid, relPath, taken, func(actor string) {
+			ds.announceActorLocked(actor, s.actors.Owner(actor), nil)
+		})
 		fork, newMarker, err := s.applyTransfer(ds.doc, marker, groups, epoch, archiveHeads, actorFor)
 		if err != nil {
 			return err
@@ -700,7 +770,7 @@ func (s *SyncServer) transferIntoArchive(uuid string, target string, epoch strin
 	if err != nil {
 		return err
 	}
-	marker, heads, err := findMarker(doc, meta.TransferMarkers[epoch], epoch)
+	marker, heads, err := s.findMarker(doc, meta.TransferMarkers[epoch], epoch)
 	if err != nil {
 		return err
 	}
@@ -711,12 +781,7 @@ func (s *SyncServer) transferIntoArchive(uuid string, target string, epoch strin
 	if err != nil {
 		return err
 	}
-	actorFor := func(actor string) (string, error) {
-		if taken[actor] {
-			return s.newActorFor(actor)
-		}
-		return actor, nil
-	}
+	actorFor := s.transferActors(uuid, meta.Path, taken, func(string) {})
 	fork, newMarker, err := s.applyTransfer(doc, marker, groups, epoch, archiveHeads, actorFor)
 	if err != nil {
 		return err
@@ -779,6 +844,11 @@ func (s *SyncServer) RunHistoryMaintenance() {
 		if !lock.TryLock() {
 			continue
 		}
+		// the listing is older than the lock: an upload may have changed the archives since
+		if !s.archiveExpirable(a.Meta.UUID, a.Meta.Epoch) {
+			lock.Unlock()
+			continue
+		}
 		err = s.store.DeleteArchive(a.Meta.UUID, a.Meta.Epoch)
 		lock.Unlock()
 		if err != nil {
@@ -797,6 +867,23 @@ func (s *SyncServer) RunHistoryMaintenance() {
 		}
 	}
 	s.refreshArchiveGauges()
+}
+
+// archiveExpirable reports whether an archive may be deleted: its changes are transferred, and
+// no older archive still has to transfer into it. The caller holds the archive lock.
+func (s *SyncServer) archiveExpirable(uuid string, epoch string) bool {
+	meta := s.store.ArchiveMetaOf(uuid, epoch)
+	if meta == nil || !meta.Transferred {
+		return false
+	}
+	archives, err := s.store.Archives()
+	if err != nil {
+		log.Printf("Unable to list the archived epochs: %v", err)
+		return false
+	}
+	return !slices.ContainsFunc(archives, func(o ArchiveInfo) bool {
+		return o.Meta.UUID == uuid && o.Meta.ReplacedBy == epoch && !o.Meta.Transferred
+	})
 }
 
 // retryTransfer transfers an archive whose changes are not transferred yet

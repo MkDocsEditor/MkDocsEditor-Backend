@@ -220,7 +220,7 @@ var (
 	DocumentOperations = factory.NewHistogram(prometheus.HistogramOpts{
 		Namespace: Namespace,
 		Name:      "document_operations",
-		Help:      "Operations of the saved Automerge state at each flush.",
+		Help:      "Operations of the saved Automerge state at each save.",
 		Buckets:   prometheus.ExponentialBuckets(1000, 4, 9),
 	})
 

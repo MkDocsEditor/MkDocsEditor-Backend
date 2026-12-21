@@ -300,7 +300,7 @@ func (s *SyncServer) writeAuthorshipSnapshot(uuid string, epoch string, state *a
 	}
 	data, err := json.Marshal(snapshotOf(state, epoch))
 	if err == nil {
-		err = s.store.SaveAuthorship(uuid, data)
+		err = s.store.SaveAuthorship(uuid, epoch, data)
 	}
 	if err != nil {
 		log.Printf("Unable to save the authorship snapshot %s: %v", uuid, err)

@@ -255,11 +255,11 @@ func (s *StateStore) LoadAuthorship(uuid string) ([]byte, error) {
 
 // SaveAuthorship writes the authorship snapshot of a document. It does nothing if the document was
 // deleted or got a new epoch since, so a job that finishes late leaves no file behind.
-func (s *StateStore) SaveAuthorship(uuid string, data []byte) error {
+func (s *StateStore) SaveAuthorship(uuid string, epoch string, data []byte) error {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 	for _, meta := range s.index {
-		if meta.UUID == uuid {
+		if meta.UUID == uuid && meta.Epoch == epoch {
 			return wiki.WriteFile(s.authorshipFile(s.activeDir(), uuid), data)
 		}
 	}
@@ -411,7 +411,16 @@ func (s *StateStore) writeMeta(dir string, meta *DocumentMeta) error {
 	if err != nil {
 		return err
 	}
-	return wiki.WriteFile(s.metaFile(dir, meta.UUID), data)
+	name := s.metaFile(dir, meta.UUID)
+	if err = wiki.WriteFile(name, data); err != nil {
+		return err
+	}
+	// a compaction whose meta could not be renamed left it (CommitCompaction): the next start
+	// must not put that older meta back
+	if err = os.Remove(name + stateNextSuffix); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		log.Printf("Unable to remove the leftover %s: %v", name+stateNextSuffix, err)
+	}
+	return nil
 }
 
 // Move updates the path of the document at oldPath, or of every document below it for a folder
