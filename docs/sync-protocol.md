@@ -33,10 +33,12 @@ Edits must never be lost. That includes edits made offline, edits made while the
 restarts, and edits that race with external changes on disk. This is the reason for
 using Automerge. Every part of this design follows from it:
 
-- The server never truncates, resets or compacts the Automerge history of a document.
-  It starts a new epoch only when its saved state is gone (see
-  [Epochs](#epochs-and-offline-edits)), and even then the client re-applies its
-  unsynced edits.
+- The server never truncates or resets the Automerge history of a document in place. It
+  starts a new epoch when its saved state is gone, and when the history has grown so large
+  that loading it gets slow ([History size and compaction](#history-size-and-compaction)).
+  After a compaction it keeps the old epoch for six months and merges changes made
+  against it precisely. After a lost state, or once the old epoch is gone, the client
+  re-applies its unsynced edits as a text diff (see [Epochs](#epochs-and-offline-edits)).
 - The server never writes a file, and never commits one, without first merging the
   file's current disk content into the document (see [Disk writes](#disk-writes)).
 - Clients persist their document and the heads the server is known to have, so they
@@ -216,10 +218,12 @@ endpoints require authentication.
   server adopts that whole history as a new lineage at the page's registration, with the
   page's `reservationId` as its uuid ([offline-resources.md](offline-resources.md) section 7).
 - Each server document lineage has an **epoch**, a random id created together with the
-  document. It changes only when the server starts a new lineage because its saved state
-  is gone. A client must not sync a document of one epoch with a
-  document of another epoch, because the two have unrelated histories and merging them
-  would duplicate the text.
+  document. It changes only when the server starts a new lineage: because its saved state
+  is gone, or because it compacts a large history
+  ([History size and compaction](#history-size-and-compaction)). A compaction keeps the
+  uuid; the document remembers its previous epochs. A client must not sync a document of
+  one epoch with a document of another epoch, because the two have unrelated histories and
+  merging them would duplicate the text.
 
 ## 5. Document websocket
 
@@ -293,7 +297,18 @@ left out. `client` is free text for logs.
   sync state. If it held unsynced local edits from another epoch, it applies them as a
   text diff (see [Epochs](#epochs-and-offline-edits)).
 - If the client sent the same `epoch`: it keeps its own document and only syncs.
-  `documentState` is still sent and may be ignored.
+  `documentState` is still sent and may be ignored. This is also the answer to an epoch
+  the server compacted and still keeps: `epoch` is then the old epoch, and the connection
+  syncs with the kept old document until the client's changes are in the current one.
+- A connection can get a **second `initial-content`**: after the changes of a client of a
+  compacted epoch are merged, the server moves the connection to the current epoch with an
+  `initial-content` that has `baseHeads`, see [Epochs](#epochs-and-offline-edits). The
+  client handles it like a first one with a different epoch. `presence-snapshot` follows
+  it again.
+- `baseHeads` (only in that second `initial-content`): the heads of the client's old
+  document whose text is in `documentState`. The client takes the text diff of its unsynced
+  edits from `view(old, baseHeads)` instead of from its server heads. It has all of these
+  heads: they are the heads of its last sync message.
 - `content` is a convenience for showing text before Automerge has loaded. It is equal
   to the text of `documentState`.
 - `uuid` is the internal id of the document state. Clients store it with their copy and name
@@ -450,17 +465,33 @@ of the last completed sync (`Automerge.getHeads` after a sync round with nothing
 send). On reconnect it sends its `epoch` in `hello`:
 
 - **Same epoch:** keep the document and sync. Automerge merges the offline changes.
+- **A compacted epoch the server still keeps** (a previous epoch of the document whose
+  archive has not expired, [History size and compaction](#history-size-and-compaction)):
+  the client cannot tell this case apart from the first one, and needs to do nothing
+  special. `initial-content` has the old `epoch` and the kept old document, and the client
+  syncs as usual: Automerge merges its offline changes into the old document, precisely.
+  The server carries what they changed over to the current document (see
+  [Changes against an archived epoch](#changes-against-an-archived-epoch)). Once the
+  client's last sync message has the heads of the old document, the server sends its
+  pending sync messages, then a second `initial-content` with the current epoch and
+  `baseHeads` (the heads of that message), followed by `presence-snapshot`. The client
+  takes the different-epoch path below with `view(old, baseHeads)` as the base: the diff
+  is empty unless it typed something in between, so nothing is applied twice. Presence
+  of a connection on an old epoch is not relayed (its cursors are of the old lineage).
+  Readers never take this path: they have no edits, and get the current epoch at once.
 - **Different epoch:** the server lost its saved state and started a new lineage from
-  the file. The client must not sync its old document. Instead it:
+  the file, or the archive of a compacted epoch has expired. The client must not sync
+  its old document. Instead it:
   1. loads `documentState` as its new document,
   2. computes the text diff from its old document at the server heads
-     (`Automerge.view(old, serverHeads)`) to the current text of its old document. This
-     diff is exactly its unsynced edits.
+     (`Automerge.view(old, serverHeads)`, or `baseHeads` when the message has them) to
+     the current text of its old document. This diff is exactly its unsynced edits.
   3. applies that diff as splices to the new document and syncs.
 
-  This is the same three-way merge the server uses for external changes, so the
-  client's edits survive. The client keeps the old document until this sync has
-  completed.
+  The client's edits survive. The client keeps the old document until this sync has
+  completed. The diff lands on a text that others may have changed since the server
+  heads, so it is coarser than an Automerge merge: that is why a compaction keeps the
+  old epoch for six months.
 
 ## 6. Presence
 
@@ -797,8 +828,11 @@ GET /document/{id}/authorship/
 - The server replays the document history in causal order and attributes every
   inserted text range to the change's actor (a text diff per change). `username` comes
   from the actor map. `:disk` and `:server` runs are external or imported text.
-- A replay takes about 0.5 ms per change for a page of 20 KB, and history is never
-  compacted, so the server avoids repeating it. It stores the replay state as a snapshot
+- Authorship survives a compaction: the new epoch is built from the author runs, one
+  change per run by that run's actor, so a replay of the new epoch gives the same runs
+  ([History size and compaction](#history-size-and-compaction)).
+- A replay takes about 0.5 ms per change for a page of 20 KB, and history is compacted
+  only when it is very large, so the server avoids repeating it. It stores the replay state as a snapshot
   next to the document and only applies the changes made since then. The snapshot is
   updated in the background every 200 changes and when a changed document is unloaded,
   also if nobody asked for its authorship.
@@ -856,8 +890,14 @@ The Automerge state lives outside the docs folder, in `mkdocs.stateDir` (default
   push-vapid.key              VAPID key of the push messages (see push.md)
   documents/
     <uuid>.automerge          Automerge save() of the document
-    <uuid>.json               {"path": "guide/setup.md", "epoch": "…", "lastPositions": {...}, "diskBaseHeads": [...], "diskBaseHash": "…"}
+    <uuid>.json               {"path": "guide/setup.md", "epoch": "…", "previousEpochs": [...], "operations": 81234, "lastPositions": {...}, "diskBaseHeads": [...], "diskBaseHash": "…"}
     <uuid>.authorship         optional authorship snapshot, moves with the document's other state files
+    <uuid>.automerge.next     only during a compaction (and after a crash in it), see below
+    <uuid>.json.next
+    deleted/                  states of deleted documents, same layout
+    archive/                  old epochs of compacted documents, kept for six months
+      <uuid>.<epoch>.automerge
+      <uuid>.<epoch>.json     {"uuid", "path", "epoch", "replacedBy", "archivedAt", "compactedHeads", "heads", "transferred", "operations"}
 ```
 
 - Documents have a stable internal uuid. The REST `documentId` is derived from the path
@@ -870,7 +910,9 @@ The Automerge state lives outside the docs folder, in `mkdocs.stateDir` (default
 - Loaded documents are saved with a full `save()` at most every 2 seconds while they
   change, and when the last client leaves. Documents without connections are unloaded
   from memory.
-- The server never deletes a state file. If one cannot be loaded, it is renamed to
+- The server never deletes a state file, with one exception: an archived epoch is deleted
+  six months after its compaction ([History size and compaction](#history-size-and-compaction)).
+  If a state cannot be loaded, it is renamed to
   `<uuid>.automerge.corrupt-<timestamp>` and kept. The server then creates a new
   document from the file (new epoch). Clients holding the old epoch re-apply their
   edits as described in [Epochs](#epochs-and-offline-edits).
@@ -894,24 +936,286 @@ changed (an external edit the watcher has not reported yet), the server merges i
 ([External changes](#8-external-changes)) and writes the merged text. A git commit only
 stages files after such a write, so it never contains less than the merged document.
 
-### History size
+### History size and compaction
 
-The Automerge history only grows, and the server never truncates it. Wiki pages are
-small: a page with years of edits is a few hundred kilobytes. Automerge stores the full
-history compactly, and `save()` compresses it.
+**Status: design, not implemented yet.**
+
+The Automerge history only grows. Wiki pages are small: a page with years of edits is a few
+hundred kilobytes and about 100 000 operations. Automerge stores the full history
+compactly, and `save()` compresses it. But loading costs about 1.8 µs and 0.9 KiB of memory
+per operation, so a page that collected millions of operations would cost seconds and
+gigabytes every time it is opened. Automerge 0.5 cannot truncate a history in place, so the
+server compacts such a page by starting a new epoch from its current text, and keeps the old
+epoch for six months, so offline edits made against it still merge precisely.
 
 Heavy Automerge work is bounded in how much of it runs at the same time: documents load under
 the lock of the sync server, one at a time (opening a page, the server's own edits of a page
 nobody has open, moves, the recovery of a page created offline); page states that clients
-create offline and sync messages above 10 000 operations take one of two slots that are shared
-between them, without holding the lock of the sync server; authorship replays have two slots of
-their own. Session loads do not take a slot: waiting for one while holding the lock would stop
-all editing behind work that holds no lock.
+create offline, sync messages above 10 000 operations, compactions and loads of archived
+epochs take one of two slots that are shared between them, without holding the lock of the
+sync server; authorship replays have two slots of their own. Session loads do not take a
+slot: waiting for one while holding the lock would stop all editing behind work that holds
+no lock.
 
-If compaction is ever needed, it must not lose offline edits. The server would keep
-every old-epoch document, so it can load changes made against it. When such a change
-arrives, the server merges it into the old document and applies the resulting text diff
-to the current document. Until that exists, there is no compaction.
+#### Counting operations
+
+The sidecar has `operations`: the operations of the saved state, as the pre-load scan
+(`collab/docscan.go`) counts them, the rows of the operation columns. This is the unit the
+load costs above are measured in. The server scans the state before every load (before
+`automerge.Load`, so it knows the size before paying for it) and the bytes of every save. The
+scan reads only chunk headers and run lengths, a fraction of the cost of the `save()` it
+follows. Counting saves is exact: it includes the server's own changes, and does not count
+changes a client sends again. Sidecars written before this have no count until the page is
+loaded the next time; a page that is never loaded costs nothing.
+
+#### Thresholds
+
+| | Operations | One load |
+|---|---|---|
+| Warning | 1 000 000 | about 1.8 s, 0.9 GiB |
+| Compaction | 2 000 000 | about 3.6 s, 1.8 GiB |
+
+- **Warning:** a log line when a page with at least 1 000 000 operations is loaded, and at the
+  save that crosses it; `document_operations_max` shows it. Nothing else happens.
+- **Compaction at 2 000 000.** Anything a client sends at once is limited to 1 000 000
+  operations (a sync message, a page created offline): that is what the server accepts as the
+  cost of one load. A page at twice that stalls the sync server for seconds whenever it is
+  opened (loads hold its lock) and needs gigabytes; 4 000 000 (7 s, 3.6 GiB) is more than
+  the host should take even once. Below 2 000 000 a compaction gains little, and each one
+  makes an archive and sends returning offline clients through it. A normal page never gets
+  there: it takes two million typed characters.
+- **The archive is kept for 183 days** (six months) after the compaction.
+
+Compaction is triggered by size only, never by age.
+
+#### When the server compacts
+
+A page whose saved count reaches the threshold is queued when it unloads (its last
+connection left, or a server edit of a page nobody has open finished), at startup (from the
+sidecars), and by the daily maintenance (below). One worker compacts one page at a time,
+at the earliest 5 minutes after the page was queued, and only if all of these hold:
+
+- nobody has the page loaded, and no connection of one of its archived epochs is open;
+- it has no active rename records ([offline-resources.md](offline-resources.md) section 8):
+  they hold heads of the current epoch. They end 30 days after their file is done, so this
+  only delays the compaction;
+- its file equals the text at the disk base, and the text of the state equals it too: no
+  external change waits to be merged, nothing waits to be written;
+- its authorship at the current heads can be computed (from the snapshot, or by a replay in
+  an authorship slot);
+- the new epoch would have at most half the threshold (a page whose text alone is that large
+  gains nothing from a compaction, and is logged instead).
+
+A page that does not qualify stays queued for its next unload or the next daily run.
+
+#### Building the new epoch
+
+In a load slot. Only step 1 takes a lock, the lock of the sync server, briefly:
+
+1. Check that the page is not loaded, and read its
+   sidecar, its saved bytes and the store's generation of its uuid (an in-memory counter
+   that every save, move, archive or delete of the uuid increases).
+2. Load the state, read the text and the authorship runs at its heads.
+3. Build the new document: a change by a new server actor creates the empty `content`
+   text, then one change per author run, by that run's actor, appends the run's text. The
+   last change's message is the transfer marker `epoch-transfer <old epoch> <old heads>`
+   (below). Replaying this history gives the same author runs, so the author colours in the
+   editor survive, and so do the rename worker's checks of who wrote a link.
+4. The new sidecar: the same uuid and path, a new `epoch`, the old epoch appended to
+   `previousEpochs`, the disk base at the new heads (the text is unchanged, so the file is
+   not touched), `operations` of the new state, `lastChange`, `adoptedBy` and `adoptedHeads`
+   kept and `adoptedEpoch` set to the old epoch if it is empty (see "Interactions").
+   `lastPositions` and `ghosts` are dropped: their cursors belong to the old lineage.
+5. Write the archive (below): the saved bytes from step 1, unchanged, and its sidecar.
+
+#### Committing a compaction
+
+Under the lock of the sync server only:
+
+1. If the page was loaded since step 1, or the generation of its uuid changed (someone
+   opened and edited it, moved it, deleted it), abort: delete the archive just written, and
+   leave the page queued.
+2. Write `<uuid>.automerge.next` (the new state), then `<uuid>.json.next` (the new sidecar).
+3. Rename `<uuid>.automerge.next` to `<uuid>.automerge`, then `<uuid>.json.next` to
+   `<uuid>.json`, write the authorship snapshot of the new epoch (its heads and the runs),
+   update the index.
+
+The lock is held for a few small file writes. The file in the docs folder is not written,
+nothing is committed to git, the feed and the change notifications see nothing: the text did
+not change.
+
+**Crash safety.** Every file is written atomically (temporary file and rename). On startup,
+before the index is built, the state store finishes or drops a compaction that was cut off:
+
+- `<uuid>.json.next` exists: the new state was complete before the first rename. Finish the
+  renames (`<uuid>.automerge.next` if it is still there, then the sidecar).
+- Only `<uuid>.automerge.next` exists: the commit had not started. Delete it.
+- An archive whose epoch is still the active epoch of its uuid (the commit did not happen) is
+  deleted.
+
+A crash therefore leaves either the old epoch (without an archive) or the new epoch (with its
+archive), never neither, and never the state of one epoch with the sidecar of the other.
+
+#### The archive
+
+`documents/archive/<uuid>.<epoch>.automerge` is the old state as it was saved, and
+`<uuid>.<epoch>.json` its sidecar: `uuid`, `path` at the compaction, `epoch`, `replacedBy`
+(the next epoch), `archivedAt`, `compactedHeads` (the heads at the compaction), `heads` (at
+its last save), `transferred` (whether its changes up to `heads` are in the epoch that
+replaced it) and `operations`.
+
+- It is found by the uuid and an epoch from the document's `previousEpochs`. Archives belong
+  to the uuid, so moves do not touch them; a deleted document keeps its archives, and a
+  restored one finds them again.
+- The **daily maintenance** (also run at startup) deletes archives 183 days after
+  `archivedAt`, except one that a connection has open (it waits for the next run) or whose
+  changes are not transferred yet (they are transferred first). It also queues the pages
+  above the threshold again. `previousEpochs` keeps the epoch after the archive is gone, a few
+  bytes per compaction, so redirects and old ids keep working.
+- A page compacted twice has two archives; the older one's changes go into the newer
+  archive, and from there into the current epoch.
+
+#### Changes against an archived epoch
+
+A client that sends `hello` with an epoch from the document's `previousEpochs` (directly,
+or after a redirect, [references.md](references.md) section 7), whose archive exists, joins
+the **archive session** of that epoch, if it may write. Readers get the current epoch.
+
+- The archive session is the old document, loaded in a load slot without the lock of the
+  sync server, and kept loaded while it has connections. The connection syncs with it like
+  with any document, with the same checks and limits (actor bindings, waiting changes, rate
+  limits, `too-large`). Its changes are saved into the archive file within 2 seconds and when
+  its last connection leaves. Presence is not relayed; `presence-snapshot` is empty.
+- **Transfer.** After the archive changed and was saved, the server carries the change over
+  to the document that replaced it (loaded for that like for any server edit). The base is
+  the last transfer marker for this epoch in that document, a change whose message is
+  `epoch-transfer <old epoch> <archive heads>`: its text equals the archive's text at the
+  archive heads. The compaction wrote the first marker; every transfer writes the next. The
+  server forks the document at the marker, replays the archive's changes since the archive
+  heads one at a time (as the authorship replay does), and applies each one's text diff to
+  the fork as splices, by that change's actor; consecutive changes of one actor become one
+  change. The last one carries the new marker. Then it merges the fork into the document,
+  concurrent with everything edited in the current epoch since, as an external change is.
+- **Precise.** The client's changes merge with the rest of the old epoch by Automerge. The
+  transfer is a text diff, but applied to exactly the text it was computed from, so no
+  position is guessed, and Automerge merges it with what changed in the current epoch since.
+  The actors are kept, so authorship, the rename worker and git authors see the real authors.
+- After the merge everything goes on as for the changes of a sync message: they count for
+  their authors in git and the feed, clients of the current epoch receive them, the late fix
+  runs and the normal flush writes the file.
+- **Idempotent.** The marker is part of the document, saved with it in one file. A repeated
+  transfer carries over only what came after the last marker, so a crash between saving the
+  archive and saving the current document neither applies a change twice nor loses one. An
+  archive with `transferred: false` is transferred at startup and before it expires.
+- **Moving the client to the current epoch.** When the client's last sync message has heads
+  equal to the archive's heads, the server makes sure the transfer is done and both documents
+  are saved, sends the sync messages it has pending for the connection (so the client sees
+  the round as complete), and moves the connection to the current epoch: `initial-content`
+  with `baseHeads` (those heads), `presence-snapshot`, and it is an ordinary connection of
+  the current epoch from then on. A failed transfer keeps the connection on the archive
+  (its changes are saved there) and is tried again with the next save.
+- A delete of the document closes archive connections with `document-deleted` and `4004`,
+  a move with `document-renamed` and `4009`, as for the current epoch.
+- The archive is as large as the page was before its compaction, and is loaded once for each
+  returning client. It loads in a load slot, so nobody else waits for it.
+
+When the archive has expired, the epoch is still in `previousEpochs`, so redirects find the
+document, but there is nothing to merge into: the client gets the current epoch and re-applies
+its edits as a text diff (the different-epoch path of [Epochs](#epochs-and-offline-edits)).
+That is coarser, but no text is lost.
+
+#### Interactions
+
+- **Epoch checks.** Wherever the server compares a client's epoch with a document's, an epoch
+  from `previousEpochs` counts as the document's: the websocket redirect check
+  ([references.md](references.md) section 7), the redirect table's entries (they hold the
+  epoch at the move), and `documents[]` of a registration by id and epoch
+  ([offline-resources.md](offline-resources.md) section 5). Otherwise a client of a compacted
+  page that moved while it was offline would be sent to the page now at the old path, and
+  its uploads would be rejected as linked from a deleted page.
+- **Pages created offline.** A repeated registration whose first answer was lost is answered
+  from the sidecar (`adoptedBy`, `adoptedHeads`). It must name the epoch the adopted heads
+  belong to, never the current one, or the client would sync its old lineage into the new
+  epoch; so the answer uses `adoptedEpoch` (set at the adoption, and by a compaction if it is
+  empty), else `epoch`. A missing file then counts as deleted, as for every page that changed
+  after its adoption.
+- **Rename records and the move engine.** No compaction while a page has active rename
+  records. A move during a compaction changes the generation of the uuid, so the compaction
+  aborts. Transfers keep the actors, so a record of an old-epoch client's actor still finds
+  its links.
+- **The late fix** runs on the current document at its flush, transferred text included,
+  never in an archive.
+- **The state store**: `UUIDExists` still finds the uuid (the active or deleted state, also
+  `.next` files), so the reservation recovery is unchanged otherwise; `RestoreDeleted`
+  brings back the current epoch with its `previousEpochs`.
+- **Revisions and seen tokens** of the old epoch are unknown in the new one: the content API
+  answers `409 unknown-revision`, and "Changed since you were here" takes its authors from the
+  feed and the commits, as after a lost state.
+- **Clients take a new actor id when they switch epochs** (both clients do). The transfer
+  writes with the actors of the old epoch, and two writers with one actor in one document
+  would break it.
+
+#### Locks
+
+The lock order is `s.mu` → `fsLock` → `ds.mu` of a current document → `ds.mu` of an archive
+→ the reservations mutex. Archive sessions are in their own map behind their own mutex, taken
+only to look up, add or remove an entry, never while waiting for another lock.
+
+- A compaction holds no lock while it loads and builds, and `s.mu` alone to commit. A page
+  opened during a compaction loads the old epoch as usual, and the commit sees that and
+  aborts; an open after the commit loads the new epoch. A compaction never makes an open wait.
+- A sync message on an archive connection holds only the archive's `ds.mu`. The transfer takes
+  `s.mu`, the current document's `ds.mu`, then the archive's.
+
+#### Metrics and configuration
+
+| Metric | Labels | Meaning |
+|---|---|---|
+| `document_operations` | | Histogram of the operations of the saved state, at each save |
+| `document_operations_max` | | Operations of the largest active document |
+| `document_compactions_total` | `result` | Compactions: `ok`, `aborted` (the page changed meanwhile), `error` |
+| `document_archives` | | Archived epochs on disk |
+| `document_archive_transfers_total` | `result` | Transfers from an archive into the epoch that replaced it |
+| `document_archives_expired_total` | | Archives deleted after 183 days |
+
+The sync event log gets `compacted`, `archive-transfer` and `archive-expired` events.
+
+```yaml
+mkdocs:
+  history:
+    warnOperations: 1000000      # default
+    compactOperations: 2000000   # default; 0 never compacts
+    archiveDays: 183             # default
+```
+
+#### Clients
+
+No client change is needed for correctness. A client of an archived epoch syncs with the
+archive like with any document of its epoch, and both clients handle a second
+`initial-content` like a first one with a different epoch. Without reading `baseHeads` they
+take the diff from their server heads, which equal `baseHeads` after the server's last sync
+messages in the normal case.
+
+Recommended for both clients: use `baseHeads` as the base of the diff when the message has
+them. Today the base depends on the server-heads bookkeeping, and a stale value applies
+edits twice: the web client does not persist server heads that only an acknowledgement
+advanced, and Android updates them only when automerge-java reports the round as complete.
+
+#### Open questions
+
+- The thresholds: warning at 1 000 000, compaction at 2 000 000 operations, archives kept 183
+  days.
+- A returning client without unsynced edits still costs one load of the archive. An index of
+  the archive's change hashes could move a client whose heads are all in it to the current
+  epoch without loading it. That is only safe with clients that use `baseHeads`, so it is
+  left for later.
+- Content API edits against a revision of an archived epoch could be applied to the archive
+  and transferred, instead of `409 unknown-revision`. Not planned: agents read and edit
+  within seconds, and a compaction needs a page nobody has open.
+- The different-epoch path of the clients has weaknesses that this design does not touch,
+  and which matter after an archive expired or a state was lost: stale or empty server heads
+  duplicate or lose edits, and Android's diff gives up above an edit distance of 1 000 and
+  then misplaces edits.
 
 ## 10. Git integration
 
