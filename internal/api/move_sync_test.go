@@ -37,35 +37,37 @@ func (e *syncEnv) postMove(user string, req collab.MoveRequest) *collab.MoveResu
 	return &result
 }
 
-// waitRenamed waits for document-renamed and the close, and returns the new id
-func waitRenamed(t *testing.T, c *testClient) string {
-	t.Helper()
-	var newID string
-	c.waitFor("document-renamed", func() bool {
-		for _, m := range c.messages {
-			if m["type"] == collab.MsgDocumentRenamed {
-				newID, _ = m["newDocumentId"].(string)
-			}
-		}
-		return newID != ""
-	})
-	if code := c.waitClosed(); code != collab.CloseRenamed {
-		t.Errorf("close code %d, want %d", code, collab.CloseRenamed)
+// isOpen reports whether the server has not closed the connection
+func (c *testClient) isOpen() bool {
+	c.mu.Lock()
+	closed := c.closed
+	c.mu.Unlock()
+	select {
+	case <-closed:
+		return false
+	default:
+		return true
 	}
-	return newID
 }
 
-// A connected client receives the server's reference rewrite like an edit of another user
+// A connected client receives the server's reference rewrite like an edit of another user. A
+// client of the moved document stays connected: ids do not change, see docs/stable-ids.md.
 func TestMoveRewritesLiveDocument(t *testing.T) {
 	e := newSyncEnv(t)
 	e.withLinks()
 	events := dialEvents(t, e, "carol", false)
+	setupID := e.docID("guide/setup.md")
 	a := newTestClient(t, e, "alice")
 	a.connect(e.docID("index.md"))
 	a.appendText("Typed while connected.\n")
 	eventually(t, "edit on the server", func() bool { return strings.Contains(e.serverText("index.md"), "Typed") })
+	m := newTestClient(t, e, "bob")
+	m.connect(setupID)
 
-	e.postMove("bob", collab.MoveRequest{Type: wiki.TypeDocument, ID: e.docID("guide/setup.md"), Parent: wiki.RootSectionID, Name: "Einrichtung"})
+	result := e.postMove("bob", collab.MoveRequest{Type: wiki.TypeDocument, ID: setupID, Parent: wiki.RootSectionID, Name: "Einrichtung"})
+	if result.NewID != setupID || result.OldID != setupID || len(result.Moved) != 1 || result.Moved[0].NewID != setupID || result.Moved[0].OldID != setupID {
+		t.Errorf("the move answer changed the id: %+v", result)
+	}
 	a.waitFor("the rewrite", func() bool { return strings.Contains(a.textLocked(), "[setup](Einrichtung.md)") })
 	if got := a.text(); got != "# Home\n\nSee [setup](Einrichtung.md).\nTyped while connected.\n" {
 		t.Errorf("client text: %q", got)
@@ -75,25 +77,41 @@ func TestMoveRewritesLiveDocument(t *testing.T) {
 		t.Errorf("moved document: %q", got)
 	}
 
-	// the events websocket tells which ids changed
-	eventually(t, "items-moved", func() bool { return events.last(collab.MsgItemsMoved) != nil })
-	moves, _ := events.last(collab.MsgItemsMoved)["moves"].([]any)
-	if len(moves) != 1 || moves[0].(map[string]any)["newId"] != e.docID("Einrichtung.md") {
-		t.Errorf("items-moved: %v", moves)
+	// the moved document keeps its id and its connection, and gets its own rewrite
+	if e.docID("Einrichtung.md") != setupID {
+		t.Error("the moved document got another id")
+	}
+	m.waitFor("the rewrite of the moved document", func() bool { return strings.Contains(m.textLocked(), "[home](index.md)") })
+	m.appendText("Typed after the move.\n")
+	eventually(t, "edit after the move", func() bool { return strings.HasSuffix(e.serverText("Einrichtung.md"), "Typed after the move.\n") })
+	if !m.isOpen() {
+		t.Error("the connection of the moved document was closed")
+	}
+	m.mu.Lock()
+	for _, msg := range m.messages {
+		if msg["type"] == "document-renamed" {
+			t.Errorf("document-renamed was sent: %v", msg)
+		}
+	}
+	m.mu.Unlock()
+	// tree-changed tells about the move, items-moved is gone
+	eventually(t, "tree-changed", func() bool { return events.count(collab.MsgTreeChanged) > 0 })
+	if events.count("items-moved") != 0 {
+		t.Error("items-moved was sent")
 	}
 }
 
 // The guarantee of docs/sync-protocol.md across a move: offline edits of a document that moves,
-// and of a document whose references are rewritten, both merge, also when a new document is
-// created at the old path.
+// and of a document whose references are rewritten, both merge under the ids the clients know,
+// also when a new document is created at the old path.
 func TestMoveOfflineEditsMerge(t *testing.T) {
 	e := newSyncEnv(t)
 	e.withLinks()
-	oldSetupID := e.docID("guide/setup.md")
+	setupID := e.docID("guide/setup.md")
 
 	// A holds the document that will move, B a document that links to it; both go offline
 	a := newTestClient(t, e, "alice")
-	a.connect(oldSetupID)
+	a.connect(setupID)
 	a.disconnect()
 	b := newTestClient(t, e, "bob")
 	b.connect(e.docID("index.md"))
@@ -102,7 +120,7 @@ func TestMoveOfflineEditsMerge(t *testing.T) {
 	b.insertText(0, "Offline in index.\n")
 
 	// meanwhile the section moves, a new document is created at the old path, the server restarts
-	guide := e.tm.GetSection(e.tm.GenerateID(filepath.Join(e.project, "docs", "guide")))
+	guide := e.tm.SectionAt("guide")
 	result := e.postMove("alice", collab.MoveRequest{Type: wiki.TypeSection, ID: guide.ID, Parent: wiki.RootSectionID, Name: "Handbuch"})
 	// setup.md's "../index.md" stays valid in a section on the same level
 	if len(result.Documents) != 1 || result.Documents[0].Path != "index.md" {
@@ -111,21 +129,22 @@ func TestMoveOfflineEditsMerge(t *testing.T) {
 	if rec := e.doBody(http.MethodPost, "/section/", "alice", `{"parent":"root","name":"guide"}`); rec.Code != http.StatusOK {
 		t.Fatalf("create section: %d", rec.Code)
 	}
-	newGuide := e.tm.GetSection(e.tm.GenerateID(filepath.Join(e.project, "docs", "guide")))
+	newGuide := e.tm.SectionAt("guide")
+	if newGuide.ID == guide.ID {
+		t.Fatal("the new section got the id of the moved one")
+	}
 	if rec := e.doBody(http.MethodPost, "/document/", "alice", `{"parent":"`+newGuide.ID+`","name":"setup"}`); rec.Code != http.StatusOK {
 		t.Fatalf("create document: %d", rec.Code)
 	}
+	newSetupID := e.docID("guide/setup.md")
+	if newSetupID == setupID {
+		t.Fatal("the new document got the id of the moved one")
+	}
 	e.restart()
 
-	// A reconnects with the old id and its epoch: the old id belongs to the new document now,
-	// but the epoch says A holds the moved one
-	a.dial(oldSetupID)
-	newID := waitRenamed(t, a)
-	if newID != e.docID("Handbuch/setup.md") {
-		t.Fatalf("redirected to %s", newID)
-	}
+	// A reconnects with its id and epoch: the document moved, its id and its state went along
 	epoch := a.epoch
-	a.connect(newID)
+	a.connect(setupID)
 	if a.epoch != epoch {
 		t.Fatal("the epoch changed: the client would re-apply its edits as a text diff")
 	}
@@ -144,45 +163,46 @@ func TestMoveOfflineEditsMerge(t *testing.T) {
 		return e.readFile("index.md") == want && strings.HasSuffix(e.readFile("Handbuch/setup.md"), "Offline in setup.\n")
 	})
 
-	// the new document at the old path is untouched
+	// the new document at the old path is untouched and has a lineage of its own
 	const newDocument = "---\ntitle: setup\n---\n\n"
 	if got := e.readFile("guide/setup.md"); got != newDocument {
 		t.Errorf("new document: %q", got)
 	}
-	// a client without an epoch for the new document's id gets the new document
 	c := newTestClient(t, e, "bob")
-	c.connect(oldSetupID)
-	if c.text() != newDocument {
-		t.Errorf("new document text %q", c.text())
+	c.connect(newSetupID)
+	if c.text() != newDocument || c.epoch == epoch {
+		t.Errorf("new document text %q, epoch %s", c.text(), c.epoch)
 	}
 }
 
-// A client that was offline during the move and connects to an old id that nothing else uses
-// is redirected right after hello
-func TestMoveRedirectsOldIDAfterHello(t *testing.T) {
+// A client that was offline during the move connects to the id it knows and merges; an unknown
+// id answers 404 before the upgrade
+func TestMoveKeepsIDForOfflineClient(t *testing.T) {
 	e := newSyncEnv(t)
 	e.withLinks()
-	oldID := e.docID("guide/setup.md")
+	id := e.docID("guide/setup.md")
 	a := newTestClient(t, e, "alice")
-	a.connect(oldID)
+	a.connect(id)
 	a.disconnect()
 
-	e.postMove("bob", collab.MoveRequest{Type: wiki.TypeDocument, ID: oldID, Name: "install"})
+	e.postMove("bob", collab.MoveRequest{Type: wiki.TypeDocument, ID: id, Name: "install"})
+	if e.docID("guide/install.md") != id {
+		t.Fatal("the moved document got another id")
+	}
 	a.appendText("offline\n")
-	if err := a.dial(oldID); err != nil {
-		t.Fatalf("the old id must be upgraded: %v", err)
-	}
-	newID := waitRenamed(t, a)
-	if newID != e.docID("guide/install.md") {
-		t.Fatalf("redirected to %s", newID)
-	}
-	a.connect(newID)
+	a.connect(id)
 	eventually(t, "offline edit merged", func() bool { return strings.HasSuffix(e.serverText("guide/install.md"), "offline\n") })
 
-	// redirects survive a restart; an unknown id still answers 404 before the upgrade
+	// ids survive a restart
 	e.restart()
-	if rec := e.do(http.MethodGet, "/moved/"+oldID+"/", "carol"); rec.Code != http.StatusOK {
-		t.Errorf("moved after restart: %d", rec.Code)
+	if e.docID("guide/install.md") != id {
+		t.Error("the id changed with the restart")
+	}
+	if rec := e.do(http.MethodGet, "/document/"+id+"/", "carol"); rec.Code != http.StatusOK {
+		t.Errorf("document after restart: %d", rec.Code)
+	}
+	if rec := e.do(http.MethodGet, "/moved/"+id+"/", "carol"); rec.Code != http.StatusNotFound {
+		t.Errorf("GET /moved/ is gone, got %d", rec.Code)
 	}
 	if err := newTestClient(t, e, "alice").dial("1234"); err == nil {
 		t.Error("an unknown id was upgraded")
@@ -241,7 +261,7 @@ func TestMoveLateFix(t *testing.T) {
 	b.connect(e.docID("index.md"))
 	b.disconnect()
 
-	e.postMove("alice", collab.MoveRequest{Type: wiki.TypeSection, ID: e.tm.GenerateID(filepath.Join(e.project, "docs", "guide")), Parent: wiki.RootSectionID, Name: "Handbuch"})
+	e.postMove("alice", collab.MoveRequest{Type: wiki.TypeSection, ID: e.docID("guide"), Parent: wiki.RootSectionID, Name: "Handbuch"})
 	b.appendText("Offline: ![Bild](guide/image.png) and [again](<guide/setup.md#top>).\n")
 
 	b.connect(e.docID("index.md"))
@@ -262,14 +282,15 @@ func TestMoveResourceTreeBeforeRewrite(t *testing.T) {
 	}
 	e.writeFile("pics/a.png", "png")
 	e.tm.CreateItemTree()
-	newID := e.docID("pics/b.png")
+	// the id stays, the tree must know the new path
+	id := e.docID("pics/a.png")
 
 	// The first rebuild that has the moved file holds the move for a while, and only then
 	// counts as done. A rewrite sent before the rebuild arrives during the pause and sees it
 	// unfinished; one sent after it cannot.
 	var rebuilt atomic.Bool
 	e.tm.AddTreeChangeListener(func(_, newTree *wiki.Section) {
-		if rebuilt.Load() || !hasResource(newTree, newID) {
+		if rebuilt.Load() || !hasResourceAt(newTree, "pics/b.png") {
 			return
 		}
 		time.Sleep(200 * time.Millisecond)
@@ -282,7 +303,7 @@ func TestMoveResourceTreeBeforeRewrite(t *testing.T) {
 		if !seen && strings.Contains(c.textLocked(), "](pics/b.png)") {
 			seen = true
 			rebuiltFirst = rebuilt.Load()
-			known = e.tm.GetResource(newID) != nil
+			known = e.tm.ResourceAt("pics/b.png") != nil
 		}
 	}
 	a.connect(e.docID("index.md"))
@@ -295,15 +316,15 @@ func TestMoveResourceTreeBeforeRewrite(t *testing.T) {
 	if !okRebuilt || !okKnown {
 		t.Errorf("the rewrite arrived before the tree was rebuilt (rebuild done %v, resource known %v)", okRebuilt, okKnown)
 	}
-	if rec := e.do(http.MethodGet, "/resource/"+newID+"/content/", "alice"); rec.Code != http.StatusOK {
+	if rec := e.do(http.MethodGet, "/resource/"+id+"/content/", "alice"); rec.Code != http.StatusOK {
 		t.Errorf("GET content: %d", rec.Code)
 	}
 }
 
-func hasResource(root *wiki.Section, id string) bool {
+func hasResourceAt(root *wiki.Section, rel string) bool {
 	for s := range root.Walk() {
 		for _, r := range s.Resources {
-			if r.ID == id {
+			if r.RelPath == rel {
 				return true
 			}
 		}

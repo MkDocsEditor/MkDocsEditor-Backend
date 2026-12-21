@@ -208,7 +208,7 @@ func TestReservationChunkedUpload(t *testing.T) {
 	if res.State != reservations.StateRegistered || res.Path != "garten/bilder/beet-3fa2.png" || res.Renamed || res.Received == nil || *res.Received != 0 {
 		t.Fatalf("registration = %+v", res)
 	}
-	if res.ID != e.docID("garten/bilder/beet-3fa2.png") {
+	if res.ID != e.pendingID("garten/bilder/beet-3fa2.png") {
 		t.Errorf("id = %s", res.ID)
 	}
 	// the missing folders are created at once
@@ -696,7 +696,7 @@ func TestReservationMovesWithItsFolder(t *testing.T) {
 
 	e.postMove("alice", collab.MoveRequest{Type: wiki.TypeSection, ID: e.docID("guide"), Parent: wiki.RootSectionID, Name: "Handbuch"})
 	r := e.reservation("bob", id)
-	if r == nil || r.Path != "Handbuch/pics/a.png" || r.ID != e.docID("Handbuch/pics/a.png") {
+	if r == nil || r.Path != "Handbuch/pics/a.png" || r.ID != e.pendingID("Handbuch/pics/a.png") {
 		t.Fatalf("after the move: %+v", r)
 	}
 	eventually(t, "reservations-changed after the move", func() bool { return events.count(collab.MsgReservationsChanged) > before })
@@ -707,9 +707,9 @@ func TestReservationMovesWithItsFolder(t *testing.T) {
 	if e.readFile("Handbuch/pics/a.png") != string(data) {
 		t.Error("the file is not in the moved folder")
 	}
-	// the old id redirects to the file now
+	// an old id is a plain 404
 	rec := e.doBody(http.MethodGet, "/resource/"+res.ID+"/", "bob", "")
-	if rec.Code != http.StatusNotFound || !strings.Contains(rec.Body.String(), "movedTo") || !strings.Contains(rec.Body.String(), "Handbuch/pics/a.png") {
+	if rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "movedTo") {
 		t.Errorf("old id: %d %s", rec.Code, rec.Body.String())
 	}
 }

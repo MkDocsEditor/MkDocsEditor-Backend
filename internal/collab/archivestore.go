@@ -343,19 +343,25 @@ func (s *StateStore) cleanupArchives() error {
 	if err != nil {
 		return err
 	}
+	// every state, active and deleted
+	metas := make([]*DocumentMeta, 0, len(s.index)+len(s.deleted))
+	for _, meta := range s.index {
+		metas = append(metas, meta)
+	}
+	for _, states := range s.deleted {
+		metas = append(metas, states...)
+	}
 	for _, a := range archives {
-		for _, metas := range []map[string]*DocumentMeta{s.index, s.deleted} {
-			for _, meta := range metas {
-				if meta.UUID == a.Meta.UUID && meta.Epoch == a.Meta.Epoch {
-					name, err := s.archiveName(a.Meta.UUID, a.Meta.Epoch)
-					if err != nil {
-						return err
-					}
-					if err = s.deleteArchiveLocked(name); err != nil {
-						return err
-					}
-					log.Printf("Deleted the archive of the epoch %s of %s: its compaction had not committed", a.Meta.Epoch, meta.Path)
+		for _, meta := range metas {
+			if meta.UUID == a.Meta.UUID && meta.Epoch == a.Meta.Epoch {
+				name, err := s.archiveName(a.Meta.UUID, a.Meta.Epoch)
+				if err != nil {
+					return err
 				}
+				if err = s.deleteArchiveLocked(name); err != nil {
+					return err
+				}
+				log.Printf("Deleted the archive of the epoch %s of %s: its compaction had not committed", a.Meta.Epoch, meta.Path)
 			}
 		}
 	}

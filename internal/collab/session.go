@@ -133,7 +133,16 @@ func (s *SyncServer) openSession(relPath string, absPath string, docID string) (
 	// the document holds LF only; a CRLF file is written back as LF with the next change
 	fileText = wiki.NormalizeLineEndings(fileText)
 
-	if _, err = s.store.RestoreDeleted(relPath); err != nil {
+	// a state only for the same item, see docs/stable-ids.md section 10: an active state of
+	// another item at the path (left behind by a file moved outside the server) is archived,
+	// and a deleted state comes back only for its own item
+	if meta := s.store.Meta(relPath); meta != nil && meta.ItemID != "" && meta.ItemID != docID {
+		log.Printf("The state at %s belongs to the item %s, not to %s: archiving it", relPath, meta.ItemID, docID)
+		if err = s.store.Archive(relPath); err != nil {
+			return nil, err
+		}
+	}
+	if _, err = s.store.RestoreDeleted(relPath, docID); err != nil {
 		log.Printf("Unable to restore the state of deleted document %s: %v", relPath, err)
 	}
 
@@ -159,6 +168,13 @@ func (s *SyncServer) openSession(relPath string, absPath string, docID string) (
 		}
 		if err == nil {
 			session.meta = meta
+			if meta.ItemID != docID {
+				// a state from before the registry, or of a page that was registered offline
+				meta.ItemID = docID
+				if serr := s.store.SaveMeta(meta); serr != nil {
+					log.Printf("Unable to write the item id of the state of %s: %v", relPath, serr)
+				}
+			}
 			session.diskBaseHeads, err = parseHeads(meta.DiskBaseHeads)
 		}
 		if err == nil {
@@ -181,7 +197,7 @@ func (s *SyncServer) openSession(relPath string, absPath string, docID string) (
 			return nil, err
 		}
 		session.doc = doc
-		session.meta = &DocumentMeta{UUID: newRandomID(), Path: relPath, Epoch: newRandomID()}
+		session.meta = &DocumentMeta{UUID: newRandomID(), ItemID: docID, Path: relPath, Epoch: newRandomID()}
 		session.diskBaseText = fileText
 		session.diskBaseHeads = doc.Heads()
 		session.meta.DiskBaseHeads = formatHeads(session.diskBaseHeads)

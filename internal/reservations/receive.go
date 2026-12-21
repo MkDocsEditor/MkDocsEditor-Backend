@@ -12,6 +12,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/itemids"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/metrics"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
 )
@@ -79,7 +80,7 @@ func (m *Manager) Receive(accountID string, id string, rng *Range, body io.Reade
 	}
 	if r.State == StateDone {
 		res := m.lockedResult(r)
-		res.Resource = m.tm.GetResource(res.ID)
+		res.Resource = m.tm.ResourceAt(res.Path)
 		return &Upload{Result: *res, RequestedPath: r.RequestedPath}, nil
 	}
 	if !r.pending() {
@@ -273,7 +274,7 @@ func (m *Manager) complete(r *Reservation) (*Upload, error) {
 	res := m.result(cur)
 	m.mu.Unlock()
 	m.schedule(pages)
-	res.Resource = m.tm.GetResource(res.ID)
+	res.Resource = m.tm.ResourceAt(res.Path)
 	m.tm.UnlockFS()
 	if err != nil {
 		// the file is in the wiki: a retry finds it with the same sha256 and is done
@@ -362,5 +363,12 @@ func (m *Manager) writeFile(id string, target string) error {
 		return err
 	}
 	defer func() { _ = src.Close() }()
-	return wiki.WriteFileDurable(dst, src)
+	write := func() error { return wiki.WriteFileDurable(dst, src) }
+	if exists, err := wiki.FileExists(dst); err != nil {
+		return err
+	} else if exists {
+		// a replace keeps the id of the file
+		return write()
+	}
+	return m.tm.WriteNewItem(wiki.TypeResource, target, itemids.NewID(), itemids.OriginServer, "", write)
 }

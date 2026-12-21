@@ -373,8 +373,6 @@ func (rs *RestService) registerContentRoutes(echoRest *echo.Echo) {
 	echoRest.GET("/references/resources/", rs.getLinkedResources)
 	echoRest.GET("/link/", rs.getLink)
 	echoRest.POST("/move/", rs.postMove)
-	echoRest.GET("/moved/", rs.getMovedList)
-	echoRest.GET("/moved/:"+urlParamID+"/", rs.getMoved)
 	echoRest.GET("/pins/", rs.getPins)
 	echoRest.GET("/search-history/", rs.getSearchHistory)
 	echoRest.POST("/search-history/sync/", rs.syncSearchHistory)
@@ -810,65 +808,14 @@ func notFoundError(c *echo.Context, message string) error {
 	return c.JSONPretty(http.StatusNotFound, &ErrorResult{Name: "Not found", Code: CodeNotFound, Message: message}, jsonIndent)
 }
 
-// return a "not found" message. For an old id of a moved item, details.movedTo names the item now.
+// return a "not found" message
 func (rs *RestService) ReturnNotFound(c *echo.Context, id string) (err error) {
 	result := &ErrorResult{
 		Name:    "Not found",
 		Code:    CodeNotFound,
 		Message: "No item with id '" + id + "' found",
 	}
-	if references.NewTreeLookup(rs.treeManager.Root()).Item(id) == nil {
-		if item, _, ok := rs.sync.ResolveRedirect(id, ""); ok {
-			result.Details = map[string]any{"movedTo": item}
-		}
-	}
 	return c.JSONPretty(http.StatusNotFound, result, jsonIndent)
-}
-
-// GET /moved/:id/: where the item with an old id is now
-func (rs *RestService) getMoved(c *echo.Context) error {
-	id := c.Param(urlParamID)
-	moved := rs.movedItem(references.NewTreeLookup(rs.treeManager.Root()), id)
-	if moved == nil {
-		return apiError(c, http.StatusNotFound, CodeNotFound, "No moved item with id '"+id+"'", nil)
-	}
-	return c.JSONPretty(http.StatusOK, moved, jsonIndent)
-}
-
-// GET /moved/?id=…&id=…: GET /moved/:id/ for several ids in one request. Ids that have not
-// moved are left out of the answer.
-func (rs *RestService) getMovedList(c *echo.Context) error {
-	ids := c.QueryParams()["id"]
-	if len(ids) > maxMovedLookupIDs {
-		return apiError(c, http.StatusBadRequest, CodeBadRequest, "too many ids", map[string]any{
-			"reason": "too-many-ids", "maxIds": maxMovedLookupIDs})
-	}
-	lookup := references.NewTreeLookup(rs.treeManager.Root())
-	result := &MovedListResponse{Moved: []*MovedResponse{}}
-	seen := make(map[string]bool, len(ids))
-	for _, id := range ids {
-		if seen[id] {
-			continue
-		}
-		seen[id] = true
-		if moved := rs.movedItem(lookup, id); moved != nil {
-			result.Moved = append(result.Moved, moved)
-		}
-	}
-	return c.JSONPretty(http.StatusOK, result, jsonIndent)
-}
-
-// movedItem returns where the item with an old id is now, or nil if the id names an existing
-// item or has no redirect to an existing item
-func (rs *RestService) movedItem(lookup *references.TreeLookup, id string) *MovedResponse {
-	if lookup.Item(id) != nil {
-		return nil
-	}
-	item, entry, ok := rs.sync.ResolveRedirectIn(lookup, id, "")
-	if !ok {
-		return nil
-	}
-	return &MovedResponse{OldID: id, Type: item.Type, Item: item, MovedAt: entry.Time}
 }
 
 // returns the per-character authorship of a document

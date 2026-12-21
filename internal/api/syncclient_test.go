@@ -18,6 +18,7 @@ import (
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/configuration"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/gitremote"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/gitstore"
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/itemids"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki/wikitest"
 	automerge "github.com/automerge/automerge-go"
@@ -36,6 +37,9 @@ type syncEnv struct {
 	http     *httptest.Server
 	authn    *auth.Service
 	stateDir string
+	registry *itemids.Registry
+	// rebuildItemIDs makes the next start rebuild the item registry (--rebuild-item-ids)
+	rebuildItemIDs bool
 
 	// gitOpts enables the git committer when set
 	gitOpts *gitstore.CommitterOptions
@@ -76,8 +80,13 @@ func newSyncEnv(t *testing.T, configure ...func(*configuration.Configuration)) *
 
 func (e *syncEnv) start() {
 	e.t.Helper()
-	e.tm = wiki.NewTreeManager(configuration.CurrentConfig.MkDocs)
-	e.tm.CreateItemTree()
+	if e.rebuildItemIDs {
+		if err := itemids.PrepareRebuild(e.stateDir); err != nil {
+			e.t.Fatal(err)
+		}
+	}
+	e.registry, e.tm = openTestTree(e.t, e.stateDir, e.rebuildItemIDs)
+	e.rebuildItemIDs = false
 	ss, err := collab.NewSyncServer(e.tm, e.authn, e.stateDir, nil)
 	if err != nil {
 		e.t.Fatal(err)
@@ -119,7 +128,44 @@ func (e *syncEnv) stop() {
 			e.git = nil
 		}
 		e.http = nil
+		if err := e.registry.Close(); err != nil {
+			e.t.Errorf("closing the item registry: %v", err)
+		}
 	}
+}
+
+// openTestTree opens the item registry of a state directory, seeds it like the first start of
+// the server does, and builds the tree. The caller closes the registry.
+func openTestTree(t *testing.T, stateDir string, rebuild ...bool) (*itemids.Registry, *wiki.TreeManager) {
+	t.Helper()
+	registry, err := itemids.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs, registry)
+	if registry.NeedsSeed() {
+		if err = collab.SeedItemRegistry(registry, tm, stateDir, nil, len(rebuild) > 0 && rebuild[0]); err != nil {
+			t.Fatal(err)
+		}
+	}
+	tm.CreateItemTree()
+	return registry, tm
+}
+
+// itemID returns the id of the item at a path, failing the test if there is none
+func itemID(t *testing.T, tm *wiki.TreeManager, rel string) string {
+	t.Helper()
+	if d := tm.DocumentAt(rel); d != nil {
+		return d.ID
+	}
+	if r := tm.ResourceAt(rel); r != nil {
+		return r.ID
+	}
+	if s := tm.SectionAt(rel); s != nil {
+		return s.ID
+	}
+	t.Fatalf("no item at %s", rel)
+	return ""
 }
 
 func (e *syncEnv) restart() {
@@ -128,7 +174,13 @@ func (e *syncEnv) restart() {
 }
 
 func (e *syncEnv) docID(rel string) string {
-	return e.tm.GenerateID(filepath.Join(e.project, "docs", filepath.FromSlash(rel)))
+	e.t.Helper()
+	return itemID(e.t, e.tm, rel)
+}
+
+// pendingID is the id a file on its way to a path is announced with
+func (e *syncEnv) pendingID(rel string) string {
+	return itemids.LegacyID(e.tm.RootPath(), rel)
 }
 
 func (e *syncEnv) readFile(rel string) string {

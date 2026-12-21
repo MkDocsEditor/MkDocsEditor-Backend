@@ -2,8 +2,6 @@ package collab
 
 import (
 	"time"
-
-	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
 )
 
 // MsgReservationsChanged tells the events connections that GET /reservations/ changed, see
@@ -46,12 +44,16 @@ type Reservations interface {
 	// CopyRenameActor copies the rename records of an actor in a page to another actor of the
 	// same subject: a transfer of an archived epoch writes its changes with a fresh actor
 	CopyRenameActor(pageUUID string, from string, to string)
+	// ItemID returns the id of the file on its way to a reserved path
+	ItemID(relPath string) string
 }
 
 // SetReservations connects the reservations: moves take them along and the late fix leaves
 // links to reserved paths alone. Call it before serving requests.
 func (s *SyncServer) SetReservations(r Reservations) {
 	s.reservations = r
+	s.finishStartupMoves(s.startupMoves)
+	s.startupMoves = nil
 	s.scheduleAllRenames()
 }
 
@@ -102,40 +104,17 @@ func (s *SyncServer) DocumentPathByUUID(uuid string) (string, bool) {
 }
 
 // DocumentByID returns the current path and the state uuid of the document a client knows by
-// id and epoch: the document with the id if its state has the epoch, else where the redirect
-// table says that lineage went. ok is false if it was deleted. It takes s.mu, so it must not be
-// called with fsLock held.
+// id and epoch: the document with the id if its state has the epoch. ok is false if it was
+// deleted. It takes s.mu, so it must not be called with fsLock held.
 func (s *SyncServer) DocumentByID(id string, epoch string) (string, string, bool) {
-	p := ""
-	if d := s.treeManager.GetDocument(id); d != nil && s.documentHasEpoch(d, epoch) {
-		p = d.RelPath
-	} else if item, _, ok := s.ResolveRedirect(id, epoch); ok && item.Type == wiki.TypeDocument {
-		p = item.Path
-	}
-	if p == "" {
+	d := s.treeManager.GetDocument(id)
+	if d == nil || !s.documentHasEpoch(d, epoch) {
 		return "", "", false
 	}
+	p := d.RelPath
 	uuid := ""
 	if meta := s.store.Meta(p); meta != nil {
 		uuid = meta.UUID
 	}
 	return p, uuid, true
-}
-
-// reservationRedirects are the redirect entries of the reservations a move takes along. Caller
-// holds s.mu and fsLock.
-func (s *SyncServer) reservationRedirects(op *moveOp) []RedirectEntry {
-	if s.reservations == nil {
-		return nil
-	}
-	accountID := ""
-	if op.user != nil {
-		accountID = op.user.ID
-	}
-	now := time.Now().UTC()
-	var entries []RedirectEntry
-	for _, p := range s.reservations.ReservedBelow(op.oldRel) {
-		entries = append(entries, RedirectEntry{Time: now, Type: wiki.TypeResource, OldPath: p, NewPath: op.mapPath(p), AccountID: accountID})
-	}
-	return entries
 }

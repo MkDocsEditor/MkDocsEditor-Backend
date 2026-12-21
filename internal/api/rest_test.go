@@ -49,8 +49,8 @@ func newRestTestEnvWithAuth(t *testing.T, accounts bool, configure ...func(c *co
 		// tests without users run without authentication, like before the account system
 		srv.Auth.Disabled = true
 	}
-	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs)
-	tm.CreateItemTree()
+	registry, tm := openTestTree(t, filepath.Join(project, ".mkdocseditor"))
+	t.Cleanup(func() { _ = registry.Close() })
 	authenticator := newTestAuthenticator(t, filepath.Join(project, ".mkdocseditor"))
 	ss, err := collab.NewSyncServer(tm, authenticator, filepath.Join(project, ".mkdocseditor"), configuration.CurrentConfig.Server.CORS.AllowedOrigins)
 	if err != nil {
@@ -194,10 +194,9 @@ func TestRestSectionLifecycle(t *testing.T) {
 	rec = e.doJSON(http.MethodPut, "/section/"+section.ID+"/", RenameRequest{Name: "journal"})
 	expectStatus(t, rec, http.StatusOK)
 	renamed := decode[wiki.Section](t, rec)
-	if renamed.Name != "journal" || renamed.ID == section.ID {
+	if renamed.Name != "journal" || renamed.ID != section.ID {
 		t.Fatalf("unexpected renamed section: %+v", renamed)
 	}
-	expectStatus(t, e.doJSON(http.MethodPut, "/section/"+section.ID+"/", RenameRequest{Name: "x"}), http.StatusNotFound)
 
 	expectStatus(t, e.do(http.MethodDelete, "/section/"+renamed.ID+"/", nil, ""), http.StatusOK)
 	expectStatus(t, e.do(http.MethodDelete, "/section/"+renamed.ID+"/", nil, ""), http.StatusNotFound)

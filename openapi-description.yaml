@@ -2665,8 +2665,8 @@ paths:
     put:
       summary: "Rename a section"
       description: |
-        Renames the folder. The ids of the section and of everything in it change. Clients
-        connected to a document in it get `document-renamed` on the websocket. References to
+        Renames the folder. The ids of the section and of everything in it stay, and clients
+        connected to a document in it stay connected (docs/stable-ids.md). References to
         the section and everything in it are updated, like `POST /move/` with only `name`
         (docs/references.md section 5); use that endpoint with `dryRun` for a preview.
       operationId: renameSection
@@ -2768,8 +2768,8 @@ paths:
     put:
       summary: "Rename a document"
       description: |
-        Renames the file to `<name>.md`. The id changes. Connected clients get
-        `document-renamed` on the websocket and reconnect to the new id. References to the
+        Renames the file to `<name>.md`. The id stays, and connected clients stay connected
+        (docs/stable-ids.md). References to the
         document are updated, like `POST /move/` with only `name` (docs/references.md
         section 5); use that endpoint with `dryRun` for a preview.
       operationId: renameDocument
@@ -3405,9 +3405,8 @@ paths:
       summary: "Delete a resource"
       description: |
         With `If-Match: "sha256:<hex>"` the file is deleted only if it still has this sha256,
-        checked under the tree lock (docs/offline-resources.md section 14). The old id of a moved
-        file answers `404` with `details.movedTo`; the client repeats the delete against the new
-        id.
+        checked under the tree lock (docs/offline-resources.md section 14). A file that moved
+        meanwhile is deleted at its new path: its id stays (docs/stable-ids.md).
       operationId: deleteResource
       tags: [ Resources ]
       parameters:
@@ -4100,8 +4099,9 @@ paths:
         updated as Automerge changes, so connected clients receive them live and offline clients
         merge them later. With `dryRun` nothing changes and the answer lists what would. The move
         is atomic: it is validated first, and a failure undoes everything. With `git.enabled` it
-        is one commit. Old ids keep working through redirects (`GET /moved/{id}/`, `details.movedTo`
-        of a 404, `document-renamed` on the websocket). See docs/references.md sections 5 to 7.
+        is one commit. Ids never change: the item and everything in it keep theirs, and
+        connected clients stay connected (docs/stable-ids.md). See docs/references.md sections 5
+        to 7.
       operationId: moveItem
       tags: [ References ]
       requestBody:
@@ -4141,69 +4141,6 @@ paths:
                 $ref: "#/components/schemas/Error"
         "500":
           $ref: "#/components/responses/Error"
-
-  /moved/:
-    get:
-      summary: "Where several moved items are now"
-      description: |
-        `GET /moved/{itemId}/` for several ids in one request (docs/references.md section 7). An
-        id that would answer 404 there has no element in `moved`. `features` of
-        `GET /server-info/` contains `moved-lookup` on a server with this route.
-      operationId: getMovedList
-      tags: [ References ]
-      parameters:
-        - name: id
-          in: query
-          description: "The ids to look up, as a repeated parameter"
-          style: form
-          explode: true
-          schema:
-            type: array
-            maxItems: 200
-            items:
-              type: string
-      responses:
-        "200":
-          description: "The ids that moved, in the order of the request, without repeats"
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/MovedList"
-        "400":
-          description: "More than 200 ids (`details.reason: too-many-ids`, `details.maxIds`)"
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Error"
-        "401":
-          $ref: "#/components/responses/Unauthorized"
-
-  /moved/{itemId}/:
-    parameters:
-      - name: itemId
-        in: path
-        required: true
-        description: "An old id of a moved item"
-        schema:
-          type: string
-    get:
-      summary: "Where a moved item is now"
-      description: |
-        Resolves an old id through the redirect table (docs/references.md section 7). An id that
-        names an existing item, or an unknown id, answers 404.
-      operationId: getMoved
-      tags: [ References ]
-      responses:
-        "200":
-          description: "The item now"
-          content:
-            application/json:
-              schema:
-                $ref: "#/components/schemas/Moved"
-        "401":
-          $ref: "#/components/responses/Unauthorized"
-        "404":
-          $ref: "#/components/responses/NotFound"
 
   /pins/:
     get:
@@ -5562,8 +5499,10 @@ components:
           enum: [ section, document, resource ]
         oldId:
           type: string
+          description: "The id of the item, which the move does not change; deprecated, goes once no client reads it (docs/stable-ids.md, B5)"
         newId:
           type: string
+          description: "Equal to `oldId`; deprecated like it"
         oldPath:
           type: string
         newPath:
@@ -5592,8 +5531,10 @@ components:
           enum: [ section, document, resource ]
         oldId:
           type: string
+          description: "The id of the item, which the move does not change; deprecated (docs/stable-ids.md, B5)"
         newId:
           type: string
+          description: "Equal to `oldId`; deprecated like it"
         oldPath:
           type: string
         newPath:
@@ -5603,7 +5544,7 @@ components:
           description: "The section, document or resource after the move (absent in a dry run)"
         moved:
           type: array
-          description: "Every item whose id changes, sorted by old path"
+          description: "Every item whose path changes, sorted by old path"
           items:
             $ref: "#/components/schemas/MovedItem"
         documents:
@@ -5617,6 +5558,7 @@ components:
                 type: string
               newDocumentId:
                 type: string
+                description: "Equal to `documentId`; deprecated (docs/stable-ids.md, B5)"
               path:
                 type: string
               newPath:
@@ -5644,30 +5586,6 @@ components:
         commit:
           type: string
           description: "Abbreviated git commit hash (with git.enabled, not in a dry run)"
-
-    Moved:
-      type: object
-      required: [ oldId, type, item, movedAt ]
-      properties:
-        oldId:
-          type: string
-        type:
-          type: string
-          enum: [ section, document, resource ]
-        item:
-          $ref: "#/components/schemas/ItemRef"
-        movedAt:
-          type: string
-          format: date-time
-
-    MovedList:
-      type: object
-      required: [ moved ]
-      properties:
-        moved:
-          type: array
-          items:
-            $ref: "#/components/schemas/Moved"
 
     NewItemRequest:
       type: object

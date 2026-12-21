@@ -400,13 +400,11 @@ the profile of its account changes.
 
 **`heartbeat`**: `{"type":"heartbeat"}`.
 
-**`document-renamed`**: `{"type":"document-renamed","documentId":"<old>","newDocumentId":"<new>"}`.
-The document (or a section above it) was renamed or moved, so its id changed. The server
-moves the Automerge state to the new id, sends this message and closes the socket with
-`4009`. The client reconnects to the new id with the same `epoch` and keeps its
-document. A client that connects later with the old id (it was offline during the move)
-gets this message right after `hello`; the backend keeps a durable table of old ids for
-that, see [references.md](references.md#7-ids-after-a-move-redirects).
+**A move or rename** of the document (or of a section above it) changes no id
+([stable-ids.md](stable-ids.md)): the connection stays open and receives the server's
+reference rewrites as sync messages. There is no `document-renamed` message and no close
+code `4009` any more; a client that was offline during the move connects with the id and
+epoch it has, see [references.md](references.md#7-ids-after-a-move).
 
 **`document-deleted`**: `{"type":"document-deleted","documentId":"…"}`. The file was
 deleted on disk or over REST. The socket is closed with `4004`. The client must keep its
@@ -496,7 +494,6 @@ reconnect after 15 seconds without a message from the server.
 | 1013 | too many large sync messages, or another upload of the account for the same page against an archived epoch, or the pause after a costly one, try again later (`rate-limited`, see "Sync" and "Changes against an archived epoch") | reconnect with backoff, at least 10 seconds |
 | 4004 | document not found or deleted | close the editor |
 | 4008 | heartbeat timeout | reconnect |
-| 4009 | document renamed | reconnect to `newDocumentId` |
 | 4400 | protocol error (invalid JSON, first message not `hello`, ...) | fix the client |
 
 ### Epochs and offline edits
@@ -674,7 +671,7 @@ that can carry it, through the same queue of the connection:
   `H`. A client that has `H` always has `base`.
 - It is an event, never replayed in `presence-snapshot`. The client keeps it in a queue by
   `change` until its document has `H` (the sync can hold a change back for a round trip) and
-  drops it after 30 seconds, on a new epoch, or with the connection; `document-renamed` keeps it.
+  drops it after 30 seconds, on a new epoch, or with the connection.
 - With `H`, the client computes the diff from `base` to `[H]` (JS `Automerge.diff`, Java
   `Document.diff`): the inserting splices are what the agent typed, everything else shows at
   once. The patches are sequential (each index refers to the text after the ones before) and
@@ -822,9 +819,6 @@ Every role may connect. The server then sends:
   resource changed ([models.md](models.md)). Events can be lost
   while a client is disconnected, so the client also fetches the tree after every
   (re)connect.
-- `{"type": "items-moved", "moves": [{"type", "oldId", "newId", "oldPath", "newPath"}]}`:
-  items were moved or renamed, sent before `tree-changed`. Clients re-key open editors,
-  tabs and caches; see [references.md](references.md#7-ids-after-a-move-redirects).
 - `{"type": "access-requests", "pending": 2}`: only for admins who connected with a
   session, never for other roles or app tokens. It holds the number of pending access
   requests, and comes right after the first `online` and whenever the number changes, also when a
@@ -931,10 +925,12 @@ The Automerge state lives outside the docs folder, in `mkdocs.stateDir` (default
 .mkdocseditor/
   auth.db                     accounts and actor id -> account bindings (SQLite, see auth.md)
   activity.db                 pins, the change feed, push subscriptions, QR codes (SQLite, see dashboard.md)
+  items.db                    the item registry: ids, paths, path history (SQLite, see stable-ids.md)
+  items.migrated              marker: items.db was seeded; without items.db the server refuses to start
   push-vapid.key              VAPID key of the push messages (see push.md)
   documents/
     <uuid>.automerge          Automerge save() of the document
-    <uuid>.json               {"path": "guide/setup.md", "epoch": "…", "previousEpochs": [...], "compactedAt": "…", "operations": 81234, "transferMarkers": {...}, "lastPositions": {...}, "diskBaseHeads": [...], "diskBaseHash": "…"}
+    <uuid>.json               {"itemId": "…", "path": "guide/setup.md", "epoch": "…", "previousEpochs": [...], "compactedAt": "…", "operations": 81234, "transferMarkers": {...}, "lastPositions": {...}, "diskBaseHeads": [...], "diskBaseHash": "…"}
     <uuid>.authorship         optional authorship snapshot, moves with the document's other state files
     <uuid>.automerge.next     only during a compaction (and after a crash in it), see below
     <uuid>.json.next
@@ -944,9 +940,10 @@ The Automerge state lives outside the docs folder, in `mkdocs.stateDir` (default
       <uuid>.<epoch>.json     {"uuid", "path", "epoch", "replacedBy", "archivedAt", "compactedHeads", "heads", "transferred", "operations", "transferMarkers", "failures"}
 ```
 
-- Documents have a stable internal uuid. The REST `documentId` is derived from the path
-  (it always was), so the sidecar `path` maps one to the other. A rename only rewrites
-  the sidecar. The server builds the path index from the sidecars at startup.
+- Documents have a stable internal uuid for their state. The REST `documentId` is the item
+  id of the registry ([stable-ids.md](stable-ids.md)); the sidecar keeps it as `itemId`, and
+  `path` is where the document is now. A rename only rewrites the sidecar. The server builds
+  the path index from the sidecars at startup.
 - On startup the backend adds the state directory to `.git/info/exclude` of the wiki
   repository, if there is one, so it is never committed. MkDocs only reads `docs_dir`,
   so the state is never published. The backend refuses to start if the state directory
@@ -961,9 +958,11 @@ The Automerge state lives outside the docs folder, in `mkdocs.stateDir` (default
   document from the file (new epoch). Clients holding the old epoch re-apply their
   edits as described in [Epochs](#epochs-and-offline-edits).
 - A deleted document's state is moved to `documents/deleted/`. If a file with the
-  same path appears again (a restore from git, an undo), the server restores that
-  document, epoch included, and merges the file content as an external change. Offline
-  clients of the document can then still sync.
+  same path appears again (a restore from git, an undo), it gets the id of the deleted
+  document back, and the server restores that document's state, epoch included, and merges
+  the file content as an external change. Offline clients of the document can then still
+  sync. A state comes back only for the item whose `itemId` it has: a page created through
+  the API at the path of a deleted one is a new item with a new lineage.
 
 ### Disk writes
 

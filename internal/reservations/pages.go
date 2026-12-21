@@ -9,6 +9,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/itemids"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/metrics"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
 )
@@ -208,7 +209,7 @@ func (m *Manager) placePage(accountID string, device string, it *Item, p *prepar
 	if rej != nil {
 		return m.storeRejection(r, current, rej), decision.created
 	}
-	epoch, err := m.sync.AdoptLocked(p.client, it.ReservationID, decision.path, accountID)
+	epoch, err := m.sync.AdoptLocked(p.client, it.ReservationID, decision.path, accountID, itemids.NewID())
 	if err != nil {
 		log.Printf("Unable to adopt the page %s: %v", decision.path, err)
 		return &Result{ReservationID: it.ReservationID, State: StateRejected, Reason: ReasonInternal,

@@ -6,7 +6,6 @@ import (
 
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/auth"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/references"
-	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
 	"github.com/labstack/echo/v5"
 )
 
@@ -118,16 +117,13 @@ func (rs *RestService) accessRequestStatus(c *echo.Context) error {
 	return c.JSONPretty(http.StatusOK, &AccessRequestStatusResponse{Status: status, InviteToken: invite}, jsonIndent)
 }
 
-// accessRequestDocument resolves the claimed document, also after a move
+// accessRequestDocument resolves the claimed document; its id stays through moves
 func (rs *RestService) accessRequestDocument(id string) *references.ItemRef {
 	if id == "" {
 		return nil
 	}
 	if d := rs.treeManager.GetDocument(id); d != nil {
 		return references.DocumentRef(d)
-	}
-	if item, _, ok := rs.sync.ResolveRedirect(id, ""); ok && item.Type == wiki.TypeDocument {
-		return item
 	}
 	return nil
 }

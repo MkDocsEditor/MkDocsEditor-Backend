@@ -112,6 +112,25 @@ func (l *TreeLookup) Item(id string) *ItemRef {
 	return nil
 }
 
+// ItemAt returns the item of a type at a path, nil if there is none
+func (l *TreeLookup) ItemAt(itemType string, p string) *ItemRef {
+	switch itemType {
+	case wiki.TypeDocument:
+		if d := l.Documents[p]; d != nil {
+			return DocumentRef(d)
+		}
+	case wiki.TypeResource:
+		if r := l.Resources[p]; r != nil {
+			return ResourceRef(r)
+		}
+	case wiki.TypeSection:
+		if s := l.Sections[p]; s != nil {
+			return SectionRef(s)
+		}
+	}
+	return nil
+}
+
 func DocumentRef(d *wiki.Document) *ItemRef {
 	return &ItemRef{Type: wiki.TypeDocument, ID: d.ID, Path: d.RelPath, Name: d.Name}
 }

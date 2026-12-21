@@ -133,7 +133,7 @@ func TestEventsOnlineAndTree(t *testing.T) {
 	b2.disconnect()
 	eventually(t, "all left", func() bool { return ev.online() == "" })
 
-	guide := e.tm.GenerateID(e.project + "/docs/guide")
+	guide := e.tm.SectionAt("guide").ID
 	if rec := e.doBody(http.MethodPost, "/document/", "bob", `{"parent":"`+guide+`","name":"new"}`); rec.Code != http.StatusOK {
 		t.Fatalf("create: %d", rec.Code)
 	}

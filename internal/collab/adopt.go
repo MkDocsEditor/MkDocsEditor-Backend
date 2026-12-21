@@ -11,6 +11,7 @@ import (
 	"sort"
 	"strings"
 
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/itemids"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/references"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
 	automerge "github.com/automerge/automerge-go"
@@ -179,9 +180,10 @@ func (s *SyncServer) StateByUUID(uuid string) (relPath string, epoch string, ok 
 // its heads as the disk base, saved before the file is written with its text. The meta keeps the
 // account and the adopted heads, so a repeated registration finds the page (RecoverAdoptionLocked).
 // A state indexed at the path without a file (the file went outside the server) is archived
-// first. When the state or the file cannot be written, nothing stays. The caller holds s.mu and
-// fsLock, and checked that nothing is at relPath. It returns the new epoch.
-func (s *SyncServer) AdoptLocked(cd *ClientDocument, uuid string, relPath string, accountID string) (string, error) {
+// first. When the state or the file cannot be written, nothing stays. itemID is the id of the
+// new page in the item registry. The caller holds s.mu and fsLock, and checked that nothing is
+// at relPath. It returns the new epoch.
+func (s *SyncServer) AdoptLocked(cd *ClientDocument, uuid string, relPath string, accountID string, itemID string) (string, error) {
 	if s.closed {
 		return "", errors.New("server is shutting down")
 	}
@@ -201,7 +203,7 @@ func (s *SyncServer) AdoptLocked(cd *ClientDocument, uuid string, relPath string
 		}
 	}
 	epoch := newRandomID()
-	meta := &DocumentMeta{UUID: uuid, Path: relPath, Epoch: epoch, DiskBaseHeads: cd.Heads,
+	meta := &DocumentMeta{UUID: uuid, ItemID: itemID, Path: relPath, Epoch: epoch, DiskBaseHeads: cd.Heads,
 		AdoptedBy: accountID, AdoptedHeads: cd.Heads, AdoptedEpoch: epoch}
 	// the client still has the page and registers it again
 	discard := func(what string, cause error) {
@@ -213,7 +215,10 @@ func (s *SyncServer) AdoptLocked(cd *ClientDocument, uuid string, relPath string
 		discard("its state", err)
 		return "", err
 	}
-	if err = wiki.WriteFile(abs, []byte(cd.Text)); err != nil {
+	err = s.treeManager.WriteNewItem(wiki.TypeDocument, relPath, itemID, itemids.OriginReservation, accountID, func() error {
+		return wiki.WriteFile(abs, []byte(cd.Text))
+	})
+	if err != nil {
 		discard("its file", err)
 		return "", err
 	}
@@ -277,7 +282,14 @@ func (s *SyncServer) RecoverAdoptionLocked(uuid string, accountID string) (*Adop
 			if err != nil {
 				return nil, false, err
 			}
-			if err = wiki.WriteFile(abs, []byte(text)); err != nil {
+			write := func() error { return wiki.WriteFile(abs, []byte(text)) }
+			if meta.ItemID != "" {
+				// the page keeps the id it got at its adoption
+				err = s.treeManager.WriteNewItem(wiki.TypeDocument, meta.Path, meta.ItemID, itemids.OriginReservation, accountID, write)
+			} else {
+				err = write()
+			}
+			if err != nil {
 				return nil, false, err
 			}
 			a.Written = true
@@ -364,7 +376,7 @@ func (s *SyncServer) adoptedPageEdits(text string, uuid string, requestedPath st
 		case s.reservations != nil && s.reservations.RenamedFrom(uuid, target):
 			// the rename worker takes it to the file the server renamed
 		default:
-			item, ok := s.movedFromIn(lookup, target)
+			item, ok := s.MovedFrom(target)
 			if !ok {
 				// broken: stays as written
 				continue

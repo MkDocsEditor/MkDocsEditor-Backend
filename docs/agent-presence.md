@@ -142,8 +142,8 @@ the `sync` message that can carry it:
 - The message is an event. The client keeps it in a queue by `change` until its document
   contains that change (the Automerge sync can hold a change back for a round trip, so the
   message can be early), and drops it if the change does not arrive within the wait limit.
-  `presence-snapshot` and later joins never replay it. On `document-renamed` the queue stays,
-  because the hashes do not change.
+  `presence-snapshot` and later joins never replay it. A move keeps the id and the hashes,
+  so the queue stays.
 - When the client has `H`, it computes the diff from `base` to `[H]`. The splices that insert
   text are what the agent typed (JS: patches with action `splice`; Java: `SpliceText`). The
   client animates those and shows everything else at once, deleted text too (JS: `del`; Java:

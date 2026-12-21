@@ -20,6 +20,7 @@ import (
 
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/activity"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/auth"
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/itemids"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/metrics"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
 	automerge "github.com/automerge/automerge-go"
@@ -45,7 +46,6 @@ const (
 type SyncServer struct {
 	treeManager   *wiki.TreeManager
 	store         *StateStore
-	redirects     *RedirectStore
 	actors        *ActorRegistry
 	authenticator *auth.Service
 	upgrader      websocket.Upgrader
@@ -88,8 +88,13 @@ type SyncServer struct {
 	reservations Reservations
 	// renames are the pages the rename worker has to look at; renamesDone is closed when it
 	// stopped
-	renames     renameQueue
-	renamesDone chan struct{}
+	renames renameQueue
+	// afterMoveRename runs in a move after the rename, see SetAfterMoveRename. Guarded by mu.
+	afterMoveRename func()
+	// startupMoves are the interrupted moves the first build applied, finished by
+	// SetReservations
+	startupMoves []itemids.Move
+	renamesDone  chan struct{}
 
 	mu sync.Mutex
 	// loaded documents by path relative to the docs folder
@@ -141,12 +146,6 @@ func NewSyncServer(treeManager *wiki.TreeManager, authenticator *auth.Service, s
 	if err != nil {
 		return nil, err
 	}
-	redirects, err := NewRedirectStore(stateDir, func(rel string) string {
-		return treeManager.IDOfRelPath(rel)
-	})
-	if err != nil {
-		return nil, err
-	}
 	activityStore, err := activity.Open(stateDir)
 	if err != nil {
 		return nil, err
@@ -154,7 +153,6 @@ func NewSyncServer(treeManager *wiki.TreeManager, authenticator *auth.Service, s
 	s := &SyncServer{
 		treeManager:   treeManager,
 		store:         store,
-		redirects:     redirects,
 		actors:        actors,
 		activity:      activityStore,
 		authenticator: authenticator,
@@ -201,6 +199,8 @@ func NewSyncServer(treeManager *wiki.TreeManager, authenticator *auth.Service, s
 		default:
 		}
 	})
+	s.lineUpStates()
+	s.startupMoves = treeManager.Registry().StartupMoves()
 	activityStore.OnFeedChanged(s.feedChanged)
 	go s.treeWorker()
 	go s.eventsWorker()
@@ -615,10 +615,7 @@ func (s *SyncServer) Activity() *activity.Store {
 // wiki.ErrNotFound for an unknown document, before the upgrade.
 func (s *SyncServer) HandleWebsocket(w http.ResponseWriter, r *http.Request, user *auth.User, sessionID string, documentID string) error {
 	if s.treeManager.GetDocument(documentID) == nil {
-		// an old id is upgraded, so the client learns the new id after hello
-		if item, _, ok := s.ResolveRedirect(documentID, ""); !ok || item.Type != wiki.TypeDocument {
-			return wiki.ErrNotFound
-		}
+		return wiki.ErrNotFound
 	}
 	ws, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -1022,16 +1019,8 @@ func (c *wsConn) resolveDeviceName() string {
 	return c.clientName
 }
 
-// openDocument joins the session of the document, or tells the client where the document went.
-// It returns false if the connection must close.
+// openDocument joins the session of the document. It returns false if the connection must close.
 func (c *wsConn) openDocument(documentID string, hello *HelloMessage) bool {
-	if newID := c.server.documentRedirect(documentID, hello.Epoch); newID != "" {
-		log.Printf("%s: %s connected to the old id %s, redirecting to %s", c.clientID, c.user.Username, documentID, newID)
-		c.send(&DocumentRenamedMessage{Type: MsgDocumentRenamed, DocumentID: documentID, NewDocumentID: newID})
-		c.close(CloseRenamed, "document renamed")
-		return false
-	}
-
 	d := c.server.treeManager.GetDocument(documentID)
 	if d == nil {
 		c.send(&MessageBase{Type: MsgDocumentDeleted, DocumentID: documentID})

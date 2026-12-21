@@ -74,23 +74,18 @@ func TestConditionalDelete(t *testing.T) {
 		t.Fatal("the changed file was deleted")
 	}
 
-	// moved meanwhile: 404 with movedTo, then the delete against the new id
+	// moved meanwhile: the id stays, the delete finds the file at its new path
 	e.postMove("alice", collab.MoveRequest{Type: wiki.TypeResource, ID: id, Parent: wiki.RootSectionID})
 	ifMatch = `"sha256:` + sha256Hex(changed) + `"`
-	rec = e.deleteIf("bob", "resource", id, ifMatch)
-	movedTo, _ := recDetails(t, rec)["movedTo"].(map[string]any)
-	if rec.Code != http.StatusNotFound || movedTo == nil || movedTo["path"] != "image.png" {
-		t.Fatalf("moved file = %d %s", rec.Code, rec.Body.String())
-	}
-	if rec = e.deleteIf("bob", "resource", movedTo["id"].(string), ifMatch); rec.Code != http.StatusOK {
-		t.Fatalf("delete at the new id = %d %s", rec.Code, rec.Body.String())
+	if rec = e.deleteIf("bob", "resource", id, ifMatch); rec.Code != http.StatusOK {
+		t.Fatalf("delete of the moved file = %d %s", rec.Code, rec.Body.String())
 	}
 	if e.exists("image.png") {
 		t.Error("the file is still there")
 	}
 
 	// already gone: 404 without movedTo
-	rec = e.deleteIf("bob", "resource", e.docID("image.png"), ifMatch)
+	rec = e.deleteIf("bob", "resource", id, ifMatch)
 	if rec.Code != http.StatusNotFound || recDetails(t, rec)["movedTo"] != nil {
 		t.Errorf("deleted file = %d %s", rec.Code, rec.Body.String())
 	}

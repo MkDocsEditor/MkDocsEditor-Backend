@@ -14,6 +14,7 @@ import (
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/auth"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/collab"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/gitstore"
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/itemids"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/reservations"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
 	automerge "github.com/automerge/automerge-go"
@@ -416,7 +417,7 @@ func TestOfflinePageStoreFailures(t *testing.T) {
 	}
 	unlock := e.ss.LockSync()
 	e.tm.LockFS()
-	epoch, err := e.ss.AdoptLocked(cd, id, "absturz.md", e.authn.UserByUsername("bob").ID)
+	epoch, err := e.ss.AdoptLocked(cd, id, "absturz.md", e.authn.UserByUsername("bob").ID, itemids.NewID())
 	if err == nil {
 		err = os.Remove(filepath.Join(e.project, "docs", "absturz.md"))
 	}
@@ -439,7 +440,7 @@ func TestOfflinePageStoreFailures(t *testing.T) {
 	unlock = e.ss.LockSync()
 	e.tm.LockFS()
 	cd, _ = collab.ParseClientDocument(newClientPage(t, automerge.NewActorID(), "y\n").Save())
-	_, err = e.ss.AdoptLocked(cd, other, "anna.md", e.authn.UserByUsername("alice").ID)
+	_, err = e.ss.AdoptLocked(cd, other, "anna.md", e.authn.UserByUsername("alice").ID, itemids.NewID())
 	e.tm.UnlockFS()
 	unlock()
 	if err != nil {
@@ -465,7 +466,7 @@ func TestOfflinePageRecoveryDeleted(t *testing.T) {
 		}
 		unlock := e.ss.LockSync()
 		e.tm.LockFS()
-		_, err = e.ss.AdoptLocked(cd, id, rel, bob)
+		_, err = e.ss.AdoptLocked(cd, id, rel, bob, itemids.NewID())
 		e.tm.UnlockFS()
 		unlock()
 		if err != nil {
@@ -531,8 +532,7 @@ func TestOfflinePageConcurrentOpen(t *testing.T) {
 		}
 		done <- results[0]
 	}()
-	id := e.docID("gleichzeitig.md")
-	for e.tm.GetDocument(id) == nil {
+	for e.tm.DocumentAt("gleichzeitig.md") == nil {
 		select {
 		case <-done:
 			t.Fatal("the registration finished before the open")
@@ -540,6 +540,7 @@ func TestOfflinePageConcurrentOpen(t *testing.T) {
 		}
 		e.tm.CreateItemTree()
 	}
+	id := e.docID("gleichzeitig.md")
 	a := newTestClient(t, e, "alice")
 	a.connect(id)
 	res := <-done

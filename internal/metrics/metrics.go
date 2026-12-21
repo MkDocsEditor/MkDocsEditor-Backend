@@ -271,6 +271,20 @@ var (
 		Name:      "tree_rebuilds_total",
 		Help:      "Rebuilds of the item tree (file watcher and REST changes).",
 	})
+
+	// ItemIDsCreated counts new item ids by origin (server, reservation, external), see
+	// docs/stable-ids.md
+	ItemIDsCreated = factory.NewCounterVec(prometheus.CounterOpts{
+		Namespace: Namespace,
+		Name:      "item_ids_created_total",
+		Help:      "New item ids, by origin: server (REST, MCP), reservation (offline creations) or external (files that appeared outside the server).",
+	}, []string{"origin"})
+
+	ItemRegistryWriteErrors = factory.NewCounter(prometheus.CounterOpts{
+		Namespace: Namespace,
+		Name:      "item_registry_write_errors_total",
+		Help:      "Failed writes of the item registry items.db. The rows are written again with the next change.",
+	})
 )
 
 // Git

@@ -28,9 +28,6 @@ const (
 	MoveReasonExists      = "exists"
 )
 
-// Events websocket message type of moves
-const MsgItemsMoved = "items-moved"
-
 type (
 	// MoveRequest is the body of POST /move/
 	MoveRequest struct {
@@ -42,7 +39,8 @@ type (
 		UpdateReferences *bool  `json:"updateReferences"`
 	}
 
-	// MovedItem is an item whose id changes
+	// MovedItem is an item whose path changes. Its id stays: OldID and NewID are both the id
+	// and go in B5 of docs/stable-ids.md, once no client reads them.
 	MovedItem struct {
 		Type    string `json:"type"`
 		OldID   string `json:"oldId"`
@@ -51,7 +49,7 @@ type (
 		NewPath string `json:"newPath"`
 	}
 
-	// DocumentChange lists the changed lines of a document
+	// DocumentChange lists the changed lines of a document. NewDocumentID is the DocumentID.
 	DocumentChange struct {
 		DocumentID    string                `json:"documentId"`
 		NewDocumentID string                `json:"newDocumentId"`
@@ -73,12 +71,6 @@ type (
 		Documents []DocumentChange        `json:"documents"`
 		Config    []references.ConfigEdit `json:"config"`
 		Commit    string                  `json:"commit,omitempty"`
-	}
-
-	// ItemsMovedMessage tells the events websocket which ids changed
-	ItemsMovedMessage struct {
-		Type  string      `json:"type"`
-		Moves []MovedItem `json:"moves"`
 	}
 )
 
@@ -173,7 +165,7 @@ func (s *SyncServer) Move(req *MoveRequest, user *auth.User) (*MoveResult, *Comp
 		DryRun:    op.dryRun,
 		Type:      op.itemType,
 		OldID:     op.oldID,
-		NewID:     tm.GenerateID(op.newAbs),
+		NewID:     op.oldID,
 		OldPath:   op.oldRel,
 		NewPath:   op.newRel,
 		Moved:     s.movedItems(lookup, op),
@@ -196,7 +188,6 @@ func (s *SyncServer) Move(req *MoveRequest, user *auth.User) (*MoveResult, *Comp
 	}
 	unlock()
 
-	s.broadcastEvent(&ItemsMovedMessage{Type: MsgItemsMoved, Moves: result.Moved})
 	completed := &CompletedMove{ItemType: op.itemType, OldRel: op.oldRel, NewRel: op.newRel, Rename: op.rename, User: op.user}
 	for _, pd := range changes {
 		completed.ChangedPaths = append(completed.ChangedPaths, pd.newRel)
@@ -293,6 +284,14 @@ func (s *SyncServer) validateMove(lookup *references.TreeLookup, req *MoveReques
 	}, nil
 }
 
+// SetAfterMoveRename sets a function that runs in every move right after the rename on disk,
+// before the item registry records it. Only for tests: a tree build there must keep the ids.
+func (s *SyncServer) SetAfterMoveRename(f func()) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.afterMoveRename = f
+}
+
 // sameFile reports whether two paths name the same file (a change of case on a case-insensitive
 // file system)
 func sameFile(a, b string) bool {
@@ -308,13 +307,16 @@ func sameFile(a, b string) bool {
 func (s *SyncServer) movedItems(lookup *references.TreeLookup, op *moveOp) []MovedItem {
 	var out []MovedItem
 	add := func(itemType string, rel string) {
-		newRel := op.mapPath(rel)
+		id := ""
+		if item := lookup.ItemAt(itemType, rel); item != nil {
+			id = item.ID
+		}
 		out = append(out, MovedItem{
 			Type:    itemType,
-			OldID:   s.treeManager.IDOfRelPath(rel),
-			NewID:   s.treeManager.IDOfRelPath(newRel),
+			OldID:   id,
+			NewID:   id,
 			OldPath: rel,
-			NewPath: newRel,
+			NewPath: op.mapPath(rel),
 		})
 	}
 	if op.itemType != wiki.TypeSection {
@@ -351,8 +353,6 @@ type plannedDocument struct {
 	text      string
 	edits     []references.TextEdit
 	fork      *automerge.Doc
-	// oldDocID is the id of a moved document before the move, for document-renamed
-	oldDocID string
 }
 
 // moveConfig is the change of mkdocs.yml of a move
@@ -509,22 +509,52 @@ func (s *SyncServer) prepareSessionsLocked(sessions []*plannedDocument, op *move
 	return changed, nil
 }
 
-// moveOnDisk renames the item, moves its Automerge state, writes mkdocs.yml and records the
-// redirects. On failure everything that was done is undone.
+// moveOnDisk renames the item, records the new paths in the item registry, moves its Automerge
+// state and writes mkdocs.yml. On failure everything that was done is undone.
 func (s *SyncServer) moveOnDisk(op *moveOp, config *moveConfig, moved []MovedItem, sessions []*plannedDocument) error {
-	// the rename: one rename(2), nothing changed before it
-	if err := os.Rename(op.oldAbs, op.newAbs); err != nil {
+	accountID := ""
+	if op.user != nil {
+		accountID = op.user.ID
+	}
+	registry := s.treeManager.Registry()
+	// announced before the rename, so a tree build in between keeps the ids, see
+	// docs/stable-ids.md section 4
+	regOp, err := registry.BeginMove(op.itemType, op.oldRel, op.newRel, accountID)
+	if err != nil {
 		return err
+	}
+	reserved := s.reservedBelow(op)
+	// the rename: one rename(2), nothing changed before it
+	if err = os.Rename(op.oldAbs, op.newAbs); err != nil {
+		registry.Cancel(regOp)
+		return err
+	}
+	if s.afterMoveRename != nil {
+		s.afterMoveRename()
+	}
+	undoRename := func() {
+		// the registry first: a build after the rename back must find the old paths
+		registry.Cancel(regOp)
+		if err := os.Rename(op.newAbs, op.oldAbs); err != nil {
+			log.Printf("Unable to undo the move of %s: %v", op.oldRel, err)
+		}
+	}
+	if err = registry.Apply(regOp); err != nil {
+		undoRename()
+		return err
+	}
+	// the files on their way move along: links to their old paths are repaired like links to
+	// moved items
+	for _, r := range reserved {
+		registry.RecordMove(regOp, wiki.TypeResource, r.id, r.path, op.mapPath(r.path))
 	}
 	undoState := func() {
 		if err := s.store.Move(op.newRel, op.oldRel); err != nil {
 			log.Printf("Unable to undo the state move of %s: %v", op.oldRel, err)
 		}
-		if err := os.Rename(op.newAbs, op.oldAbs); err != nil {
-			log.Printf("Unable to undo the move of %s: %v", op.oldRel, err)
-		}
+		undoRename()
 	}
-	if err := s.store.Move(op.oldRel, op.newRel); err != nil {
+	if err = s.store.Move(op.oldRel, op.newRel); err != nil {
 		undoState()
 		return err
 	}
@@ -535,15 +565,7 @@ func (s *SyncServer) moveOnDisk(op *moveOp, config *moveConfig, moved []MovedIte
 			return err
 		}
 	}
-	if err := s.redirects.Append(append(s.redirectEntries(op, moved), s.reservationRedirects(op)...)...); err != nil {
-		if configChanges {
-			if werr := wiki.WriteFile(config.file, config.before); werr != nil {
-				log.Printf("Unable to restore %s: %v", config.file, werr)
-			}
-		}
-		undoState()
-		return err
-	}
+	registry.Done(regOp)
 	if s.reservations != nil {
 		// the files on their way into the moved folder go along, see docs/offline-resources.md
 		s.reservations.Move(op.oldRel, op.newRel)
@@ -569,28 +591,17 @@ func (s *SyncServer) movedPageHeads(m MovedItem, sessions []*plannedDocument) []
 			return formatHeads(pd.session.doc.Heads())
 		}
 	}
-	_, saved, err := s.store.Load(m.NewPath)
-	if err != nil {
-		log.Printf("Unable to read the heads of %s for its rename records: %v", m.NewPath, err)
-		return nil
-	}
-	doc, err := automerge.Load(saved)
-	if err != nil {
-		log.Printf("Unable to read the heads of %s for its rename records: %v", m.NewPath, err)
-		return nil
-	}
-	return formatHeads(doc.Heads())
+	return s.storedHeads(m.NewPath)
 }
 
 // finishSessionLocked moves a session to the new path of its document and merges the reference
-// edits. announceSessionLocked tells the clients. Caller holds s.mu and the session lock.
+// edits. Its id and its connections stay. announceSessionLocked tells the clients. Caller holds
+// s.mu and the session lock.
 func (s *SyncServer) finishSessionLocked(pd *plannedDocument, op *moveOp, result *MoveResult) {
 	session := pd.session
-	pd.oldDocID = session.docID
 	if pd.newRel != pd.oldRel {
 		session.meta.Path = pd.newRel
 		session.absPath = filepath.Join(s.treeManager.RootPath(), filepath.FromSlash(pd.newRel))
-		session.docID = s.treeManager.GenerateID(session.absPath)
 		if !pd.temporary {
 			delete(s.sessions, pd.oldRel)
 			s.sessions[pd.newRel] = session
@@ -612,17 +623,10 @@ func (s *SyncServer) finishSessionLocked(pd *plannedDocument, op *moveOp, result
 	session.flushLocked()
 }
 
-// announceSessionLocked sends the reference edits of a finished session to its clients and tells
-// them when the document moved. Caller holds s.mu and the session lock.
+// announceSessionLocked sends the reference edits of a finished session to its clients. A moved
+// document keeps its id, so its connections stay open. Caller holds s.mu and the session lock.
 func (s *SyncServer) announceSessionLocked(pd *plannedDocument) {
-	session := pd.session
-	session.broadcastSyncLocked()
-	if pd.newRel != pd.oldRel {
-		for c := range session.conns {
-			c.send(&DocumentRenamedMessage{Type: MsgDocumentRenamed, DocumentID: pd.oldDocID, NewDocumentID: session.docID})
-			c.close(CloseRenamed, "document renamed")
-		}
-	}
+	pd.session.broadcastSyncLocked()
 }
 
 // documentTextLocked returns the live text of a loaded document, otherwise the file content
@@ -685,10 +689,15 @@ func (s *SyncServer) releaseLocked(sessions []*plannedDocument) {
 }
 
 func (s *SyncServer) documentChange(pd *plannedDocument, edits []references.LineEdit) DocumentChange {
-	root := s.treeManager.RootPath()
+	id := ""
+	if pd.doc != nil {
+		id = pd.doc.ID
+	} else if pd.session != nil {
+		id = pd.session.docID
+	}
 	return DocumentChange{
-		DocumentID:    s.treeManager.GenerateID(filepath.Join(root, filepath.FromSlash(pd.oldRel))),
-		NewDocumentID: s.treeManager.GenerateID(filepath.Join(root, filepath.FromSlash(pd.newRel))),
+		DocumentID:    id,
+		NewDocumentID: id,
 		Path:          pd.oldRel,
 		NewPath:       pd.newRel,
 		Edits:         edits,
@@ -697,25 +706,4 @@ func (s *SyncServer) documentChange(pd *plannedDocument, edits []references.Line
 
 func sortDocumentChanges(changes []DocumentChange) {
 	sort.Slice(changes, func(i, j int) bool { return changes[i].NewPath < changes[j].NewPath })
-}
-
-// redirectEntries records the moved items, with the Automerge lineage of documents that have one
-func (s *SyncServer) redirectEntries(op *moveOp, moved []MovedItem) []RedirectEntry {
-	now := time.Now().UTC()
-	accountID := ""
-	if op.user != nil {
-		accountID = op.user.ID
-	}
-	entries := make([]RedirectEntry, 0, len(moved))
-	for _, m := range moved {
-		e := RedirectEntry{Time: now, Type: m.Type, OldPath: m.OldPath, NewPath: m.NewPath, AccountID: accountID}
-		if m.Type == wiki.TypeDocument {
-			// the state has already moved with the file
-			if meta := s.store.Meta(m.NewPath); meta != nil {
-				e.UUID, e.Epoch = meta.UUID, meta.Epoch
-			}
-		}
-		entries = append(entries, e)
-	}
-	return entries
 }

@@ -7,6 +7,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/itemids"
 )
 
 func ptr(s string) *string { return &s }
@@ -55,7 +57,12 @@ func TestTreeHasPageMeta(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "page.md"), []byte("# First\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	tm := &TreeManager{rootPath: dir}
+	registry, err := itemids.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = registry.Close() })
+	tm := &TreeManager{rootPath: dir, registry: registry}
 	tm.CreateItemTree()
 	doc := func() *Document { return tm.Root().Documents[0] }
 	if doc().Title != "First" || doc().Meta.Tags == nil {

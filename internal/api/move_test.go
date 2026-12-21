@@ -54,11 +54,11 @@ func TestMoveSection(t *testing.T) {
 
 	// the preview changes nothing
 	preview, _ := e.move(collab.MoveRequest{Type: wiki.TypeSection, ID: guide.ID, Parent: handbuch.ID, DryRun: true}, http.StatusOK)
-	if !preview.DryRun || preview.Item != nil || preview.OldPath != "guide" || preview.NewPath != "Handbuch/guide" || preview.NewID != e.docID("Handbuch/guide") {
+	if !preview.DryRun || preview.Item != nil || preview.OldPath != "guide" || preview.NewPath != "Handbuch/guide" || preview.NewID != guide.ID || preview.OldID != guide.ID {
 		t.Errorf("preview: %+v", preview)
 	}
 	if len(preview.Moved) != 3 || preview.Moved[0].OldPath != "guide" || preview.Moved[1].NewPath != "Handbuch/guide/image.png" ||
-		preview.Moved[2].OldID != oldSetupID || preview.Moved[2].NewID != e.docID("Handbuch/guide/setup.md") {
+		preview.Moved[2].OldID != oldSetupID || preview.Moved[2].NewID != oldSetupID {
 		t.Errorf("moved: %+v", preview.Moved)
 	}
 	if len(preview.Documents) != 2 {
@@ -98,7 +98,7 @@ func TestMoveSection(t *testing.T) {
 	if cfg, _ := os.ReadFile(filepath.Join(e.project, "mkdocs.yml")); !strings.Contains(string(cfg), "    - Einrichtung: Handbuch/guide/setup.md\n") {
 		t.Errorf("mkdocs.yml: %s", cfg)
 	}
-	if e.tm.GetDocument(e.docID("Handbuch/guide/setup.md")) == nil || e.tm.GetSection(guide.ID) != nil {
+	if e.tm.GetDocument(e.docID("Handbuch/guide/setup.md")) == nil || e.tm.GetSection(guide.ID).RelPath != "Handbuch/guide" {
 		t.Error("tree not updated")
 	}
 	// the index sees the new links: nothing is broken that was not broken before
@@ -108,86 +108,31 @@ func TestMoveSection(t *testing.T) {
 		t.Errorf("broken after the move: %+v", broken.Broken)
 	}
 
-	// old ids redirect
-	rec = e.do(http.MethodGet, "/document/"+oldSetupID+"/", nil, "")
-	expectStatus(t, rec, http.StatusNotFound)
-	notFound := decode[ErrorResult](t, rec)
-	if moved, _ := notFound.Details["movedTo"].(map[string]any); moved["path"] != "Handbuch/guide/setup.md" {
-		t.Errorf("404 details: %+v", notFound.Details)
+	// ids stay: the document is found under the id it had, at its new path
+	if e.docID("Handbuch/guide/setup.md") != oldSetupID || result.NewID != guide.ID || e.docID("Handbuch/guide") != guide.ID {
+		t.Error("the move changed ids")
 	}
-	var movedResp MovedResponse
-	e.getJSON("/moved/"+oldSetupID+"/", &movedResp)
-	if movedResp.OldID != oldSetupID || movedResp.Type != wiki.TypeDocument || movedResp.Item.ID != e.docID("Handbuch/guide/setup.md") || movedResp.MovedAt.IsZero() {
-		t.Errorf("moved: %+v", movedResp)
+	var doc wiki.Document
+	e.getJSON("/document/"+oldSetupID+"/", &doc)
+	if doc.RelPath != "Handbuch/guide/setup.md" {
+		t.Errorf("document after the move: %+v", doc)
 	}
-	expectStatus(t, e.do(http.MethodGet, "/moved/"+e.docID("index.md")+"/", nil, ""), http.StatusNotFound)
-	expectStatus(t, e.do(http.MethodGet, "/moved/unknown/", nil, ""), http.StatusNotFound)
+	expectStatus(t, e.do(http.MethodGet, "/moved/"+oldSetupID+"/", nil, ""), http.StatusNotFound)
 
-	// a second move of the section: the old id follows the chain
-	e.move(collab.MoveRequest{Type: wiki.TypeSection, ID: result.NewID, Parent: wiki.RootSectionID, Name: "Anleitung"}, http.StatusOK)
-	e.getJSON("/moved/"+oldSetupID+"/", &movedResp)
-	if movedResp.Item.Path != "Anleitung/setup.md" {
-		t.Errorf("after the second move: %+v", movedResp.Item)
+	// a second move of the section: still the same ids
+	e.move(collab.MoveRequest{Type: wiki.TypeSection, ID: guide.ID, Parent: wiki.RootSectionID, Name: "Anleitung"}, http.StatusOK)
+	if e.docID("Anleitung/setup.md") != oldSetupID {
+		t.Error("the second move changed the id")
 	}
 	if got := e.read("Anleitung/setup.md"); !strings.Contains(got, "[Startseite](../index.md)") {
 		t.Errorf("setup.md after the second move: %s", got)
 	}
-}
-
-func TestMovedList(t *testing.T) {
-	e := newRestTestEnv(t, withReferenceWiki(t), withTestUsers(t))
-	guide := wikitest.FindSection(e.tm.Root(), "guide")
-	oldSetupID := e.docID("guide/setup.md")
-	indexID := e.docID("index.md")
-
-	e.user, e.pass = "anna", "pw-anna"
-	e.move(collab.MoveRequest{Type: wiki.TypeSection, ID: guide.ID, Parent: wiki.RootSectionID, Name: "Anleitung"}, http.StatusOK)
-	newSetupID := e.docID("Anleitung/setup.md")
-
-	// readers may look up too; current, unknown and repeated ids are left out or answered once
-	e.user, e.pass = "kid", "pw-kid"
-	var list MovedListResponse
-	e.getJSON("/moved/?id="+oldSetupID+"&id="+indexID+"&id=unknown&id="+guide.ID+"&id="+oldSetupID, &list)
-	if len(list.Moved) != 2 {
-		t.Fatalf("moved: %+v", list.Moved)
+	// an unknown id is a plain 404
+	rec = e.do(http.MethodGet, "/document/unknown/", nil, "")
+	expectStatus(t, rec, http.StatusNotFound)
+	if notFound := decode[ErrorResult](t, rec); notFound.Details["movedTo"] != nil {
+		t.Errorf("404 details: %+v", notFound.Details)
 	}
-	document, section := list.Moved[0], list.Moved[1]
-	if document.OldID != oldSetupID || document.Type != wiki.TypeDocument || document.Item.ID != newSetupID || document.MovedAt.IsZero() {
-		t.Errorf("document: %+v", document)
-	}
-	if section.OldID != guide.ID || section.Type != wiki.TypeSection {
-		t.Errorf("section: %+v", section)
-	}
-
-	// the same answer as the lookup of one id
-	var single MovedResponse
-	e.getJSON("/moved/"+oldSetupID+"/", &single)
-	if single.Item.ID != document.Item.ID || !single.MovedAt.Equal(document.MovedAt) {
-		t.Errorf("single: %+v, list: %+v", single, document)
-	}
-
-	// nothing moved, or no ids: an empty list, not null
-	for _, path := range []string{"/moved/?id=" + indexID, "/moved/"} {
-		rec := e.do(http.MethodGet, path, nil, "")
-		expectStatus(t, rec, http.StatusOK)
-		if !strings.Contains(rec.Body.String(), `"moved": []`) {
-			t.Errorf("%s: %s", path, rec.Body.String())
-		}
-	}
-
-	// the limit
-	full := "/moved/?id=x" + strings.Repeat("&id=x", maxMovedLookupIDs-1)
-	expectStatus(t, e.do(http.MethodGet, full, nil, ""), http.StatusOK)
-	rec := e.do(http.MethodGet, full+"&id=x", nil, "")
-	expectStatus(t, rec, http.StatusBadRequest)
-	tooMany := decode[ErrorResult](t, rec)
-	if tooMany.Code != CodeBadRequest || tooMany.Details["reason"] != "too-many-ids" || tooMany.Details["maxIds"] != float64(maxMovedLookupIDs) {
-		t.Errorf("too many: %+v", tooMany)
-	}
-
-	// not without an account
-	e.user, e.pass = "", ""
-	expectStatus(t, e.do(http.MethodGet, "/moved/?id="+oldSetupID, nil, ""), http.StatusUnauthorized)
 }
 
 func TestMoveValidation(t *testing.T) {
@@ -215,7 +160,7 @@ func TestMoveValidation(t *testing.T) {
 		{"invalid name", collab.MoveRequest{Type: wiki.TypeDocument, ID: e.docID("index.md"), Name: "../x"}, http.StatusBadRequest, collab.MoveReasonInvalidName},
 		{"hidden name", collab.MoveRequest{Type: wiki.TypeResource, ID: logo.ID, Name: ".logo.png"}, http.StatusBadRequest, collab.MoveReasonInvalidName},
 		{"blacklisted", collab.MoveRequest{Type: wiki.TypeSection, ID: sub.ID, Parent: wiki.RootSectionID, Name: "blacklisted"}, http.StatusBadRequest, collab.MoveReasonBlacklisted},
-		{"extra_css", collab.MoveRequest{Type: wiki.TypeResource, ID: logo.ID, Parent: e.tm.GenerateID(filepath.Join(e.tm.RootPath(), "stylesheets")), Name: "extra.css"}, http.StatusBadRequest, collab.MoveReasonBlacklisted},
+		{"extra_css", collab.MoveRequest{Type: wiki.TypeResource, ID: logo.ID, Parent: e.tm.SectionAt("stylesheets").ID, Name: "extra.css"}, http.StatusBadRequest, collab.MoveReasonBlacklisted},
 		{"invalid type", collab.MoveRequest{Type: "folder", ID: guide.ID}, http.StatusBadRequest, collab.MoveReasonInvalidType},
 		{"exists", collab.MoveRequest{Type: wiki.TypeDocument, ID: e.docID("rezepte/index.md"), Parent: wiki.RootSectionID}, http.StatusConflict, collab.MoveReasonExists},
 		{"unknown item", collab.MoveRequest{Type: wiki.TypeDocument, ID: "nope", Parent: wiki.RootSectionID}, http.StatusNotFound, ""},

@@ -15,7 +15,6 @@ import (
 	"time"
 
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/collab"
-	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/configuration"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/references"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki/wikitest"
@@ -82,7 +81,7 @@ func (f *fakeCollab) StateByUUID(uuid string) (string, string, bool) {
 	p, ok := f.pages[uuid]
 	return p, "", ok
 }
-func (f *fakeCollab) AdoptLocked(*collab.ClientDocument, string, string, string) (string, error) {
+func (f *fakeCollab) AdoptLocked(*collab.ClientDocument, string, string, string, string) (string, error) {
 	return "", errors.New("the fake adopts no pages")
 }
 func (f *fakeCollab) RecoverAdoptionLocked(string, string) (*collab.Adoption, bool, error) {
@@ -109,8 +108,7 @@ type testEnv struct {
 func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 	project := wikitest.New(t)
-	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs)
-	tm.CreateItemTree()
+	tm := wikitest.NewTreeManager(t)
 	e := &testEnv{t: t, project: project, stateDir: filepath.Join(project, ".state"),
 		tm: tm, sync: &fakeCollab{actors: map[string]string{}},
 		clock: time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)}
@@ -685,8 +683,7 @@ func TestMigrationFromV3(t *testing.T) {
 	if err = db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs)
-	tm.CreateItemTree()
+	tm := wikitest.NewTreeManager(t)
 	m, err := open(stateDir, tm, &fakeCollab{actors: map[string]string{}}, Config{PendingDays: 30}, time.Now)
 	if err != nil {
 		t.Fatal(err)

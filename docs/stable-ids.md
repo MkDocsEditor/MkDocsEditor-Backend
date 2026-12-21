@@ -1,6 +1,6 @@
 # Stable ids (design draft)
 
-Status: design draft, nothing implemented. Written by the backend design session, with a survey
+Status: B0 and B1 implemented (section 14 lists where the code differs from this design). Written by the backend design session, with a survey
 of the Android and web clients (`origin/master`, December 2026), an independent review, and
 Markus's answers to the open questions. Companion designs:
 [offline-resources.md](offline-resources.md) (reservations), [references.md](references.md)
@@ -782,3 +782,21 @@ and cached text; a move answer with `newId == oldId` changes nothing; registrati
 `documents[]` without `epoch`. With offline pages against stable ids: a page keeps its id through
 registration, also at `-2`; a merged folder and a same-sha256 file map `reservationId` to the
 answer's id; a page answered `page-deleted` is re-keyed locally and registers again.
+
+### Where the implementation differs
+
+- `pending_ops` has three more columns: `origin` (of a create), `applied` (a build or the caller
+  recorded the effect already, so the start knows to revert it when the effect is not on disk)
+  and an autoincrement `op_id`. `path_history` has `op_id`, so a cancelled move deletes exactly
+  its rows.
+- A move op stores no reservation and page lists. The first build after the start recomputes them
+  from the op's paths and lines up the reservations and rename records the same way a live move
+  does.
+- `fingerprint` and `content_hash` stay empty until B3, which is the only phase that reads them.
+- A document whose missing row becomes a tombstone keeps its Automerge state in the active
+  directory until the next access; archiving unloaded states comes with B3.
+- `MovedFrom` of a path tries older history rows when the item of the newest row is gone.
+- An active state whose sidecar has no `itemId` (written by a backend before the registry)
+  counts as a match and gets the id written into it.
+- The seed writes `items.migrated` only after every sidecar has its `itemId`, so a crash during
+  the seed seeds again at the next start.

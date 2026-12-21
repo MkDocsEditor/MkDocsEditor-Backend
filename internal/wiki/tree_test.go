@@ -11,12 +11,12 @@ import (
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/configuration"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki/wikitest"
+	"github.com/google/uuid"
 )
 
 func TestTreeStructure(t *testing.T) {
 	project := wikitest.New(t)
-	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs)
-	tm.CreateItemTree()
+	tm := wikitest.NewTreeManager(t)
 	root := tm.Root()
 
 	if root.ID != wiki.RootSectionID || root.Type != wiki.TypeSection {
@@ -48,8 +48,8 @@ func TestTreeStructure(t *testing.T) {
 	if setup.Path != wantPath {
 		t.Errorf("path = %s, want %s", setup.Path, wantPath)
 	}
-	if setup.ID != tm.GenerateID(wantPath) {
-		t.Error("document id is not derived from its path")
+	if err := uuid.Validate(setup.ID); err != nil || setup.ID != strings.ToLower(setup.ID) {
+		t.Errorf("document id %q is no UUID: %v", setup.ID, err)
 	}
 	if tm.GetDocument(setup.ID) != setup {
 		t.Error("GetDocument did not find the document")
@@ -89,8 +89,7 @@ func TestValidateName(t *testing.T) {
 func TestCreateDelete(t *testing.T) {
 	project := wikitest.New(t)
 	docs := filepath.Join(project, "docs")
-	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs)
-	tm.CreateItemTree()
+	tm := wikitest.NewTreeManager(t)
 
 	section, err := tm.CreateSection(wiki.RootSectionID, "new")
 	if err != nil || section == nil {
@@ -145,7 +144,7 @@ func TestCreateDelete(t *testing.T) {
 
 func TestTreeLookups(t *testing.T) {
 	wikitest.New(t)
-	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs)
+	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs, wikitest.Registry(t))
 	if tm.Root() != nil || tm.GetSection(wiki.RootSectionID) != nil || tm.SectionAt("") != nil {
 		t.Fatal("the tree manager has a tree before the first build")
 	}
@@ -188,8 +187,7 @@ func TestTreeLookups(t *testing.T) {
 
 func TestTreeChangeListener(t *testing.T) {
 	wikitest.New(t)
-	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs)
-	tm.CreateItemTree()
+	tm := wikitest.NewTreeManager(t)
 	var calls int
 	tm.AddTreeChangeListener(func(oldTree, newTree *wiki.Section) {
 		calls++
@@ -208,8 +206,7 @@ func TestTreeChangeListener(t *testing.T) {
 // Readers and writers run concurrently; run with -race.
 func TestTreeConcurrentAccess(t *testing.T) {
 	wikitest.New(t)
-	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs)
-	tm.CreateItemTree()
+	tm := wikitest.NewTreeManager(t)
 	var wg sync.WaitGroup
 	for i := range 4 {
 		wg.Add(2)
@@ -246,8 +243,7 @@ func TestExtraCSSIsIgnoredWithAPlainTheme(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(project, "mkdocs.yml"), []byte(config), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs)
-	tm.CreateItemTree()
+	tm := wikitest.NewTreeManager(t)
 	if r := wikitest.FindResource(tm.Root(), "extra.css"); r != nil {
 		t.Fatalf("extra.css is in the tree: %+v", r)
 	}
@@ -257,8 +253,7 @@ func TestExtraCSSIsIgnoredWithAPlainTheme(t *testing.T) {
 // where YAML needs it, and an index takes the title MkDocs shows for it
 func TestCreateDocumentFrontMatter(t *testing.T) {
 	wikitest.New(t)
-	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs)
-	tm.CreateItemTree()
+	tm := wikitest.NewTreeManager(t)
 	section, err := tm.CreateSection(wiki.RootSectionID, "guide-to_x")
 	if err != nil {
 		t.Fatal(err)
@@ -291,8 +286,7 @@ func TestCreateDocumentFrontMatter(t *testing.T) {
 // folder that a reserved file needs may be created
 func TestCreateRefusesReservedPaths(t *testing.T) {
 	wikitest.New(t)
-	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs)
-	tm.CreateItemTree()
+	tm := wikitest.NewTreeManager(t)
 	reserved := map[string]bool{"guide/pic.png": true, "guide/sub": true, "guide/page.md": true}
 	// guide/needed is the folder of a reserved file
 	above := map[string]bool{"guide/needed": true}
@@ -301,7 +295,7 @@ func TestCreateRefusesReservedPaths(t *testing.T) {
 		asked = append(asked, rel)
 		return reserved[rel] || !folder && above[rel]
 	})
-	guide := tm.GenerateID(filepath.Join(tm.RootPath(), "guide"))
+	guide := tm.SectionAt("guide").ID
 	if _, err := tm.CreateResource(guide, "pic.png", strings.NewReader("x")); !errors.Is(err, wiki.ErrAlreadyExists) {
 		t.Errorf("CreateResource: %v", err)
 	}
