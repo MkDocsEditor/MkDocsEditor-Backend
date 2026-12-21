@@ -1,7 +1,7 @@
 # Offline files and pages (design draft)
 
-Status: agreed design. Implemented: B1 (file reservations in the backend) and B2 (rename records
-and the link rewrite worker), section 23; the exact API is in `openapi-description.yaml`. Written by the backend session together with the
+Status: agreed design. Implemented: B1 (file reservations in the backend), B2 (rename records
+and the link rewrite worker) and B3 (pages and folders created offline), section 23; the exact API is in `openapi-description.yaml`. Written by the backend session together with the
 Android and web sessions. Companion design: [pdf.md](pdf.md).
 
 MkDocsEditor must be usable offline: that is why documents are Automerge documents. Text already
@@ -189,8 +189,10 @@ read. A test checks that an unauthenticated `GET /reservations/` answers `401`.
 ### Register: `POST /reservations/`
 
 Up to 100 items per call. Clients send everything in state `staged` in one call: folders first,
-then pages, then files. The server processes them in that order, so a file can name a page of
-the same call by its uuid, and a page or file can lie in a folder of the same call (section 6).
+then pages, then files. The server places them in that order whatever the order of the items,
+so a file can name a page of the same call by its uuid, and a page or file can lie in a folder of
+the same call (section 6). The body is at most 16 MiB: a client sends pages whose states make a
+call larger in calls of their own, with the files that name them.
 A file whose `documents` name only pages that were rejected in the same call is rejected with
 `page-rejected`; it stays staged and registers again with the page.
 
@@ -330,6 +332,8 @@ The uploader (or an admin) gives up a file: the reservation and the received byt
   cancelled or expire, so names cannot be squatted with tiny or failing registrations, but they
   hold no bytes: a rejected 2 GiB video does not block the account's next photo.
 - A page's `documentState` is at most 4 MiB.
+- Pages and folders are created at registration and hold nothing: they never count towards the
+  limits, rejected ones neither.
 
 ### Existing routes
 
@@ -439,7 +443,19 @@ Creating a page goes local-first on both clients, online too ("New page…" no l
 
 A repeated registration with the same `reservationId` answers as in section 5 (current path and
 id, the heads adopted first). A uuid that exists otherwise is `rejected` with `uuid-exists`
-(section 5).
+(section 5). A `reservationId` registered for another type of item is `rejected` with
+`changed`. If the server cannot store the page (a disk error), it answers `rejected` with
+`internal`, stores nothing (a state it saved is removed again) and the client registers again.
+Known limit: a crash between saving the state and storing the registration leaves a page
+whose repeated registration answers `uuid-exists`; the page is in the wiki then.
+
+**Implementation.** Steps 5 and the outgoing link rewrite below are one server change after the
+adopted heads (`collab.FinishAdoption`): every link is read from the requested path; a link to
+an item that is there points to it from the final path, a link to an old path of a moved item
+points to where the item is now (the late fix, from the requested path), and links to reserved
+paths and to the requested paths of the page's rename records stay. Broken links stay as
+written. The checks of step 2 need two functions of the C library that automerge-go did not
+expose; `third_party/automerge-go` has wrappers for them (its README).
 
 **After the answer** (a rule for both clients, because a wrong epoch would make the client rebase
 the text and lose the adopted history):
@@ -706,6 +722,7 @@ panel (web) until dismissed, and a badge points to them.
 | `foreign-reservation` | the `reservationId` belongs to another account (not stored) | with a new `reservationId` |
 | `changed` | other bytes for a reservation that has received bytes or is done (not stored) | after cancelling it, or with a new `reservationId` |
 | `uuid-exists` | a page whose `reservationId` is the uuid of an existing or deleted state (section 5) | with a new `reservationId` |
+| `internal` | the server could not store the item (not stored) | automatically |
 
 **The server never removes link text.** The uploader's client marks the item and shows the reason
 on the image and in its uploads list, with actions: **Try again**, **Use a smaller version**
@@ -1067,7 +1084,7 @@ A3 and W2, B4 before A1, A4 and W3, B5 last.
   a page in a moved folder (its own links rewritten), `invalid-document` (missing dependencies,
   conflicting `content` puts, too long a text, too many changes), `foreign-actor`; a
   `reservationId` that is not a canonical UUID (`../../x`) answers `400`; a uuid that exists
-  among active or deleted states answers `409`; a repeated registration after the page moved
+  among active or deleted states is rejected with `uuid-exists`; a repeated registration after the page moved
   answers its current path; a concurrent open of the path during adoption sees the adopted state
   (no new epoch, no `:disk` change); an adopted page's link to the old path of a moved item is
   repaired at adoption;

@@ -62,10 +62,35 @@ extension (`Key: value` lines without `---`) is not read.
    first letter. `index.md` and `README.md` take the name of their folder, and the index of
    the docs folder is `Home`.
 
-A new document (`POST /document/`, MCP `create_document`) starts with front matter that has the
-`title`, the name as it was typed, so people can change it later. The file name stays the
-fallback when the property is removed. An index document (`index`, `README`) gets the title of
-rule 3, since its name says nothing.
+### New pages
+
+A new page starts with front matter that has the `title`, so people can change it later: on
+the server (`POST /document/`, MCP `create_document`) and in the clients, which create pages
+offline (Android, web; [offline-resources.md](offline-resources.md) section 7). All three write
+exactly the same text, pinned by the fixture `internal/wiki/testdata/page-template.json` (the
+path of a page and the text it starts with), which the clients copy into their tests. For a
+page at `path`:
+
+1. The **title** is the name as it was typed: the file name without `.md`. An index page
+   (`index.md`, `README.md`, in any case) gets the title of rule 3 above, since its name says
+   nothing. The capital first letter of rule 3 is the simple uppercase mapping of the first
+   code point (Go `unicode.ToUpper`, Kotlin `Char.uppercaseChar()`; in JavaScript the first
+   code point's `toUpperCase()` if that is one code point, else the code point unchanged), so
+   `ß` stays `ß`. The file name stays the fallback when the property is removed.
+2. The title is written **plain** when it matches `^\p{L}[\p{L}\p{N} _.,()'!?&+/-]*$` (a letter
+   first, then letters, digits, spaces and these marks), does not end with a space, and is
+   none of `y`, `yes`, `n`, `no`, `true`, `false`, `on`, `off`, `null` in any case (YAML 1.1,
+   which MkDocs reads through PyYAML, takes those as booleans or null). Otherwise it is written
+   in **single quotes**, with every `'` doubled.
+3. The text is `---\ntitle: <title>\n---\n\n`: the front matter and an empty line, nothing
+   else.
+
+| Path | Text |
+|---|---|
+| `garten/Über uns.md` | `---\ntitle: Über uns\n---\n\n` |
+| `Rezept: Käse # 1.md` | `---\ntitle: 'Rezept: Käse # 1'\n---\n\n` |
+| `Yes.md` | `---\ntitle: 'Yes'\n---\n\n` |
+| `guide-to_x/index.md` | `---\ntitle: Guide to x\n---\n\n` |
 
 Pins and feed entries have the `title` of their document too
 ([dashboard.md](dashboard.md)). A feed entry has `null` when no document exists at its path.

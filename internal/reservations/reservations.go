@@ -59,6 +59,15 @@ const (
 	ReasonParentIsFile = "parent-is-file"
 	ReasonForeignActor = "foreign-actor"
 	ReasonHashMismatch = "hash-mismatch"
+	// ReasonInvalidDocument is a page state that fails the checks of section 7
+	ReasonInvalidDocument = "invalid-document"
+	// ReasonPageRejected is a file whose pages were all rejected in the same call
+	ReasonPageRejected = "page-rejected"
+	// ReasonUUIDExists is a page whose reservation id is the uuid of a state the server has
+	ReasonUUIDExists = "uuid-exists"
+	// ReasonInternal is an item the server could not store; it is not stored, the client
+	// registers it again
+	ReasonInternal = "internal"
 	// ReasonForeignReservation and ReasonChanged reject an item without changing the stored
 	// reservation: its id belongs to another account, or it has bytes of another file
 	ReasonForeignReservation = "foreign-reservation"
@@ -160,6 +169,23 @@ type Collab interface {
 	ReservationsChanged()
 	// ScheduleRenames asks the rename worker to apply the rename records of a page
 	ScheduleRenames(pageUUID string)
+
+	// LockSync takes the lock of the sync server, which page registrations hold around fsLock,
+	// and returns the function that releases it
+	LockSync() func()
+	// UUIDExists reports whether a document state with the uuid exists, active or deleted
+	UUIDExists(uuid string) bool
+	// StateByUUID returns the current path and the epoch of the active state with the uuid
+	StateByUUID(uuid string) (string, string, bool)
+	// PageBusyLocked reports whether a document is loaded at the path. Caller holds the lock
+	// of the sync server.
+	PageBusyLocked(relPath string) bool
+	// AdoptLocked makes a client document the state of a new page at relPath and writes the
+	// file; it returns the new epoch. Caller holds the lock of the sync server and fsLock.
+	AdoptLocked(cd *collab.ClientDocument, uuid string, relPath string) (string, error)
+	// FinishAdoption rewrites the links of an adopted page that landed in another folder and
+	// runs the late fix on it. It takes the lock of the sync server.
+	FinishAdoption(uuid string, requestedPath string)
 }
 
 // DocumentLink names a page that links to a registered file: by the uuid of its state, or by
@@ -175,6 +201,8 @@ type DocumentLink struct {
 	// state, set by the server
 	CurrentPath string `json:"currentPath,omitempty"`
 	PageUUID    string `json:"pageUuid,omitempty"`
+	// inCall is true for a page registered in the same call, found after the pages are placed
+	inCall bool
 }
 
 // Reservation is a registered item
@@ -196,6 +224,9 @@ type Reservation struct {
 	Device    string
 	Documents []DocumentLink
 	Renamed   bool
+	// Epoch and Heads are those of a page at its adoption
+	Epoch     string
+	Heads     []string
 	CreatedAt time.Time
 	UpdatedAt time.Time
 }
@@ -205,15 +236,17 @@ func (r *Reservation) pending() bool {
 	return r.State == StateRegistered || r.State == StateReceiving
 }
 
-// counts reports whether the reservation counts towards the limits of its account: pending ones
-// by number and size, rejected ones only by number
+// counts reports whether the reservation counts towards the limits of its account: pending files
+// by number and size, rejected ones only by number. Pages and folders are created at once and
+// hold nothing.
 func (r *Reservation) counts() bool {
-	return r.pending() || r.State == StateRejected && r.Reason != ReasonQuota
+	return r.Type == wiki.TypeResource && (r.pending() || r.State == StateRejected && r.Reason != ReasonQuota)
 }
 
 func (r *Reservation) clone() *Reservation {
 	c := *r
 	c.Documents = append([]DocumentLink(nil), r.Documents...)
+	c.Heads = append([]string(nil), r.Heads...)
 	return &c
 }
 
@@ -317,6 +350,11 @@ CREATE TABLE rename_records (
 	PRIMARY KEY (page_uuid, reservation_id, actor_id)
 );
 `,
+	// 3: the epoch and heads of adopted pages
+	`
+ALTER TABLE reservations ADD COLUMN epoch TEXT NOT NULL DEFAULT '';
+ALTER TABLE reservations ADD COLUMN heads TEXT NOT NULL DEFAULT '[]';
+`,
 }
 
 // Open opens (and creates) the reservations of the state directory and cleans up what a crash
@@ -407,22 +445,25 @@ func migrate(db *sql.DB) error {
 // load reads the table into memory
 func (m *Manager) load() error {
 	rows, err := m.db.Query(`SELECT reservation_id, account_id, type, requested_path, path, state, reason, message,
-		sha256, size, mime_type, received, device, documents, renamed, created_at, updated_at FROM reservations`)
+		sha256, size, mime_type, received, device, documents, renamed, epoch, heads, created_at, updated_at FROM reservations`)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		r := &Reservation{}
-		var documents string
+		var documents, heads string
 		var renamed int
 		var created, updated int64
 		if err = rows.Scan(&r.ReservationID, &r.AccountID, &r.Type, &r.RequestedPath, &r.Path, &r.State, &r.Reason, &r.Message,
-			&r.SHA256, &r.Size, &r.MimeType, &r.Received, &r.Device, &documents, &renamed, &created, &updated); err != nil {
+			&r.SHA256, &r.Size, &r.MimeType, &r.Received, &r.Device, &documents, &renamed, &r.Epoch, &heads, &created, &updated); err != nil {
 			return err
 		}
 		if err = json.Unmarshal([]byte(documents), &r.Documents); err != nil {
 			log.Printf("Reservation %s: the pages it names cannot be read: %v", r.ReservationID, err)
+		}
+		if err = json.Unmarshal([]byte(heads), &r.Heads); err != nil {
+			log.Printf("Reservation %s: the heads of its page cannot be read: %v", r.ReservationID, err)
 		}
 		r.Renamed = renamed != 0
 		r.CreatedAt, r.UpdatedAt = time.UnixMilli(created).UTC(), time.UnixMilli(updated).UTC()
@@ -443,15 +484,22 @@ func (m *Manager) saveLocked(r *Reservation) error {
 	if r.Documents == nil {
 		documents = []byte("[]")
 	}
+	heads, err := json.Marshal(r.Heads)
+	if err != nil {
+		return err
+	}
+	if r.Heads == nil {
+		heads = []byte("[]")
+	}
 	renamed := 0
 	if r.Renamed {
 		renamed = 1
 	}
 	if _, err = m.db.Exec(`INSERT OR REPLACE INTO reservations (reservation_id, account_id, type, requested_path, path, state,
-		reason, message, sha256, size, mime_type, received, device, documents, renamed, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		reason, message, sha256, size, mime_type, received, device, documents, renamed, epoch, heads, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		r.ReservationID, r.AccountID, r.Type, r.RequestedPath, r.Path, r.State, r.Reason, r.Message, r.SHA256, r.Size,
-		r.MimeType, r.Received, r.Device, string(documents), renamed, r.CreatedAt.UnixMilli(), r.UpdatedAt.UnixMilli()); err != nil {
+		r.MimeType, r.Received, r.Device, string(documents), renamed, r.Epoch, string(heads), r.CreatedAt.UnixMilli(), r.UpdatedAt.UnixMilli()); err != nil {
 		return err
 	}
 	if old := m.items[r.ReservationID]; old != nil && old.pending() && m.reserved[old.Path] == r.ReservationID {

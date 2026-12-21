@@ -71,6 +71,15 @@ func (f *fakeCollab) ResolveRedirect(string, string) (*references.ItemRef, colla
 	return nil, collab.RedirectEntry{}, false
 }
 
+func (f *fakeCollab) LockSync() func()                          { return func() {} }
+func (f *fakeCollab) UUIDExists(string) bool                    { return false }
+func (f *fakeCollab) StateByUUID(string) (string, string, bool) { return "", "", false }
+func (f *fakeCollab) PageBusyLocked(string) bool                { return false }
+func (f *fakeCollab) AdoptLocked(*collab.ClientDocument, string, string) (string, error) {
+	return "", errors.New("the fake adopts no pages")
+}
+func (f *fakeCollab) FinishAdoption(string, string) {}
+
 func (f *fakeCollab) ReservationsChanged() {
 	f.mu.Lock()
 	defer f.mu.Unlock()

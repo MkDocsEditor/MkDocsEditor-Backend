@@ -295,7 +295,7 @@ func (m *Manager) completionPath(r *Reservation) (target string, done bool, crea
 	// a file appeared outside the server (an edit on disk, git pull): the next free name,
 	// counted on from the name of the registration (beet-2.png becomes beet-3.png)
 	name, first := nextNameOf(path.Base(r.RequestedPath), path.Base(r.Path))
-	decision, rej := m.decidePath(path.Join(path.Dir(r.Path), name), "", 0, r.ReservationID, first)
+	decision, rej := m.decidePath(path.Join(path.Dir(r.Path), name), "", 0, r.ReservationID, first, nil)
 	if rej != nil {
 		return "", false, false, rej
 	}

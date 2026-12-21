@@ -242,7 +242,7 @@ func TestCreateDocumentFrontMatter(t *testing.T) {
 		"Waschmaschine Anleitung": "title: Waschmaschine Anleitung",
 		"Rezept: Käse # 1":        `title: 'Rezept: Käse # 1'`,
 		"it's":                    `title: it's`,
-		"true":                    `title: "true"`,
+		"true":                    `title: 'true'`,
 		"index":                   "title: Guide to x",
 	} {
 		doc, err := tm.CreateDocument(section.ID, name)

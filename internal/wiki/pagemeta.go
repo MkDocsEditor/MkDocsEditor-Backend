@@ -9,6 +9,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"gopkg.in/yaml.v3"
 )
@@ -153,9 +155,42 @@ func titleFromPath(relPath string) string {
 	}
 	name = strings.NewReplacer("-", " ", "_", " ").Replace(name)
 	if strings.ToLower(name) == name && name != "" {
-		name = strings.ToUpper(name[:1]) + name[1:]
+		// the simple uppercase mapping of the first code point; ß stays ß
+		first, size := utf8.DecodeRuneInString(name)
+		name = string(unicode.ToUpper(first)) + name[size:]
 	}
 	return name
+}
+
+// NewPageText is the text of a new page at relPath: front matter with the title, so people can
+// change it later, see docs/page-meta.md "New pages". The title is the name as it was typed
+// (the file name without .md); the file name stays the fallback when the property is removed.
+// The index of a folder (index, README) takes the title MkDocs shows for it. Clients create
+// pages offline with the same text: the fixture testdata/page-template.json pins it for all.
+func NewPageText(relPath string) string {
+	name := strings.TrimSuffix(path.Base(relPath), MarkdownFileExtension)
+	title := name
+	if strings.EqualFold(name, "index") || strings.EqualFold(name, "README") {
+		title = titleFromPath(relPath)
+	}
+	return "---\ntitle: " + yamlTitle(title) + "\n---\n\n"
+}
+
+// plainTitle is a title that YAML 1.1 (PyYAML, which MkDocs uses) and YAML 1.2 read as the same
+// string without quotes: a letter first, then letters, digits, spaces and a few punctuation
+// marks, no space at the end
+var plainTitle = regexp.MustCompile(`^\p{L}[\p{L}\p{N} _.,()'!?&+/-]*$`)
+
+// yamlWords are the plain words that YAML 1.1 reads as booleans or null
+var yamlWords = map[string]bool{"y": true, "yes": true, "n": true, "no": true, "true": true, "false": true, "on": true, "off": true, "null": true}
+
+// yamlTitle writes a title as a YAML scalar: plain when that is safe (plainTitle and no word of
+// yamlWords, in any case), else in single quotes with ' doubled
+func yamlTitle(title string) string {
+	if plainTitle.MatchString(title) && !strings.HasSuffix(title, " ") && !yamlWords[strings.ToLower(title)] {
+		return title
+	}
+	return "'" + strings.ReplaceAll(title, "'", "''") + "'"
 }
 
 // PageTitle returns the effective page name: the front matter title, the first level-1

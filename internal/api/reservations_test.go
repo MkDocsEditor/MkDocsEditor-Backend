@@ -373,15 +373,16 @@ func TestReservationRejections(t *testing.T) {
 		t.Errorf("one page exists: %+v", res)
 	}
 
-	// a reservation id that is not a canonical UUID, a type that cannot be registered yet
+	// a reservation id that is not a canonical UUID
 	for _, id := range []string{"../../x", "0B6E0000-0000-4000-8000-000000000000", "0b6e00000000400080000000000000000"} {
 		if rec := e.registerRaw("alice", reservations.RegisterRequest{Items: []reservations.Item{fileItem(id, "y.png", small)}}); rec.Code != http.StatusBadRequest {
 			t.Errorf("reservationId %q: %d", id, rec.Code)
 		}
 	}
+	// a page without its state is rejected on its own
 	pageItem := reservations.Item{ReservationID: newReservationID(t), Type: wiki.TypeDocument, Path: "new.md"}
-	if rec := e.registerRaw("alice", reservations.RegisterRequest{Items: []reservations.Item{pageItem}}); rec.Code != http.StatusBadRequest {
-		t.Errorf("page: %d", rec.Code)
+	if res := e.register("alice", pageItem)[0]; res.State != reservations.StateRejected || res.Reason != reservations.ReasonInvalidDocument {
+		t.Errorf("page without a state: %+v", res)
 	}
 	// sizes that no file has
 	for _, size := range []int64{0, -1, reservations.MaxDeclaredSize + 1} {

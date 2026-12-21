@@ -1100,6 +1100,7 @@ func (c *wsConn) attachLocked(session *docSession) error {
 		Type:          MsgInitialContent,
 		DocumentID:    session.docID,
 		Epoch:         session.meta.Epoch,
+		UUID:          session.meta.UUID,
 		DocumentState: encodeBase64(session.doc.Save()),
 		Content:       text,
 		ReadOnly:      readOnly,

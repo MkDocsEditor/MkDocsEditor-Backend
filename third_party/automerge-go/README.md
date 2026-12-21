@@ -2,8 +2,8 @@
 
 A copy of [automerge-go](https://github.com/automerge/automerge-go) at
 `v0.0.0-20241030180337-6fb4f2d08244` (Automerge core automerge-rs 0.5.0), used through a
-`replace` in the backend's `go.mod`. The Go and C sources are unchanged, tests and tools are
-left out.
+`replace` in the backend's `go.mod`. Tests and tools are left out. The C sources are unchanged;
+the Go sources have two additions (below).
 
 ## The patch
 
@@ -17,6 +17,17 @@ copy of the code in LLVM's intermediate format that only link-time optimization 
 backend does not link with LTO, so the linker never used it: the backend binary is
 byte-identical with the original and the stripped libraries (checked for linux/amd64, both
 the dynamic build and the static build of the Docker image).
+
+## Additions to the Go sources
+
+Two wrappers of functions the C library has and automerge-go does not expose, for the checks of
+pages that clients create offline (docs/offline-resources.md section 7):
+
+- `Doc.MissingDeps` (`AMgetMissingDeps`): the changes a document lacks. `Load` accepts a state
+  whose changes depend on changes it does not have and silently holds those changes back.
+- `Map.GetAll` (`AMmapGetAll`): all values of a key, so conflicting puts can be seen.
+
+Keep them when updating.
 
 ## Why not upstream
 

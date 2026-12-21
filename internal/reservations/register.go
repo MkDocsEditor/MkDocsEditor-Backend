@@ -2,6 +2,7 @@ package reservations
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -12,6 +13,7 @@ import (
 	"path"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strconv"
 	"strings"
 	"unicode"
@@ -63,8 +65,17 @@ type (
 		Renamed       bool           `json:"renamed"`
 		Received      *int64         `json:"received,omitempty"`
 		Resource      *wiki.Resource `json:"resource,omitempty"`
-		Reason        string         `json:"reason,omitempty"`
-		Message       string         `json:"message,omitempty"`
+		// Epoch and Heads are those of an adopted page: the client re-keys its copy with them
+		Epoch   string   `json:"epoch,omitempty"`
+		Heads   []string `json:"heads,omitempty"`
+		Reason  string   `json:"reason,omitempty"`
+		Message string   `json:"message,omitempty"`
+
+		// Type and RequestedPath are those of the item; Created is true when this call created
+		// the page or folder (for the commit and the feed)
+		Type          string `json:"-"`
+		RequestedPath string `json:"-"`
+		Created       bool   `json:"-"`
 	}
 
 	// rejection is why an item is rejected
@@ -78,6 +89,8 @@ type (
 	prepared struct {
 		documents []DocumentLink
 		rejected  *rejection
+		// client is the checked state of a page
+		client *collab.ClientDocument
 	}
 )
 
@@ -97,19 +110,58 @@ func (m *Manager) Register(accountID string, req *RegisterRequest) ([]*Result, e
 	}
 	device := cleanDevice(req.Device)
 
-	// the pages and actors, before the tree lock: finding a page by id takes the lock of the
-	// sync server, which comes before fsLock
+	// folders first, then pages, then files: a page or file may lie in a folder of the same
+	// call, and a file may name a page of the same call
+	order := make([]int, len(req.Items))
+	callPages := map[string]bool{}
+	for i := range req.Items {
+		order[i] = i
+		if req.Items[i].Type == wiki.TypeDocument {
+			callPages[req.Items[i].ReservationID] = true
+		}
+	}
+	sort.SliceStable(order, func(a, b int) bool {
+		return typeRank(req.Items[order[a]].Type) < typeRank(req.Items[order[b]].Type)
+	})
+
+	// the pages, their states and actors, before the locks: finding a page by id takes the lock
+	// of the sync server, which comes before fsLock
 	preps := make([]*prepared, len(req.Items))
 	for i := range req.Items {
-		preps[i] = m.prepare(accountID, &req.Items[i])
+		preps[i] = m.prepare(accountID, &req.Items[i], callPages)
 	}
 
+	// page registrations hold the lock of the sync server around fsLock, so no document can be
+	// opened at a path between the decision and the adoption (lock order s.mu, fsLock)
+	unlockSync := func() {}
+	if len(callPages) > 0 {
+		unlockSync = m.sync.LockSync()
+	}
 	results := make([]*Result, len(req.Items))
 	m.tm.LockFS()
 	treeChanged := false
-	for i := range req.Items {
+	pagesDone := false
+	for _, i := range order {
+		it := &req.Items[i]
+		if it.Type == wiki.TypeResource && !pagesDone {
+			pagesDone = true
+			if treeChanged {
+				// the adopted pages are in the tree before the files that name them
+				m.tm.CreateItemTree()
+				treeChanged = false
+			}
+			m.resolveCallPages(req.Items, results, preps)
+		}
 		var created bool
-		results[i], created = m.place(accountID, device, &req.Items[i], preps[i])
+		switch it.Type {
+		case wiki.TypeSection:
+			results[i], created = m.placeSection(accountID, device, it, preps[i])
+		case wiki.TypeDocument:
+			results[i], created = m.placePage(accountID, device, it, preps[i])
+		default:
+			results[i], created = m.place(accountID, device, it, preps[i])
+		}
+		results[i].Type, results[i].RequestedPath = it.Type, it.Path
 		treeChanged = treeChanged || created
 	}
 	if treeChanged {
@@ -117,11 +169,19 @@ func (m *Manager) Register(accountID string, req *RegisterRequest) ([]*Result, e
 	}
 	// the resources of items that were done with a file already there
 	for _, r := range results {
-		if r.State == StateDone && r.Resource == nil && r.ID != "" {
+		if r.Type == wiki.TypeResource && r.State == StateDone && r.Resource == nil && r.ID != "" {
 			r.Resource = m.tm.GetResource(r.ID)
 		}
 	}
 	m.tm.UnlockFS()
+	unlockSync()
+
+	// the pages' own links and the late fix, as server changes after the adopted heads
+	for i, r := range results {
+		if r.Type == wiki.TypeDocument && r.Created {
+			m.sync.FinishAdoption(req.Items[i].ReservationID, req.Items[i].Path)
+		}
+	}
 
 	for i, r := range results {
 		metrics.ReservationRegistrations.WithLabelValues(req.Items[i].Type, r.State).Inc()
@@ -148,9 +208,7 @@ func (m *Manager) validate(items []Item) error {
 		}
 		seen[it.ReservationID] = true
 		switch it.Type {
-		case wiki.TypeResource:
-		case wiki.TypeDocument, wiki.TypeSection:
-			return invalid("item %d: pages and folders cannot be registered yet", i)
+		case wiki.TypeResource, wiki.TypeDocument, wiki.TypeSection:
 		default:
 			return invalid("item %d: type must be resource, document or section", i)
 		}
@@ -164,14 +222,19 @@ func (m *Manager) validate(items []Item) error {
 		if it.Path == "" || len(it.Path) > 4096 {
 			return invalid("item %d: path is required", i)
 		}
-		if !sha256Pattern.MatchString(it.SHA256) {
-			return invalid("item %d: sha256 must be 64 lowercase hex digits", i)
+		if it.Type == wiki.TypeResource {
+			if !sha256Pattern.MatchString(it.SHA256) {
+				return invalid("item %d: sha256 must be 64 lowercase hex digits", i)
+			}
+			if it.Size <= 0 || it.Size > MaxDeclaredSize {
+				return invalid("item %d: size must be positive and at most %d", i, int64(MaxDeclaredSize))
+			}
+			if len(it.MimeType) > maxMimeTypeLength || strings.ContainsFunc(it.MimeType, unicode.IsControl) {
+				return invalid("item %d: invalid mimeType", i)
+			}
 		}
-		if it.Size <= 0 || it.Size > MaxDeclaredSize {
-			return invalid("item %d: size must be positive and at most %d", i, int64(MaxDeclaredSize))
-		}
-		if len(it.MimeType) > maxMimeTypeLength || strings.ContainsFunc(it.MimeType, unicode.IsControl) {
-			return invalid("item %d: invalid mimeType", i)
+		if it.Type == wiki.TypeSection && len(it.Documents) > 0 {
+			return invalid("item %d: a folder names no pages", i)
 		}
 		if len(it.Documents) > MaxDocuments {
 			return invalid("item %d: at most %d documents", i, MaxDocuments)
@@ -191,43 +254,88 @@ func (m *Manager) validate(items []Item) error {
 	return nil
 }
 
-// prepare finds the pages an item names and checks its actors. Unbound actors are bound to the
-// account now.
-func (m *Manager) prepare(accountID string, it *Item) *prepared {
-	p := &prepared{}
-	if it.Size > m.cfg.MaxUploadBytes {
-		p.rejected = reject(ReasonTooLarge, "the file is larger than %d bytes", m.cfg.MaxUploadBytes)
-		return p
+// typeRank is the order in which a registration places its items: folders, pages, files
+func typeRank(itemType string) int {
+	switch itemType {
+	case wiki.TypeSection:
+		return 0
+	case wiki.TypeDocument:
+		return 1
 	}
+	return 2
+}
+
+// prepare checks what can be checked before the locks: the path, a page's state, the actors
+// (unbound ones are bound to the account now) and the pages an item names. callPages are the
+// reservation ids of the pages of the same call.
+func (m *Manager) prepare(accountID string, it *Item, callPages map[string]bool) *prepared {
+	p := &prepared{}
 	if _, err := validatePath(it.Path); err != nil {
 		p.rejected = err
 		return p
 	}
-	if strings.HasSuffix(strings.ToLower(it.Path), wiki.MarkdownFileExtension) {
-		p.rejected = reject(ReasonInvalidName, "a file cannot be a page (.md)")
+	var actors []string
+	switch it.Type {
+	case wiki.TypeSection:
 		return p
-	}
-	found := 0
-	for _, d := range it.Documents {
-		if owner := m.sync.ActorOwner(d.ActorID); owner != "" && owner != accountID {
-			p.rejected = reject(ReasonForeignActor, "actor %s belongs to another account", d.ActorID)
+	case wiki.TypeDocument:
+		// the tree takes only .md as a page
+		if !strings.HasSuffix(it.Path, wiki.MarkdownFileExtension) || it.Path == wiki.MarkdownFileExtension ||
+			strings.HasSuffix(it.Path, "/"+wiki.MarkdownFileExtension) {
+			p.rejected = reject(ReasonInvalidName, "a page needs a name that ends in .md")
+			return p
+		}
+		state, err := base64.StdEncoding.DecodeString(it.DocumentState)
+		if err != nil {
+			p.rejected = reject(ReasonInvalidDocument, "documentState is no base64: %v", err)
+			return p
+		}
+		if p.client, err = collab.ParseClientDocument(state); err != nil {
+			p.rejected = reject(ReasonInvalidDocument, "%v", err)
+			return p
+		}
+		actors = append(actors, p.client.Actors...)
+	default:
+		if it.Size > m.cfg.MaxUploadBytes {
+			p.rejected = reject(ReasonTooLarge, "the file is larger than %d bytes", m.cfg.MaxUploadBytes)
+			return p
+		}
+		if strings.HasSuffix(strings.ToLower(it.Path), wiki.MarkdownFileExtension) {
+			p.rejected = reject(ReasonInvalidName, "a file cannot be a page (.md)")
 			return p
 		}
 	}
 	for _, d := range it.Documents {
-		if err := m.sync.BindActor(d.ActorID, accountID); err != nil {
+		actors = append(actors, d.ActorID)
+	}
+	for _, actor := range actors {
+		if owner := m.sync.ActorOwner(actor); owner != "" && owner != accountID {
+			p.rejected = reject(ReasonForeignActor, "actor %s belongs to another account", actor)
+			return p
+		}
+	}
+	for _, actor := range actors {
+		if err := m.sync.BindActor(actor, accountID); err != nil {
 			if errors.Is(err, collab.ErrForeignActor) {
-				p.rejected = reject(ReasonForeignActor, "actor %s belongs to another account", d.ActorID)
+				p.rejected = reject(ReasonForeignActor, "actor %s belongs to another account", actor)
 				return p
 			}
-			log.Printf("Unable to bind actor %s: %v", d.ActorID, err)
+			log.Printf("Unable to bind actor %s: %v", actor, err)
 		}
-		d.CurrentPath, d.PageUUID = "", ""
-		if d.UUID != "" {
+	}
+	found, inCall := 0, 0
+	for _, d := range it.Documents {
+		d.CurrentPath, d.PageUUID, d.inCall = "", "", false
+		switch {
+		case d.UUID != "" && callPages[d.UUID] && d.UUID != it.ReservationID:
+			// placed before the files; found after the pages, see resolveCallPages
+			d.PageUUID, d.inCall = d.UUID, true
+			inCall++
+		case d.UUID != "":
 			if p, ok := m.sync.DocumentPathByUUID(d.UUID); ok {
 				d.CurrentPath, d.PageUUID = p, d.UUID
 			}
-		} else {
+		default:
 			d.CurrentPath, d.PageUUID, _ = m.sync.DocumentByID(d.ID, d.Epoch)
 		}
 		if d.CurrentPath != "" {
@@ -235,10 +343,50 @@ func (m *Manager) prepare(accountID string, it *Item) *prepared {
 		}
 		p.documents = append(p.documents, d)
 	}
-	if len(it.Documents) > 0 && found == 0 {
+	// a page linked from pages that are gone is still created; a file is not
+	if it.Type == wiki.TypeResource && len(it.Documents) > 0 && found == 0 && inCall == 0 {
 		p.rejected = reject(ReasonPageDeleted, "every page that links to the file was deleted")
 	}
 	return p
+}
+
+// resolveCallPages finds the pages of the same call that the files name, after the pages were
+// placed: a page that was created is there, a rejected one is not. A file that names only pages
+// that are gone or were rejected in this call is rejected with page-rejected. Caller holds fsLock.
+func (m *Manager) resolveCallPages(items []Item, results []*Result, preps []*prepared) {
+	pages := map[string]*Result{}
+	for i := range items {
+		if items[i].Type == wiki.TypeDocument && results[i] != nil {
+			pages[items[i].ReservationID] = results[i]
+		}
+	}
+	for i := range items {
+		p := preps[i]
+		if items[i].Type != wiki.TypeResource || p.rejected != nil {
+			continue
+		}
+		found, rejected := 0, false
+		for j := range p.documents {
+			d := &p.documents[j]
+			if d.inCall {
+				if r := pages[d.PageUUID]; r != nil && r.State == StateDone {
+					d.CurrentPath = r.Path
+				} else {
+					rejected = true
+				}
+			}
+			if d.CurrentPath != "" {
+				found++
+			}
+		}
+		if len(p.documents) > 0 && found == 0 {
+			if rejected {
+				p.rejected = reject(ReasonPageRejected, "every page that links to the file was rejected")
+			} else {
+				p.rejected = reject(ReasonPageDeleted, "every page that links to the file was deleted")
+			}
+		}
+	}
 }
 
 // recheckDocuments checks again, under fsLock, that the pages the item names are still there: one
@@ -342,7 +490,7 @@ func (m *Manager) place(accountID string, device string, it *Item, p *prepared) 
 	}
 
 	// a new reservation, or a new try of a rejected, expired or cancelled one
-	decision, rej := m.decidePath(it.Path, it.SHA256, it.Size, r.ReservationID, 1)
+	decision, rej := m.decidePath(m.mapAccountFolders(accountID, it.Path), it.SHA256, it.Size, r.ReservationID, 1, nil)
 	if rej != nil {
 		return m.storeRejection(r, current, rej), decision.created
 	}
@@ -416,7 +564,14 @@ func (m *Manager) result(r *Reservation) *Result {
 	case StateRejected:
 		return res
 	}
-	res.ID = m.ID(r.Path)
+	if r.Type == wiki.TypeDocument {
+		// the page may have moved alone since
+		if p, _, ok := m.sync.StateByUUID(r.ReservationID); ok {
+			res.Path = p
+		}
+		res.Epoch, res.Heads = r.Epoch, append([]string(nil), r.Heads...)
+	}
+	res.ID = m.ID(res.Path)
 	return res
 }
 
@@ -470,8 +625,8 @@ type pathDecision struct {
 // the requested folder mapped through the redirect table, missing folders created, a taken name
 // replaced by the next free one. The same file at the requested path is no conflict: the item is
 // done. except is the reservation itself; first is the first number to try (1 is the name
-// itself, 2 is name-2). Caller holds fsLock, not mu.
-func (m *Manager) decidePath(requested string, sha string, size int64, except string, first int) (pathDecision, *rejection) {
+// itself, 2 is name-2). taken, if set, reports more paths as taken. Caller holds fsLock, not mu.
+func (m *Manager) decidePath(requested string, sha string, size int64, except string, first int, taken func(string) bool) (pathDecision, *rejection) {
 	if _, rej := validatePath(requested); rej != nil {
 		return pathDecision{}, rej
 	}
@@ -497,7 +652,7 @@ func (m *Manager) decidePath(requested string, sha string, size int64, except st
 			candidate = stem + "-" + strconv.Itoa(i) + ext
 		}
 		p := path.Join(dir, candidate)
-		if isBlocked(blocked, p) || m.blocks(p, except) {
+		if isBlocked(blocked, p) || m.blocks(p, except) || taken != nil && taken(p) {
 			continue
 		}
 		if !missing {

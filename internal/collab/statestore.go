@@ -218,6 +218,42 @@ func (s *StateStore) ByUUID(uuid string) *DocumentMeta {
 	return nil
 }
 
+// UUIDExists reports whether a state with the uuid exists, active or deleted (also a deleted
+// one that a later delete at the same path replaced in the index), or was marked corrupt
+func (s *StateStore) UUIDExists(uuid string) bool {
+	if uuid == "" || strings.ContainsAny(uuid, `*?[]\/.`) {
+		return false
+	}
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	for _, dir := range []string{s.activeDir(), s.deletedDir()} {
+		// the state, its meta, its authorship and corrupt copies all start with the uuid
+		if matches, err := filepath.Glob(filepath.Join(dir, uuid+".*")); err != nil {
+			log.Printf("Unable to look for the state %s: %v", uuid, err)
+		} else if len(matches) > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+// Discard removes the state of a page the server adopted a moment ago and whose file could not
+// be written. It is the only case in which state files are deleted: the client still has the
+// page and registers it again.
+func (s *StateStore) Discard(meta *DocumentMeta) error {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	if current, ok := s.index[meta.Path]; ok && current.UUID == meta.UUID {
+		delete(s.index, meta.Path)
+	}
+	for _, f := range []func(string, string) string{s.docFile, s.metaFile, s.authorshipFile} {
+		if err := os.Remove(f(s.activeDir(), meta.UUID)); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	return nil
+}
+
 // RestoreDeleted moves the state of a deleted document with the given path back.
 // It returns false if there is none.
 func (s *StateStore) RestoreDeleted(relPath string) (bool, error) {

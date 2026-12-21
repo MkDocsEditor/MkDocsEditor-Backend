@@ -22,7 +22,6 @@ import (
 
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/configuration"
 	"github.com/OneOfOne/xxhash"
-	"gopkg.in/yaml.v3"
 )
 
 const (
@@ -542,21 +541,6 @@ func (tm *TreeManager) CreateSection(parentSectionID string, sectionName string)
 	return tm.GetSection(tm.GenerateID(sectionPath)), nil
 }
 
-// newDocumentContent is the text of a new document: front matter with the title, so people can
-// change it later. The title is the name as it was typed; the file name stays the fallback
-// when the property is removed. The index of a section takes the title MkDocs shows for it.
-func newDocumentContent(name string, relPath string) string {
-	title := name
-	if strings.EqualFold(name, "index") || strings.EqualFold(name, "README") {
-		title = titleFromPath(relPath)
-	}
-	value, err := yaml.Marshal(title)
-	if err != nil {
-		return ""
-	}
-	return "---\ntitle: " + strings.TrimSpace(string(value)) + "\n---\n\n"
-}
-
 // CreateDocument creates a new document as a child of the given parent section. It starts with
 // front matter that has the title.
 func (tm *TreeManager) CreateDocument(parentSectionID string, documentName string) (*Document, error) {
@@ -575,7 +559,7 @@ func (tm *TreeManager) CreateDocument(parentSectionID string, documentName strin
 		return nil, err
 	}
 	// the front matter is a convenience: if it cannot be written, the document stays empty
-	if _, err = f.WriteString(newDocumentContent(documentName, tm.relPath(documentPath))); err != nil {
+	if _, err = f.WriteString(NewPageText(tm.relPath(documentPath))); err != nil {
 		log.Printf("Unable to write the front matter of the new document %s: %v", documentName, err)
 	}
 	if err = f.Close(); err != nil {
