@@ -225,10 +225,12 @@ func TestExpiredArchiveFallsBackToTextDiff(t *testing.T) {
 	alice.appendText("offline\n")
 
 	newEpoch := waitForEpochChange(t, e, uuid, oldEpoch)
-	e.ss.RunHistoryMaintenance()
-	if entries, err := os.ReadDir(filepath.Join(e.stateDir, "documents", "archive")); err != nil || len(entries) != 0 {
-		t.Fatalf("archive not expired: %v %v", entries, err)
-	}
+	// the maintenance skips an archive whose lock is busy, as right after the compaction
+	eventually(t, "the expiry", func() bool {
+		e.ss.RunHistoryMaintenance()
+		entries, err := os.ReadDir(filepath.Join(e.stateDir, "documents", "archive"))
+		return err == nil && len(entries) == 0
+	})
 
 	alice.connect(id, archivedFeature)
 	alice.mu.Lock()
