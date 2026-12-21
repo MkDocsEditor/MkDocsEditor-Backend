@@ -558,15 +558,6 @@ func (s *SyncServer) moveOnDisk(op *moveOp, config *moveConfig, moved []MovedIte
 		}
 	}()
 	reserved := s.reservedBelow(op)
-	// the rename: one rename(2), nothing changed before it
-	if err = os.Rename(op.oldAbs, op.newAbs); err != nil {
-		registry.Cancel(regOp)
-		return err
-	}
-	stage = stageRenamed
-	if s.afterMoveRename != nil {
-		s.afterMoveRename()
-	}
 	undoRename = func() {
 		// the registry and the rename back under the build lock: a build in between would see
 		// the items at their new paths without the op and give them new ids
@@ -579,6 +570,15 @@ func (s *SyncServer) moveOnDisk(op *moveOp, config *moveConfig, moved []MovedIte
 				log.Printf("Unable to undo the move of %s: %v", op.oldRel, err)
 			}
 		})
+	}
+	// the rename: one rename(2), nothing changed before it
+	if err = os.Rename(op.oldAbs, op.newAbs); err != nil {
+		registry.Cancel(regOp)
+		return err
+	}
+	stage = stageRenamed
+	if s.afterMoveRename != nil {
+		s.afterMoveRename()
 	}
 	// the files on their way move along: links to their old paths are repaired like links to
 	// moved items. Recorded before Apply, so their rows are written in its transaction.
