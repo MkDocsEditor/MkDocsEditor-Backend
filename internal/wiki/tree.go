@@ -660,6 +660,13 @@ func (tm *TreeManager) ItemPath(id string, itemType string) string {
 // DeleteItem deletes a file/folder with the given ID and type from disk.
 // It returns false if no item with the given id and type exists.
 func (tm *TreeManager) DeleteItem(id string, itemType string) (bool, error) {
+	return tm.DeleteItemIf(id, itemType, nil)
+}
+
+// DeleteItemIf is DeleteItem with a condition: check (nil for none) gets the absolute path of the
+// item under the tree lock, so nothing writes the item in between, and an error from it deletes
+// nothing and is returned.
+func (tm *TreeManager) DeleteItemIf(id string, itemType string, check func(absPath string) error) (bool, error) {
 	tm.fsLock.Lock()
 	defer tm.fsLock.Unlock()
 
@@ -669,6 +676,11 @@ func (tm *TreeManager) DeleteItem(id string, itemType string) (bool, error) {
 	path := tm.ItemPath(id, itemType)
 	if path == "" {
 		return false, nil
+	}
+	if check != nil {
+		if err := check(path); err != nil {
+			return false, err
+		}
 	}
 
 	if err := os.RemoveAll(path); err != nil {

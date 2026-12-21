@@ -783,8 +783,10 @@ registration and again under the tree lock at the last chunk:
 **Delete:** the client queues the delete with the hash the user saw and the backlinks it showed.
 On reconnect it fetches the backlinks again (section 12 if they grew), then sends
 `DELETE /resource/{id}/` with `If-Match: "sha256:<hex>"`: `200` deleted; `412` changed meanwhile
-(section 12); `404` with `movedTo` (repeated against the new id if the hash still matches); `404`
-without (already gone). Modification times are not used as conditions: they have nanosecond
+(section 12; code `precondition-failed`, `details.sha256` is the hash of the version there now);
+`404` with `movedTo` (repeated against the new id if the hash still matches); `404` without
+(already gone). The server checks the hash under the tree lock, so no write slips in between;
+`If-Match` on a page or folder answers `400`. Modification times are not used as conditions: they have nanosecond
 precision on the server but second precision in HTTP dates, and a `git checkout` changes them
 without changing the file.
 

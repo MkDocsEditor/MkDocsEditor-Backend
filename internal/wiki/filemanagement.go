@@ -2,6 +2,8 @@ package wiki
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"io"
 	"os"
 	"path/filepath"
@@ -40,4 +42,18 @@ func WriteFileFrom(path string, data io.Reader) error {
 		return err
 	}
 	return os.Rename(tmpName, path)
+}
+
+// FileSHA256 returns the sha256 of a file in lowercase hex
+func FileSHA256(path string) (string, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return "", err
+	}
+	defer func() { _ = f.Close() }()
+	h := sha256.New()
+	if _, err = io.Copy(h, f); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
