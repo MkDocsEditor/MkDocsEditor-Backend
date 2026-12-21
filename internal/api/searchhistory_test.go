@@ -55,13 +55,15 @@ func TestSearchHistorySync(t *testing.T) {
 	})
 
 	// an offline device sends its changes later: a deletion and an older use of a deleted term
+	// computed once: RFC 3339 has seconds, so a second call could give a newer time
+	vesaUsedAt := ago(2 * time.Hour)
 	got = e.syncSearchHistory("carol", `{"deleted": [{"term": "UGREEN", "deletedAt": "`+ago(time.Minute)+`"}],
-		"entries": [{"term": "ugreen", "usedAt": "`+ago(time.Hour)+`"}, {"term": "vesa", "usedAt": "`+ago(2*time.Hour)+`"}]}`, http.StatusOK)
+		"entries": [{"term": "ugreen", "usedAt": "`+ago(time.Hour)+`"}, {"term": "vesa", "usedAt": "`+vesaUsedAt+`"}]}`, http.StatusOK)
 	if got != "fresh,monitor's back,vesa" {
 		t.Fatalf("after the offline device = %q", got)
 	}
 	// the same again changes nothing and sends no event
-	e.syncSearchHistory("carol", `{"entries": [{"term": "vesa", "usedAt": "`+ago(2*time.Hour)+`"}]}`, http.StatusOK)
+	e.syncSearchHistory("carol", `{"entries": [{"term": "vesa", "usedAt": "`+vesaUsedAt+`"}]}`, http.StatusOK)
 
 	rec := e.do(http.MethodGet, "/search-history/", "carol")
 	if rec.Code != http.StatusOK || searchTermsOf(t, rec.bytes()) != "fresh,monitor's back,vesa" {

@@ -880,9 +880,9 @@ func TestSyncRenameAndDelete(t *testing.T) {
 	if a.epoch != epoch {
 		t.Error("the restored document has a new epoch")
 	}
-	if a.text() != "restored\n" {
-		t.Errorf("restored text %q", a.text())
-	}
+	// the client keeps its document (same epoch) and gets the text from disk as a sync message
+	// after the initial content
+	a.waitFor("the restored text", func() bool { return a.textLocked() == "restored\n" })
 }
 
 func TestSyncDeletedOnDisk(t *testing.T) {
