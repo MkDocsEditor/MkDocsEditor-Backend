@@ -18,6 +18,18 @@ func WriteFile(path string, data []byte) error {
 
 // WriteFileFrom is WriteFile with the content from a reader, which is not held in memory.
 func WriteFileFrom(path string, data io.Reader) error {
+	return writeFileFrom(path, data, false)
+}
+
+// WriteFileDurable is WriteFileFrom that syncs the new content to disk before the rename, so a
+// crash leaves the old version or the new one, never an empty file. For uploaded files, which
+// exist nowhere else on the server; pages and states are written without it, they can be
+// recovered from the Automerge state and git, and they are written often.
+func WriteFileDurable(path string, data io.Reader) error {
+	return writeFileFrom(path, data, true)
+}
+
+func writeFileFrom(path string, data io.Reader, durable bool) error {
 	mode := os.FileMode(0o644)
 	if info, err := os.Stat(path); err == nil {
 		mode = info.Mode().Perm()
@@ -38,11 +50,11 @@ func WriteFileFrom(path string, data io.Reader) error {
 		_ = tmp.Close()
 		return err
 	}
-	// the content is on disk before the rename replaces the old file: a crash leaves the old
-	// version or the new one, never an empty file
-	if err = tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
+	if durable {
+		if err = tmp.Sync(); err != nil {
+			_ = tmp.Close()
+			return err
+		}
 	}
 	if err = tmp.Close(); err != nil {
 		return err

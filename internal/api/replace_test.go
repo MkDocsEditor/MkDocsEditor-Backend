@@ -463,3 +463,33 @@ func TestReplaceFollowsRedirect(t *testing.T) {
 		t.Error("the moved file was not the one replaced")
 	}
 }
+
+// Neither the file at the path nor the one it was moved to has the base: the new version is kept
+// next to the moved file, the one at the path is another file. An unreadable file at the path
+// does not stop the replace when the moved file has the base.
+func TestReplaceRedirectKeepsBoth(t *testing.T) {
+	e := newSyncEnv(t)
+	original := []byte(e.readFile("guide/image.png"))
+	e.postMove("alice", collab.MoveRequest{Type: wiki.TypeResource, ID: e.docID("guide/image.png"), Parent: wiki.RootSectionID})
+	e.writeFile("image.png", "alice's version")
+	e.writeFile("guide/image.png", "another file")
+	e.tm.CreateItemTree()
+	data := []byte("bob's version")
+	res := e.register("bob", replaceItem(newReservationID(t), "guide/image.png", data, original))[0]
+	if res.State != reservations.StateRegistered || res.Path != "image-2.png" || res.KeptBoth == nil || res.KeptBoth.Path != "image.png" ||
+		res.KeptBoth.SHA256 != sha256Hex([]byte("alice's version")) {
+		t.Fatalf("register: %+v %+v", res.Result, res.KeptBoth)
+	}
+
+	if os.Geteuid() == 0 {
+		return
+	}
+	e.writeFile("image.png", string(original))
+	if err := os.Chmod(filepath.Join(e.project, "docs", "guide", "image.png"), 0); err != nil {
+		t.Fatal(err)
+	}
+	res = e.register("bob", replaceItem(newReservationID(t), "guide/image.png", data, original))[0]
+	if res.State != reservations.StateRegistered || res.Path != "image.png" || res.KeptBoth != nil {
+		t.Errorf("unreadable file at the path: %+v", res.Result)
+	}
+}

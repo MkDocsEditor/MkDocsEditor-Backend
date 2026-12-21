@@ -688,9 +688,9 @@ func TestMigrationFromV3(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer m.Close()
+	defer func() { m.Close() }()
 	r := m.get(id1)
-	if r == nil || !r.pending() || existingMode(r) != ModeCreate || r.Base != "" || r.Outcome != "" || r.KeptBoth != nil {
+	if r == nil || !r.pending() || r.Received != 0 || existingMode(r) != ModeCreate || r.Base != "" || r.Outcome != "" || r.KeptBoth != nil {
 		t.Fatalf("migrated: %+v", r)
 	}
 	if !r.holdsPath() || !m.IsReserved("neu.png") {
@@ -699,5 +699,14 @@ func TestMigrationFromV3(t *testing.T) {
 	var version int
 	if err = m.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != len(migrations) {
 		t.Errorf("version %d %v", version, err)
+	}
+
+	// opened again, nothing changes
+	m.Close()
+	if m, err = open(stateDir, tm, &fakeCollab{actors: map[string]string{}}, Config{PendingDays: 30}, time.Now); err != nil {
+		t.Fatal(err)
+	}
+	if again := m.get(id1); again == nil || !again.pending() || again.Received != 0 || existingMode(again) != ModeCreate || !m.IsReserved("neu.png") {
+		t.Errorf("reopened: %+v", again)
 	}
 }

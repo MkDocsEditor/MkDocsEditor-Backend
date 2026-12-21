@@ -631,7 +631,7 @@ func (tm *TreeManager) ReplaceResource(id string, content io.Reader) (*Resource,
 	if r == nil {
 		return nil, fmt.Errorf("%w: resource %s", ErrNotFound, id)
 	}
-	if err := WriteFileFrom(r.Path, content); err != nil {
+	if err := WriteFileDurable(r.Path, content); err != nil {
 		return nil, err
 	}
 	tm.CreateItemTree()

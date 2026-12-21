@@ -127,7 +127,9 @@ func (m *Manager) placeReplace(r *Reservation, current *Reservation, it *Item, h
 // decideReplace decides a replace of the file the client knew at requested: where it is now
 // (also after a move), and whether it still has the base version. The file at the path comes
 // first; when it has another version, a file the path was moved to that has the base or the new
-// version is the target. Caller holds fsLock.
+// version is the target. When neither has, the new version is kept next to the file the path
+// was moved to, if there is one: the file at the path may be an unrelated one. A file that
+// cannot be read is an error only when no other one decides. Caller holds fsLock.
 func (m *Manager) decideReplace(requested string, sha string, size int64, base string, except string, hashes fileHashes) (replaceDecision, *rejection, error) {
 	candidates := m.replaceCandidates(requested)
 	if len(candidates) == 0 {
@@ -135,11 +137,14 @@ func (m *Manager) decideReplace(requested string, sha string, size int64, base s
 		d, rej := m.decidePath(requested, sha, size, except, 1, nil)
 		return replaceDecision{path: d.path, outcome: OutcomeRecreated, done: d.done, created: d.created}, rej, nil
 	}
-	var first string
-	for i, c := range candidates {
-		current, err := hashes.hash(c.abs, c.info)
+	var unreadable error
+	var current string
+	for _, c := range candidates {
+		var err error
+		current, err = hashes.hash(c.abs, c.info)
 		if err != nil {
-			return replaceDecision{}, nil, fmt.Errorf("%w: %s: %v", errUnreadable, c.path, err)
+			unreadable = fmt.Errorf("%w: %s: %v", errUnreadable, c.path, err)
+			continue
 		}
 		switch current {
 		case sha:
@@ -147,11 +152,13 @@ func (m *Manager) decideReplace(requested string, sha string, size int64, base s
 		case base:
 			return replaceDecision{path: c.path, outcome: OutcomeReplace}, nil, nil
 		}
-		if i == 0 {
-			first = current
-		}
 	}
-	d, rej := m.keepBoth(candidates[0].path, first, candidates[0].info, except)
+	if unreadable != nil {
+		return replaceDecision{}, nil, unreadable
+	}
+	// the last candidate: the file the path was moved to, else the file at the path
+	kb := candidates[len(candidates)-1]
+	d, rej := m.keepBoth(kb.path, current, kb.info, except)
 	return d, rej, nil
 }
 

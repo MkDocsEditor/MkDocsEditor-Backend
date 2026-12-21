@@ -362,5 +362,5 @@ func (m *Manager) writeFile(id string, target string) error {
 		return err
 	}
 	defer func() { _ = src.Close() }()
-	return wiki.WriteFileFrom(dst, src)
+	return wiki.WriteFileDurable(dst, src)
 }

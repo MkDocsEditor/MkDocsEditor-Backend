@@ -348,7 +348,11 @@ uploader.
   offline in 30 days; one above the limit is answered `quota` and stores nothing, and a repeated
   registration of a stored one is no new row. 30 days is as long as their rename records are
   active (section 8); a later retry of a page still finds it by its state (section 7), and one
-  of a folder merges with the folder that is there.
+  of a folder merges with the folder that is there. The one case this loses: a folder the
+  server renamed (`neu` became `neu-2`, another `neu` was there) whose answer the client never
+  got. Retried after more than 30 days, it merges into the other `neu`, and the client's later
+  items under `neu/` go there; its files that waited for the first answer have expired by then
+  (`pendingDays`).
 
 ### Existing routes
 
