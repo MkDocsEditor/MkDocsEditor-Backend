@@ -223,7 +223,8 @@ it sends `id` and `epoch` instead, which the server resolves through the redirec
 it is bound now (an actor bound to someone else rejects the item with `foreign-actor`).
 
 **`reservationId`** is a UUID in canonical lowercase form (`8-4-4-4-12` hex digits with dashes,
-as `crypto.randomUUID()` and `java.util.UUID` write it); anything else answers `400`. It becomes
+as `crypto.randomUUID()` and `java.util.UUID` write it); anything else rejects the item with
+`invalid` (below). It becomes
 a file name on the server (the state files of a page, section 7, and `<reservationId>.part`), so
 it is never used unchecked. Server-made uuids are 32 hex digits without dashes, so the two kinds
 cannot be equal by chance. A `reservationId` that the reservations table already has for the
@@ -235,10 +236,17 @@ same account is a repeated registration (below); one of another account is `reje
 
 **Every item is answered on its own.** Clients send all staged items on every reconnect
 (section 10), so one item must never block the others: whatever is wrong with an item is a
-`rejected` result with its `reason`, and the other items of the call are registered. `400` is
-only for a malformed request (bad JSON, a `reservationId` that is no canonical UUID, the same
-`reservationId` twice, a size of 0 or above 1 TiB, unknown `type` or `mode`), and then nothing
-is registered. `403` is only for the account (a reader, a token with `read`), never for an item.
+`rejected` result with its `reason`, and the other items of the call are registered. That
+includes a malformed item: a `reservationId` that is no canonical UUID or appears twice in the
+call (the later one), an unknown `type` or `mode`, a missing or wrong `base`, a path that is
+empty or over 4096 bytes, a `sha256` that is no 64 lowercase hex digits, a size of 0 or above
+1 TiB, a `mimeType` over 255 characters or with control characters, a page link with an invalid
+`actorId`, without `uuid` or `id` and `epoch`, or over 8 KiB, links on a folder or a replace.
+It is `rejected` with `invalid` and `field`, the field that is wrong (`size`, `path`,
+`documents[2].actorId`, ...), and nothing of it is stored; a file that names a malformed page of
+the same call is `page-rejected`. `400` is only for a malformed request: a body that is no JSON
+(or has a value of the wrong JSON type) or more than 100 items, and then nothing is registered.
+`403` is only for the account (a reader, a token with `read`), never for an item.
 
 Answer `200`, one result per item in the same order:
 
@@ -754,6 +762,7 @@ panel (web) until dismissed, and a badge points to them.
 | `reason` | When | Retry? |
 |---|---|---|
 | `forbidden` | the account is a reader now, or the token only has `read`: the whole request answers `403`, it is no per-item result | no |
+| `invalid` | a malformed item (section 5); `field` names the field; nothing stored | no: a client bug, report it |
 | `too-large` | above `server.maxUploadBytes` | with a smaller file |
 | `quota` | above `maxPendingBytes` or `maxPending`; for pages and folders above `maxPages`, nothing stored | later |
 | `invalid-name`, `blocked` | section 6 step 5 | with another name |
@@ -1164,7 +1173,7 @@ A3 and W2, B4 before A1, A4 and W3, B5 last.
   idempotent re-registration, a taken page name (`-2` and the links from the client's other pages),
   a page in a moved folder (its own links rewritten), `invalid-document` (missing dependencies,
   conflicting `content` puts, too long a text, too many changes), `foreign-actor`; a
-  `reservationId` that is not a canonical UUID (`../../x`) answers `400`; a uuid that exists
+  `reservationId` that is not a canonical UUID (`../../x`) is rejected with `invalid`; a uuid that exists
   among active or deleted states is rejected with `uuid-exists`; a repeated registration after the page moved
   answers its current path, after it was deleted `page-deleted`; a page whose registration row
   could not be stored is answered `done` again, but `page-deleted` once its file was deleted

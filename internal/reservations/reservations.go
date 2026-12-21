@@ -52,7 +52,9 @@ const (
 
 // Reasons of rejections, see docs/offline-resources.md section 13
 const (
-	ReasonTooLarge     = "too-large"
+	ReasonTooLarge = "too-large"
+	// ReasonInvalid is a malformed item: Field names the field. Nothing is stored.
+	ReasonInvalid      = "invalid"
 	ReasonQuota        = "quota"
 	ReasonInvalidName  = "invalid-name"
 	ReasonBlocked      = "blocked"
@@ -98,6 +100,10 @@ const (
 	maxDeviceLength = 64
 	// maxMimeTypeLength is the longest mime type a client may declare
 	maxMimeTypeLength = 255
+	// maxPathLength is the longest path of an item, in bytes
+	maxPathLength = 4096
+	// maxDocumentLinkLength is the longest page link of an item, its fields together in bytes
+	maxDocumentLinkLength = 8192
 	// maxFreeNameAttempts limits the search for a free name
 	maxFreeNameAttempts = 1000
 

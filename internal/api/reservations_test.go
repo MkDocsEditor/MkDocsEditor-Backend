@@ -392,10 +392,15 @@ func TestReservationRejections(t *testing.T) {
 		t.Errorf("one page exists: %+v", res)
 	}
 
-	// a reservation id that is not a canonical UUID
+	// a reservation id that is not a canonical UUID: rejected for this item only
 	for _, id := range []string{"../../x", "0B6E0000-0000-4000-8000-000000000000", "0b6e00000000400080000000000000000"} {
-		if rec := e.registerRaw("alice", reservations.RegisterRequest{Items: []reservations.Item{fileItem(id, "y.png", small)}}); rec.Code != http.StatusBadRequest {
-			t.Errorf("reservationId %q: %d", id, rec.Code)
+		res := e.register("alice", fileItem(id, "y.png", small), fileItem(newReservationID(t), "y.png", small))
+		if res[0].Reason != reservations.ReasonInvalid || res[0].Field != "reservationId" || res[0].ReservationID != id ||
+			res[1].State != reservations.StateRegistered {
+			t.Errorf("reservationId %q: %+v %+v", id, res[0], res[1])
+		}
+		if e.reservation("alice", id) != nil {
+			t.Errorf("reservationId %q was stored", id)
 		}
 	}
 	// a page without its state is rejected on its own
@@ -407,8 +412,8 @@ func TestReservationRejections(t *testing.T) {
 	for _, size := range []int64{0, -1, reservations.MaxDeclaredSize + 1} {
 		it := fileItem(newReservationID(t), "z.png", small)
 		it.Size = size
-		if rec := e.registerRaw("bob", reservations.RegisterRequest{Items: []reservations.Item{it}}); rec.Code != http.StatusBadRequest {
-			t.Errorf("size %d: %d", size, rec.Code)
+		if res := e.register("bob", it)[0]; res.State != reservations.StateRejected || res.Reason != reservations.ReasonInvalid || res.Field != "size" {
+			t.Errorf("size %d: %+v", size, res)
 		}
 	}
 	// another account's reservation id: rejected for this item only, alice keeps it
@@ -934,5 +939,87 @@ func TestReservationCompletionNamesAndCommits(t *testing.T) {
 	e.upload("bob", id, data)
 	if body := e.git0("log", "-1", "--format=%B"); !strings.Contains(body, "Requested as guide/moved.png: its folder was moved.") {
 		t.Errorf("commit message %q", body)
+	}
+}
+
+// A malformed item is rejected on its own with invalid and the field, and nothing of it is
+// stored: the other items of the call are registered. Only a call with too many items or a body
+// that is no JSON answers 400.
+func TestReservationInvalidItems(t *testing.T) {
+	e := newSyncEnv(t)
+	small := []byte("small")
+	with := func(f func(it *reservations.Item)) reservations.Item {
+		it := fileItem(newReservationID(t), "ok.png", small)
+		f(&it)
+		return it
+	}
+	valid := newReservationID(t)
+	dup := newReservationID(t)
+	badPage := pageItem(newReservationID(t), "kaputt.md", newClientPage(t, "dd04", "x\n"))
+	badPage.Documents = []reservations.DocumentLink{{UUID: "x", ActorID: "not an actor", Path: "index.md", Destination: "y.png"}}
+	naming := fileItem(newReservationID(t), "named.png", small, reservations.DocumentLink{UUID: badPage.ReservationID,
+		ActorID: newTestClient(t, e, "bob").actorID, Path: "kaputt.md", Destination: "named.png"})
+	items := []reservations.Item{
+		with(func(it *reservations.Item) { it.Size = 0 }),
+		with(func(it *reservations.Item) { it.Path = strings.Repeat("a", 4097) }),
+		with(func(it *reservations.Item) { it.MimeType = "image/png\n" }),
+		with(func(it *reservations.Item) { it.SHA256 = "ABC" }),
+		with(func(it *reservations.Item) { it.Type = "video" }),
+		with(func(it *reservations.Item) { it.Mode = "append" }),
+		with(func(it *reservations.Item) {
+			it.Documents = []reservations.DocumentLink{{UUID: "u", ActorID: "", Path: "index.md", Destination: "ok.png"}}
+		}),
+		fileItem(dup, "eins.png", small),
+		fileItem(dup, "zwei.png", small),
+		badPage,
+		naming,
+		fileItem(valid, "gut.png", small),
+	}
+	want := []struct{ reason, field string }{
+		{reservations.ReasonInvalid, "size"},
+		{reservations.ReasonInvalid, "path"},
+		{reservations.ReasonInvalid, "mimeType"},
+		{reservations.ReasonInvalid, "sha256"},
+		{reservations.ReasonInvalid, "type"},
+		{reservations.ReasonInvalid, "mode"},
+		{reservations.ReasonInvalid, "documents[0].actorId"},
+		{"", ""},
+		{reservations.ReasonInvalid, "reservationId"},
+		{reservations.ReasonInvalid, "documents[0].actorId"},
+		{reservations.ReasonPageRejected, ""},
+		{"", ""},
+	}
+	results := e.register("bob", items...)
+	for i, r := range results {
+		if r.Reason != want[i].reason || r.Field != want[i].field || r.ReservationID != items[i].ReservationID {
+			t.Errorf("item %d: %+v, want %s %s", i, r.Result, want[i].reason, want[i].field)
+		}
+		if want[i].reason == reservations.ReasonInvalid && r.Message == "" {
+			t.Errorf("item %d has no message", i)
+		}
+	}
+	if r := e.reservation("bob", dup); r == nil || r.Path != "eins.png" {
+		t.Errorf("the first item with the id: %+v", r)
+	}
+	if r := e.reservation("bob", valid); r == nil || r.State != reservations.StateRegistered {
+		t.Errorf("the valid item: %+v", r)
+	}
+	if n := len(e.listReservations("bob")); n != 3 {
+		t.Errorf("%d reservations stored, want 3 (eins.png, the page-rejected file, gut.png)", n)
+	}
+	if e.exists("kaputt.md") {
+		t.Error("the malformed page was created")
+	}
+
+	// still 400: too many items, a body that is no JSON
+	many := make([]reservations.Item, reservations.MaxItems+1)
+	for i := range many {
+		many[i] = fileItem(newReservationID(t), "viele.png", small)
+	}
+	if rec := e.registerRaw("bob", reservations.RegisterRequest{Items: many}); rec.Code != http.StatusBadRequest {
+		t.Errorf("too many items: %d", rec.Code)
+	}
+	if rec := e.doBody(http.MethodPost, "/reservations/", "bob", `{"items": [`); rec.Code != http.StatusBadRequest {
+		t.Errorf("no JSON: %d", rec.Code)
 	}
 }

@@ -242,9 +242,12 @@ func TestOfflinePageRejections(t *testing.T) {
 			t.Errorf("%s was created", p)
 		}
 	}
-	// a reservation id that is no canonical UUID is a malformed request
-	if rec := e.registerRaw("bob", reservations.RegisterRequest{Items: []reservations.Item{pageItem("../../x", "x.md", conflict)}}); rec.Code != http.StatusBadRequest {
-		t.Errorf("reservationId ../../x: %d", rec.Code)
+	// a reservation id that is no canonical UUID is a malformed item
+	if r := e.register("bob", pageItem("../../x", "x.md", conflict))[0]; r.Reason != reservations.ReasonInvalid || r.Field != "reservationId" {
+		t.Errorf("reservationId ../../x: %+v", r)
+	}
+	if e.exists("x.md") {
+		t.Error("x.md was created")
 	}
 }
 

@@ -72,6 +72,8 @@ type (
 		Recreated bool      `json:"recreated,omitempty"`
 		Reason    string    `json:"reason,omitempty"`
 		Message   string    `json:"message,omitempty"`
+		// Field is the malformed field of an item rejected with invalid
+		Field string `json:"field,omitempty"`
 
 		// Type and RequestedPath are those of the item; Created is true when this call created
 		// the page or folder (for the commit and the feed); Recovered is true for a page adopted
@@ -106,15 +108,15 @@ func reject(reason string, format string, args ...any) *rejection {
 }
 
 // Register registers the items of an account, see docs/offline-resources.md section 5. The
-// results are in the order of the items. A malformed request (KindInvalid) changes nothing;
-// everything else is answered per item.
+// results are in the order of the items. Only a call with too many items (KindInvalid) changes
+// nothing; everything else, also a malformed item, is answered per item.
 func (m *Manager) Register(accountID string, req *RegisterRequest) ([]*Result, error) {
 	if len(req.Items) > MaxItems {
 		return nil, invalid("at most %d items per registration", MaxItems)
 	}
-	if err := m.validate(req.Items); err != nil {
-		return nil, err
-	}
+	// malformed items are answered at once; a file that names a malformed page of the call is
+	// rejected with page-rejected like one that names a rejected page
+	results := m.validate(req.Items)
 	device := cleanDevice(req.Device)
 
 	// folders first, then pages, then files: a page or file may lie in a folder of the same
@@ -135,7 +137,9 @@ func (m *Manager) Register(accountID string, req *RegisterRequest) ([]*Result, e
 	// of the sync server, which comes before fsLock
 	preps := make([]*prepared, len(req.Items))
 	for i := range req.Items {
-		preps[i] = m.prepare(accountID, &req.Items[i], callPages)
+		if results[i] == nil {
+			preps[i] = m.prepare(accountID, &req.Items[i], callPages)
+		}
 	}
 
 	// page registrations hold the lock of the sync server around fsLock, so no document can be
@@ -144,12 +148,15 @@ func (m *Manager) Register(accountID string, req *RegisterRequest) ([]*Result, e
 	if len(callPages) > 0 {
 		unlockSync = m.sync.LockSync()
 	}
-	results := make([]*Result, len(req.Items))
 	m.tm.LockFS()
 	treeChanged := false
 	pagesDone := false
 	for _, i := range order {
 		it := &req.Items[i]
+		if preps[i] == nil {
+			// malformed
+			continue
+		}
 		if it.Type == wiki.TypeResource && !pagesDone {
 			pagesDone = true
 			if treeChanged {
@@ -194,7 +201,12 @@ func (m *Manager) Register(accountID string, req *RegisterRequest) ([]*Result, e
 	}
 
 	for i, r := range results {
-		metrics.ReservationRegistrations.WithLabelValues(req.Items[i].Type, r.State).Inc()
+		typ := req.Items[i].Type
+		if typ != wiki.TypeResource && typ != wiki.TypeDocument && typ != wiki.TypeSection {
+			// no label values from the request
+			typ = ReasonInvalid
+		}
+		metrics.ReservationRegistrations.WithLabelValues(typ, r.State).Inc()
 		if r.State == StateRejected {
 			metrics.ReservationRejections.WithLabelValues(r.Reason).Inc()
 		}
@@ -205,74 +217,86 @@ func (m *Manager) Register(accountID string, req *RegisterRequest) ([]*Result, e
 	return results, nil
 }
 
-// validate checks the form of the items and that they fit the reservations the table has
-func (m *Manager) validate(items []Item) error {
+// validate checks the form of the items. It returns the answer for each item that is malformed:
+// rejected with invalid and the field, nothing stored. One malformed item does not hold up the
+// others a client has queued.
+func (m *Manager) validate(items []Item) []*Result {
+	results := make([]*Result, len(items))
 	seen := map[string]bool{}
 	for i := range items {
-		it := &items[i]
-		if !ValidReservationID(it.ReservationID) {
-			return invalid("item %d: reservationId must be a UUID in lowercase canonical form", i)
-		}
-		if seen[it.ReservationID] {
-			return invalid("item %d: reservationId %s appears twice", i, it.ReservationID)
-		}
-		seen[it.ReservationID] = true
-		switch it.Type {
-		case wiki.TypeResource, wiki.TypeDocument, wiki.TypeSection:
-		default:
-			return invalid("item %d: type must be resource, document or section", i)
-		}
-		switch it.Mode {
-		case ModeCreate, "":
-			if it.Base != nil {
-				return invalid("item %d: base is only for mode replace", i)
-			}
-		case ModeReplace:
-			if it.Type != wiki.TypeResource {
-				return invalid("item %d: only files can be replaced", i)
-			}
-			if it.Base == nil || !sha256Pattern.MatchString(it.Base.SHA256) {
-				return invalid("item %d: a replace needs base.sha256, 64 lowercase hex digits", i)
-			}
-			if len(it.Documents) > 0 {
-				return invalid("item %d: a replace names no pages: the links stay as they are", i)
-			}
-		default:
-			return invalid("item %d: mode must be create or replace", i)
-		}
-		if it.Path == "" || len(it.Path) > 4096 {
-			return invalid("item %d: path is required", i)
-		}
-		if it.Type == wiki.TypeResource {
-			if !sha256Pattern.MatchString(it.SHA256) {
-				return invalid("item %d: sha256 must be 64 lowercase hex digits", i)
-			}
-			if it.Size <= 0 || it.Size > MaxDeclaredSize {
-				return invalid("item %d: size must be positive and at most %d", i, int64(MaxDeclaredSize))
-			}
-			if len(it.MimeType) > maxMimeTypeLength || strings.ContainsFunc(it.MimeType, unicode.IsControl) {
-				return invalid("item %d: invalid mimeType", i)
-			}
-		}
-		if it.Type == wiki.TypeSection && len(it.Documents) > 0 {
-			return invalid("item %d: a folder names no pages", i)
-		}
-		if len(it.Documents) > MaxDocuments {
-			return invalid("item %d: at most %d documents", i, MaxDocuments)
-		}
-		for j, d := range it.Documents {
-			if err := collab.ValidateActorID(d.ActorID); err != nil {
-				return invalid("item %d, document %d: invalid actorId", i, j)
-			}
-			if d.UUID == "" && (d.ID == "" || d.Epoch == "") {
-				return invalid("item %d, document %d: give uuid, or id and epoch", i, j)
-			}
-			if len(d.UUID)+len(d.ID)+len(d.Epoch)+len(d.Path)+len(d.Destination) > 8192 {
-				return invalid("item %d, document %d: too long", i, j)
-			}
+		if f, msg := validateItem(&items[i], seen); f != "" {
+			results[i] = &Result{ReservationID: items[i].ReservationID, State: StateRejected, Reason: ReasonInvalid,
+				Field: f, Message: msg}
 		}
 	}
-	return nil
+	return results
+}
+
+// validateItem checks the form of an item; it returns the malformed field and why, "" when
+// the item is well-formed. Fields of a page link are named like documents[2].actorId.
+func validateItem(it *Item, seen map[string]bool) (field string, message string) {
+	if !ValidReservationID(it.ReservationID) {
+		return "reservationId", "reservationId must be a UUID in lowercase canonical form"
+	}
+	if seen[it.ReservationID] {
+		return "reservationId", "the reservationId appears twice in the call"
+	}
+	seen[it.ReservationID] = true
+	switch it.Type {
+	case wiki.TypeResource, wiki.TypeDocument, wiki.TypeSection:
+	default:
+		return "type", "type must be resource, document or section"
+	}
+	switch it.Mode {
+	case ModeCreate, "":
+		if it.Base != nil {
+			return "base", "base is only for mode replace"
+		}
+	case ModeReplace:
+		if it.Type != wiki.TypeResource {
+			return "mode", "only files can be replaced"
+		}
+		if it.Base == nil || !sha256Pattern.MatchString(it.Base.SHA256) {
+			return "base", "a replace needs base.sha256, 64 lowercase hex digits"
+		}
+		if len(it.Documents) > 0 {
+			return "documents", "a replace names no pages: the links stay as they are"
+		}
+	default:
+		return "mode", "mode must be create or replace"
+	}
+	if it.Path == "" || len(it.Path) > maxPathLength {
+		return "path", fmt.Sprintf("path is required, at most %d bytes", maxPathLength)
+	}
+	if it.Type == wiki.TypeResource {
+		if !sha256Pattern.MatchString(it.SHA256) {
+			return "sha256", "sha256 must be 64 lowercase hex digits"
+		}
+		if it.Size <= 0 || it.Size > MaxDeclaredSize {
+			return "size", fmt.Sprintf("size must be positive and at most %d", int64(MaxDeclaredSize))
+		}
+		if len(it.MimeType) > maxMimeTypeLength || strings.ContainsFunc(it.MimeType, unicode.IsControl) {
+			return "mimeType", fmt.Sprintf("mimeType must be at most %d characters, without control characters", maxMimeTypeLength)
+		}
+	}
+	if it.Type == wiki.TypeSection && len(it.Documents) > 0 {
+		return "documents", "a folder names no pages"
+	}
+	if len(it.Documents) > MaxDocuments {
+		return "documents", fmt.Sprintf("at most %d documents", MaxDocuments)
+	}
+	for j, d := range it.Documents {
+		if err := collab.ValidateActorID(d.ActorID); err != nil {
+			return fmt.Sprintf("documents[%d].actorId", j), "invalid actorId"
+		}
+		if d.UUID == "" && (d.ID == "" || d.Epoch == "") {
+			return fmt.Sprintf("documents[%d]", j), "give uuid, or id and epoch"
+		}
+		if len(d.UUID)+len(d.ID)+len(d.Epoch)+len(d.Path)+len(d.Destination) > maxDocumentLinkLength {
+			return fmt.Sprintf("documents[%d]", j), fmt.Sprintf("the fields are longer than %d bytes together", maxDocumentLinkLength)
+		}
+	}
+	return "", ""
 }
 
 // typeRank is the order in which a registration places its items: folders, pages, files
@@ -383,13 +407,14 @@ func (m *Manager) prepare(accountID string, it *Item, callPages map[string]bool)
 func (m *Manager) resolveCallPages(items []Item, results []*Result, preps []*prepared) {
 	pages := map[string]*Result{}
 	for i := range items {
-		if items[i].Type == wiki.TypeDocument && results[i] != nil {
+		// the first item with the id: a later one is a malformed duplicate
+		if _, seen := pages[items[i].ReservationID]; !seen && items[i].Type == wiki.TypeDocument && results[i] != nil {
 			pages[items[i].ReservationID] = results[i]
 		}
 	}
 	for i := range items {
 		p := preps[i]
-		if items[i].Type != wiki.TypeResource || p.rejected != nil {
+		if items[i].Type != wiki.TypeResource || p == nil || p.rejected != nil {
 			continue
 		}
 		found, rejected := 0, false

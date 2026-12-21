@@ -3552,13 +3552,14 @@ paths:
 
         Registering again with the same `reservationId` answers the current state (a page: its
         current path, its epoch and the heads adopted first) and never reserves or creates a
-        second item. Replacing a file (`mode: replace`) answers `400` yet. Needs the role
+        second item. A new version of a file is `mode: replace` (see the item's `mode`). Needs the role
         editor or admin (app tokens: `write`).
 
         Every item is answered on its own: an item that cannot be registered is a `rejected`
-        result with its `reason`, the other items of the call are registered. `400` is only for
-        a malformed request (no item is registered then), `403` only for the account (its role
-        or the token's scope), never for a single item.
+        result with its `reason`, the other items of the call are registered. A malformed item
+        (a wrong field: see the reason `invalid`) is rejected on its own too. `400` is only for a
+        body that is no JSON or has more than 100 items (no item is registered then), `403`
+        only for the account (its role or the token's scope), never for a single item.
       operationId: postReservations
       tags: [ Reservations ]
       requestBody:
@@ -4968,9 +4969,10 @@ components:
           description: "A replace whose file had been deleted: the new version brings it back at its old path"
         reason:
           type: string
-          enum: [ too-large, quota, invalid-name, blocked, page-deleted, parent-is-file, foreign-actor, foreign-reservation, changed, invalid-document, page-rejected, uuid-exists, internal ]
+          enum: [ invalid, too-large, quota, invalid-name, blocked, page-deleted, parent-is-file, foreign-actor, foreign-reservation, changed, invalid-document, page-rejected, uuid-exists, internal ]
           description: |
-            Only for `rejected`. `quota`: above the account's limits; for pages and folders
+            Only for `rejected`. `invalid`: the item is malformed, `field` names the wrong field;
+            nothing is stored, and registering it again unchanged gives the same answer. `quota`: above the account's limits; for pages and folders
             (`maxPages`) nothing is stored, the client registers again later. `foreign-reservation` (the reservationId belongs to another
             account) and `changed` (the reservation has bytes of another file, is done with
             another file, or was registered as another type) leave the stored reservation as it
@@ -4986,6 +4988,10 @@ components:
             rejections of files are stored and listed until they expire.
         message:
           type: string
+        field:
+          type: string
+          description: "Only for `invalid`: the malformed field of the item, e.g. `size`, `path`, `mimeType`, `reservationId`, `documents[2].actorId`"
+          example: "size"
     ReservationResults:
       type: object
       required: [ results ]
