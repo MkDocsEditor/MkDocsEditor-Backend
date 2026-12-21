@@ -56,6 +56,8 @@ type Upload struct {
 	Written bool
 	// RequestedPath is the path the client asked for, for the commit message
 	RequestedPath string
+	// Replaced is true when the file was overwritten with its new version (a replace)
+	Replaced bool
 }
 
 // Receive stores the bytes of a registered file: the whole file (rng nil) or the chunk at the
@@ -203,7 +205,16 @@ func (m *Manager) complete(r *Reservation) (*Upload, error) {
 		m.tm.UnlockFS()
 		return nil, &Error{Kind: KindConflict, Reason: ConflictState, Message: "the registration ended during the upload"}
 	}
-	target, done, created, rej := m.completionPath(cur)
+	var target string
+	var done, created bool
+	var rej *rejection
+	replace := cur.Mode == ModeReplace && cur.Outcome == OutcomeReplace
+	if replace {
+		target, done, created, rej = m.replacePath(cur)
+		replace = cur.Outcome == OutcomeReplace
+	} else {
+		target, done, created, rej = m.completionPath(cur)
+	}
 	if rej != nil {
 		cur.State, cur.Reason, cur.Message, cur.Received, cur.UpdatedAt = StateRejected, rej.reason, rej.message, 0, m.now().UTC()
 		m.mu.Lock()
@@ -258,7 +269,7 @@ func (m *Manager) complete(r *Reservation) (*Upload, error) {
 	if movedAtCompletion {
 		metrics.ReservationRenames.WithLabelValues("completion").Inc()
 	}
-	return &Upload{Result: *res, Completed: true, Written: !done, RequestedPath: cur.RequestedPath}, nil
+	return &Upload{Result: *res, Completed: true, Written: !done, RequestedPath: cur.RequestedPath, Replaced: replace && !done}, nil
 }
 
 // completionPath checks the path of a reservation again at completion, see

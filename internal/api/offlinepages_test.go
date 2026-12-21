@@ -56,7 +56,7 @@ func headsOf(doc *automerge.Doc) []string {
 
 // adopt re-keys a client's local copy of a page with the answer of its registration, as clients
 // do, and connects it
-func (c *testClient) adopt(doc *automerge.Doc, res *reservations.Result) {
+func (c *testClient) adopt(doc *automerge.Doc, res *ReservationResult) {
 	c.t.Helper()
 	c.mu.Lock()
 	c.doc, c.epoch = doc, res.Epoch

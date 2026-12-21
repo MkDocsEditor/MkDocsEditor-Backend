@@ -3689,7 +3689,9 @@ paths:
           description: |
             The last chunk: the file was checked, written, committed and is in the tree. The
             resource, or the reservation's result in the rare case that the file left the tree
-            right away
+            right away. A replace may end elsewhere than registered (the file changed or was
+            deleted during the upload): the resource's path tells, and a repeated registration
+            answers `done` with `keptBoth` or `recreated`.
           headers:
             Reservation-Received:
               schema:
@@ -4858,7 +4860,22 @@ components:
         mode:
           type: string
           enum: [ create, replace ]
-          description: "Files: only `create` yet"
+          description: |
+            Files: `create` (the default) or `replace`, a new version of the file the client
+            knew at `path`, which needs `base` and takes no `documents`
+            (docs/offline-resources.md section 14). The server checks the base version at
+            registration and again at the last chunk: still there, the file is overwritten at
+            its path (also after a move, `path` is then where it is now) and keeps its id;
+            another version, the new one is kept next to it (`keptBoth`, a `-2` path); the file
+            is gone, the new version brings it back at its old path (`recreated`).
+        base:
+          type: object
+          required: [ sha256 ]
+          description: "Files with mode `replace` (required): the version the client replaced"
+          properties:
+            sha256:
+              type: string
+              pattern: "^[0-9a-f]{64}$"
         documentState:
           type: string
           format: byte
@@ -4875,6 +4892,30 @@ components:
           description: "Files and pages: the pages the client inserted links to this item into, for the rewrite when the item gets another path. Not for folders"
           items:
             $ref: "#/components/schemas/ReservationDocument"
+    KeptBothVersion:
+      type: object
+      required: [ id, path, sha256, size, modtime ]
+      description: |
+        A replace whose file had another version than its `base`: that version stays, the new
+        one goes to the result's `path` next to it, and the links stay on the other version.
+        The version as it was when the server decided, for the notice.
+      properties:
+        id:
+          type: string
+        path:
+          type: string
+        sha256:
+          type: string
+        size:
+          type: integer
+          format: int64
+        modtime:
+          type: string
+          format: date-time
+        changedBy:
+          description: "The author of its last commit; absent without git"
+          allOf:
+            - $ref: "#/components/schemas/HistoryAuthor"
     ReservationRequest:
       type: object
       required: [ items ]
@@ -4920,6 +4961,11 @@ components:
           items:
             type: string
           description: "Pages, `done`: the heads the server adopted, those of the bytes of the first registration (also in the answer to a repeated one). The client writes them as its server heads"
+        keptBoth:
+          $ref: "#/components/schemas/KeptBothVersion"
+        recreated:
+          type: boolean
+          description: "A replace whose file had been deleted: the new version brings it back at its old path"
         reason:
           type: string
           enum: [ too-large, quota, invalid-name, blocked, page-deleted, parent-is-file, foreign-actor, foreign-reservation, changed, invalid-document, page-rejected, uuid-exists, internal ]

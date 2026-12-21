@@ -50,7 +50,7 @@ func fileItem(id string, path string, data []byte, documents ...reservations.Doc
 }
 
 // register sends POST /reservations/ and returns the results; the status must be 200
-func (e *syncEnv) register(user string, items ...reservations.Item) []*reservations.Result {
+func (e *syncEnv) register(user string, items ...reservations.Item) []*ReservationResult {
 	e.t.Helper()
 	rec := e.registerRaw(user, reservations.RegisterRequest{Device: "Pixel 8", Items: items})
 	if rec.Code != http.StatusOK {

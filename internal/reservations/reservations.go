@@ -235,15 +235,48 @@ type Reservation struct {
 	Documents []DocumentLink
 	Renamed   bool
 	// Epoch and Heads are those of a page at its adoption
-	Epoch     string
-	Heads     []string
+	Epoch string
+	Heads []string
+	// Mode is create or replace; Base is the sha256 of the version a replace replaces
+	Mode string
+	Base string
+	// Outcome is what a replace does, see the Outcome constants; KeptBoth is the version that
+	// was there when the server kept both
+	Outcome   string
+	KeptBoth  *KeptBoth
 	CreatedAt time.Time
 	UpdatedAt time.Time
 }
 
-// pending reports whether the reservation is still on its way (it holds its path)
+// Outcomes of a replace, see docs/offline-resources.md sections 12 and 14
+const (
+	// OutcomeReplace overwrites the file at Path, which had the base version when it was checked
+	OutcomeReplace = "replace"
+	// OutcomeKeptBoth stores the new version at a new path (beet-2.jpg): the file had changed
+	OutcomeKeptBoth = "kept-both"
+	// OutcomeRecreated stores the new version at the old path: the file had been deleted
+	OutcomeRecreated = "recreated"
+)
+
+// KeptBoth is the version of a file that a replace did not overwrite because it had changed
+type KeptBoth struct {
+	// ID and Path are those of the file when the server decided
+	ID      string    `json:"id"`
+	Path    string    `json:"path"`
+	SHA256  string    `json:"sha256"`
+	Size    int64     `json:"size"`
+	ModTime time.Time `json:"modtime"`
+}
+
+// pending reports whether the reservation is still on its way
 func (r *Reservation) pending() bool {
 	return r.State == StateRegistered || r.State == StateReceiving
+}
+
+// holdsPath reports whether the reservation reserves its path: a pending file that is new
+// there. A replace of the file at its path reserves nothing, the file is there.
+func (r *Reservation) holdsPath() bool {
+	return r.pending() && (r.Mode != ModeReplace || r.Outcome != OutcomeReplace)
 }
 
 // counts reports whether the reservation counts towards the file limits of its account: pending
@@ -257,6 +290,10 @@ func (r *Reservation) clone() *Reservation {
 	c := *r
 	c.Documents = append([]DocumentLink(nil), r.Documents...)
 	c.Heads = append([]string(nil), r.Heads...)
+	if r.KeptBoth != nil {
+		kb := *r.KeptBoth
+		c.KeptBoth = &kb
+	}
 	return &c
 }
 
@@ -365,6 +402,13 @@ CREATE TABLE rename_records (
 ALTER TABLE reservations ADD COLUMN epoch TEXT NOT NULL DEFAULT '';
 ALTER TABLE reservations ADD COLUMN heads TEXT NOT NULL DEFAULT '[]';
 `,
+	// 4: replacing files
+	`
+ALTER TABLE reservations ADD COLUMN mode TEXT NOT NULL DEFAULT 'create';
+ALTER TABLE reservations ADD COLUMN base TEXT NOT NULL DEFAULT '';
+ALTER TABLE reservations ADD COLUMN outcome TEXT NOT NULL DEFAULT '';
+ALTER TABLE reservations ADD COLUMN kept_both TEXT NOT NULL DEFAULT '';
+`,
 }
 
 // Open opens (and creates) the reservations of the state directory and cleans up what a crash
@@ -455,18 +499,20 @@ func migrate(db *sql.DB) error {
 // load reads the table into memory
 func (m *Manager) load() error {
 	rows, err := m.db.Query(`SELECT reservation_id, account_id, type, requested_path, path, state, reason, message,
-		sha256, size, mime_type, received, device, documents, renamed, epoch, heads, created_at, updated_at FROM reservations`)
+		sha256, size, mime_type, received, device, documents, renamed, epoch, heads, mode, base, outcome, kept_both,
+		created_at, updated_at FROM reservations`)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = rows.Close() }()
 	for rows.Next() {
 		r := &Reservation{}
-		var documents, heads string
+		var documents, heads, keptBoth string
 		var renamed int
 		var created, updated int64
 		if err = rows.Scan(&r.ReservationID, &r.AccountID, &r.Type, &r.RequestedPath, &r.Path, &r.State, &r.Reason, &r.Message,
-			&r.SHA256, &r.Size, &r.MimeType, &r.Received, &r.Device, &documents, &renamed, &r.Epoch, &heads, &created, &updated); err != nil {
+			&r.SHA256, &r.Size, &r.MimeType, &r.Received, &r.Device, &documents, &renamed, &r.Epoch, &heads,
+			&r.Mode, &r.Base, &r.Outcome, &keptBoth, &created, &updated); err != nil {
 			return err
 		}
 		if err = json.Unmarshal([]byte(documents), &r.Documents); err != nil {
@@ -475,10 +521,15 @@ func (m *Manager) load() error {
 		if err = json.Unmarshal([]byte(heads), &r.Heads); err != nil {
 			log.Printf("Reservation %s: the heads of its page cannot be read: %v", r.ReservationID, err)
 		}
+		if keptBoth != "" {
+			if err = json.Unmarshal([]byte(keptBoth), &r.KeptBoth); err != nil {
+				log.Printf("Reservation %s: the version it kept cannot be read: %v", r.ReservationID, err)
+			}
+		}
 		r.Renamed = renamed != 0
 		r.CreatedAt, r.UpdatedAt = time.UnixMilli(created).UTC(), time.UnixMilli(updated).UTC()
 		m.items[r.ReservationID] = r
-		if r.pending() {
+		if r.holdsPath() {
 			m.reserved[r.Path] = r.ReservationID
 		}
 	}
@@ -505,18 +556,32 @@ func (m *Manager) saveLocked(r *Reservation) error {
 	if r.Renamed {
 		renamed = 1
 	}
+	keptBoth := ""
+	if r.KeptBoth != nil {
+		data, err := json.Marshal(r.KeptBoth)
+		if err != nil {
+			return err
+		}
+		keptBoth = string(data)
+	}
+	mode := r.Mode
+	if mode == "" {
+		mode = ModeCreate
+	}
 	if _, err = m.db.Exec(`INSERT OR REPLACE INTO reservations (reservation_id, account_id, type, requested_path, path, state,
-		reason, message, sha256, size, mime_type, received, device, documents, renamed, epoch, heads, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		reason, message, sha256, size, mime_type, received, device, documents, renamed, epoch, heads, mode, base, outcome,
+		kept_both, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		r.ReservationID, r.AccountID, r.Type, r.RequestedPath, r.Path, r.State, r.Reason, r.Message, r.SHA256, r.Size,
-		r.MimeType, r.Received, r.Device, string(documents), renamed, r.Epoch, string(heads), r.CreatedAt.UnixMilli(), r.UpdatedAt.UnixMilli()); err != nil {
+		r.MimeType, r.Received, r.Device, string(documents), renamed, r.Epoch, string(heads), mode, r.Base, r.Outcome,
+		keptBoth, r.CreatedAt.UnixMilli(), r.UpdatedAt.UnixMilli()); err != nil {
 		return err
 	}
-	if old := m.items[r.ReservationID]; old != nil && old.pending() && m.reserved[old.Path] == r.ReservationID {
+	if old := m.items[r.ReservationID]; old != nil && old.holdsPath() && m.reserved[old.Path] == r.ReservationID {
 		delete(m.reserved, old.Path)
 	}
 	m.items[r.ReservationID] = r
-	if r.pending() {
+	if r.holdsPath() {
 		m.reserved[r.Path] = r.ReservationID
 	}
 	return nil
@@ -527,7 +592,7 @@ func (m *Manager) deleteLocked(id string) error {
 	if _, err := m.db.Exec(`DELETE FROM reservations WHERE reservation_id = ?`, id); err != nil {
 		return err
 	}
-	if old := m.items[id]; old != nil && old.pending() && m.reserved[old.Path] == id {
+	if old := m.items[id]; old != nil && old.holdsPath() && m.reserved[old.Path] == id {
 		delete(m.reserved, old.Path)
 	}
 	delete(m.items, id)

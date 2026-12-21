@@ -1,7 +1,8 @@
 # Offline files and pages (design draft)
 
 Status: agreed design. Implemented: B1 (file reservations in the backend), B2 (rename records
-and the link rewrite worker) and B3 (pages and folders created offline), section 23; the exact API is in `openapi-description.yaml`. Written by the backend session together with the
+and the link rewrite worker), B3 (pages and folders created offline) and B4 (replace, conditional
+delete, the list of linked files), section 23; the exact API is in `openapi-description.yaml`. Written by the backend session together with the
 Android and web sessions. Companion design: [pdf.md](pdf.md).
 
 MkDocsEditor must be usable offline: that is why documents are Automerge documents. Text already
@@ -770,15 +771,30 @@ and **Try again**. Others see the failed state until the uploader acts or it exp
 ## 14. Replacing and deleting files offline
 
 **Replace** (a new version of an existing file, same path and id): `mode: "replace"` with
-`base: {"sha256": "…"}`, the hash of the version the client replaced. Clients that do not hold
-the old bytes download them first. The server hashes the current file on demand and compares at
-registration and again under the tree lock at the last chunk:
+`base: {"sha256": "…"}`, the hash of the version the client replaced, and `path` the path at
+which the client knew the file. Clients that do not hold the old bytes download them first. A
+replace takes no `documents`: the links stay as they are. The server finds the file (at `path`,
+or where the redirect table says it moved), hashes it on demand under the tree lock and compares
+at registration and again under the tree lock at the last chunk:
 
-- base matches → `registered`; on completion the file is replaced atomically
-  (`ReplaceResource`), links and id stay;
-- base differs, the file moved or was deleted → section 12. For keep-both the server answers
-  `registered` with `renamed: true` and the `-2` path, and `details.keptBoth` with the current
-  version (size, modtime, uploader of the last change) for the notice.
+- the new version is there already → `done` at once;
+- base matches → `registered` with the file's current `path` and `id` (`renamed: true` if it
+  moved). Such a registration holds no path: the file is there, nothing else can be created at
+  it, and a move of the file takes the registration along. On completion the file is replaced
+  atomically at its path, links and id stay, the commit is "Replace <path>";
+- base differs → keep both (section 12): `registered` with `renamed: true`, the next free name
+  next to the file (`beet-2.jpg`, also next to where the file moved to) and `keptBoth` with
+  the version that is there (`id`, `path`, `sha256`, `size`, `modtime`, and `changedBy`, the
+  author of its last commit) for the notice. This registration is a new file at the `-2` path:
+  it holds that path, and the links stay on the other version;
+- the file is gone (deleted, and no redirect leads to a file) → `registered` with
+  `recreated: true` at the old path (the next free name if something else is there now), a new
+  file like any other.
+
+At the last chunk the same check runs once more. A file that changed during the upload is kept
+both then, one that was deleted is brought back; the answer of the `PUT` is the resource at its
+path, and a repeated registration answers `done` with `keptBoth` or `recreated`. The commit
+message of these two says why the file is not at the replaced path.
 
 **Delete:** the client queues the delete with the hash the user saw and the backlinks it showed.
 On reconnect it fetches the backlinks again (section 12 if they grew), then sends

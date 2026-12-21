@@ -32,7 +32,21 @@ const (
 type (
 	// ReservationsResponse is the answer of POST /reservations/
 	ReservationsResponse struct {
-		Results []*reservations.Result `json:"results"`
+		Results []*ReservationResult `json:"results"`
+	}
+
+	// ReservationResult is the answer for one item, with who changed a version a replace kept
+	ReservationResult struct {
+		*reservations.Result
+		KeptBoth *KeptBothVersion `json:"keptBoth,omitempty"`
+	}
+
+	// KeptBothVersion is the version a replace did not overwrite, see
+	// docs/offline-resources.md section 12
+	KeptBothVersion struct {
+		reservations.KeptBoth
+		// ChangedBy is the author of its last commit, nil without git
+		ChangedBy *HistoryAuthor `json:"changedBy,omitempty"`
 	}
 
 	// Uploader is the account that registered a file
@@ -201,7 +215,30 @@ func (rs *RestService) postReservations(c *echo.Context) error {
 			rs.itemCreatedBy(user.ID, r.Type, abs)
 		}
 	}
-	return c.JSONPretty(http.StatusOK, &ReservationsResponse{Results: results}, jsonIndent)
+	response := &ReservationsResponse{Results: make([]*ReservationResult, 0, len(results))}
+	for _, r := range results {
+		response.Results = append(response.Results, rs.reservationResult(r))
+	}
+	return c.JSONPretty(http.StatusOK, response, jsonIndent)
+}
+
+// reservationResult adds the author of the last change of a version a replace kept
+func (rs *RestService) reservationResult(r *reservations.Result) *ReservationResult {
+	out := &ReservationResult{Result: r}
+	if r.KeptBoth == nil {
+		return out
+	}
+	out.KeptBoth = &KeptBothVersion{KeptBoth: *r.KeptBoth}
+	if rs.git != nil {
+		commits, err := rs.git.Repo().FileHistory(r.KeptBoth.Path, 1)
+		if err != nil {
+			log.Printf("Unable to read the history of %s: %v", r.KeptBoth.Path, err)
+		} else if len(commits) > 0 {
+			author := rs.historyAuthor(commits[0].Author)
+			out.KeptBoth.ChangedBy = &author
+		}
+	}
+	return out
 }
 
 // HEAD /reservations/:id/: how many bytes the server has
@@ -262,7 +299,18 @@ func (rs *RestService) putReservationContent(c *echo.Context) error {
 	if upload.Completed && upload.Resource != nil {
 		// also when the file was there already: after a crash or a failed commit, the retry
 		// finds it with the same sha256 and commits it now (a commit without changes is none)
-		rs.commitTreeWithBody(user, "Upload %s", uploadCommitBody(upload.RequestedPath, upload.Resource.RelPath), upload.Resource.Path)
+		switch {
+		case upload.Replaced:
+			rs.commitTreeWithBody(user, "Replace %s", "", upload.Resource.Path)
+		case upload.KeptBoth != nil:
+			rs.commitTreeWithBody(user, "Upload %s", "A new version of "+upload.KeptBoth.Path+
+				", kept next to it: that file was changed meanwhile.", upload.Resource.Path)
+		case upload.Recreated:
+			rs.commitTreeWithBody(user, "Upload %s", "A new version of "+upload.RequestedPath+
+				", which was deleted meanwhile.", upload.Resource.Path)
+		default:
+			rs.commitTreeWithBody(user, "Upload %s", uploadCommitBody(upload.RequestedPath, upload.Resource.RelPath), upload.Resource.Path)
+		}
 	}
 	if upload.Resource == nil {
 		return c.JSONPretty(status, upload.Result, jsonIndent)
