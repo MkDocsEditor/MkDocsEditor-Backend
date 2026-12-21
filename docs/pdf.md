@@ -208,7 +208,9 @@ Written with the Android session.
 1. A `PrintPageUseCase`, independent of the editor (the file browser entry points have no
    editor screen), builds the HTML and the resource loader from the tree and
    `PreviewFileCache`, i.e. `EditorResources` outside the editor ViewModel. The page text comes
-   from the Automerge copy if there is one, else from `DocumentContentEntity`.
+   from the open editor session when printing from the editor (the stored copy is persisted
+   with a debounce, so it can miss the last seconds of typing); otherwise from the Automerge
+   copy if there is one, else from `DocumentContentEntity`.
 2. It renders into a WebView that has no window, as Android's guide "Printing HTML documents"
    does (`WebView(activity)`, `loadDataWithBaseURL`, `createPrintDocumentAdapter` in
    `onPageFinished`). The use case keeps a strong reference to the WebView until the job

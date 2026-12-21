@@ -517,12 +517,23 @@ open.
 Written with the Android session. Paths: `app/…` = `app/src/main/java/de/markusressel/mkdocseditor/`,
 `rest/…` = `rest/src/main/java/de/markusressel/mkdocsrestclient/`.
 
-- **Staging store**, per server scope (`WikiScope`): the bytes as files in
-  `<scope dir>/pending/<sha256>`, and one `StagedUploadEntity` per `uploadId` in the per-scope
-  ObjectBox `WikiDatabase` with the fields of section 4. It follows the scope switch for free,
-  and its queries feed the uploads screen and the per-file badges as flows. A scope is one
-  server and account, so staged files of another account wait in their scope until that
-  account is active again (section 4).
+- **Staging store**, per server scope (`WikiScope`): one `StagedUploadEntity` per `uploadId` in
+  the per-scope ObjectBox `WikiDatabase` with the fields of section 4, plus `origin` (server)
+  and `account`. It follows the scope switch for free, and its queries feed the uploads screen
+  and the per-file badges as flows. The bytes are files in `filesDir/pending-<directory>/<sha256>`,
+  next to `automerge-<directory>`; the legacy scope `ScopeDirectories.EXISTING` uses
+  `filesDir/pending`. EXISTING can hold data of several servers (that is why `StoredDocument`
+  has `origin`), so the worker and the gate only take records of the current origin and
+  account, even inside one scope. Blobs are shared by sha256, so a blob is deleted only when no
+  record references it. Staged files of another account wait until that account is active
+  again (section 4).
+- **Removing a server** (`WikiScope.forget(backendId, origin)`): the confirmation counts staged
+  files too, next to `unsyncedPages()` ("N pages hold edits and M files are not uploaded yet,
+  which removing this server would lose"; `BackendConfigEditViewModel` →
+  `DeleteBackendConfigUseCase`). `forget()` removes that server's `StagedUploadEntity` records
+  and their blobs (in EXISTING only the records of that origin), and `deleteUnused()` also
+  removes the `pending-<directory>` folders of unused scopes at the next start. Signing out or
+  switching accounts deletes nothing (section 4); only removing the server does.
 - **Insert:** `UploadFilesUseCase` splits into *stage* (shrink, hash, store, choose the name
   against the tree plus the staging store, insert the Markdown) and *send* (the worker). The
   "append images" button (PR #254), the resource picker's Upload tab and the file browser
