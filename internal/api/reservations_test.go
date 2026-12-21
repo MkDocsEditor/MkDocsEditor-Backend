@@ -142,6 +142,25 @@ func errorReason(t *testing.T, rec *httpRecorder) string {
 	return reason
 }
 
+// existsAnswer checks a 409 exists answer: its details.path, and details.reserved true exactly
+// when reserved
+func existsAnswer(t *testing.T, what string, rec *httpRecorder, wantPath string, reserved bool) {
+	t.Helper()
+	if rec.Code != http.StatusConflict {
+		t.Errorf("%s = %d %s, want 409", what, rec.Code, rec.Body.String())
+		return
+	}
+	var er ErrorResult
+	if err := json.Unmarshal(rec.bytes(), &er); err != nil {
+		t.Fatalf("%s: error answer %q: %v", what, rec.Body.String(), err)
+	}
+	flag, present := er.Details["reserved"]
+	if er.Details["reason"] != collab.MoveReasonExists || er.Details["path"] != wantPath ||
+		reserved && flag != true || !reserved && present {
+		t.Errorf("%s: details %v, want path %s and reserved %v", what, er.Details, wantPath, reserved)
+	}
+}
+
 // The reservations need a login; the MCP upload URL below /uploads/ still works without one
 func TestReservationsNeedLogin(t *testing.T) {
 	e := newSyncEnv(t)
@@ -485,17 +504,20 @@ func TestReservationBlocksCreation(t *testing.T) {
 	if resp.StatusCode != http.StatusConflict {
 		t.Errorf("POST /resource/ at a reserved path = %d", resp.StatusCode)
 	}
-	if rec := e.doBody(http.MethodPost, "/section/", "alice", `{"parent":"`+guide+`","name":"new.png"}`); rec.Code != http.StatusConflict {
-		t.Errorf("POST /section/ at a reserved path = %d", rec.Code)
-	}
+	existsAnswer(t, "POST /section/ at a reserved path",
+		e.doBody(http.MethodPost, "/section/", "alice", `{"parent":"`+guide+`","name":"new.png"}`), "guide/new.png", true)
+	existsAnswer(t, "POST /section/ at an existing file",
+		e.doBody(http.MethodPost, "/section/", "alice", `{"parent":"`+guide+`","name":"image.png"}`), "guide/image.png", false)
+	existsAnswer(t, "rename onto a reserved path",
+		e.doBody(http.MethodPut, "/resource/"+e.docID("guide/image.png")+"/", "alice", `{"name":"new.png"}`), "guide/new.png", true)
+	existsAnswer(t, "move onto an existing file",
+		e.doBody(http.MethodPost, "/move/", "alice", `{"type":"resource","id":"`+e.docID("guide/image.png")+`","parent":"`+wiki.RootSectionID+`","name":"index.md"}`), "index.md", false)
 	s := e.mcpSession(e.appToken("alice", "claude", auth.ScopeWrite))
 	if out, failed := callTool(t, s, "upload_resource", map[string]any{"path": "guide/new.png", "text": "x"}); !failed {
 		t.Errorf("MCP upload at a reserved path: %s", out)
 	}
 	rec := e.doBody(http.MethodPost, "/move/", "alice", `{"type":"resource","id":"`+e.docID("guide/image.png")+`","name":"new.png"}`)
-	if rec.Code != http.StatusConflict || errorReason(t, rec) != collab.MoveReasonExists {
-		t.Errorf("move onto a reserved path = %d %s", rec.Code, rec.Body.String())
-	}
+	existsAnswer(t, "move onto a reserved path", rec, "guide/new.png", true)
 
 	// cancelled by an admin: the path is free again
 	if rec = e.doBody(http.MethodDelete, "/reservations/"+id+"/", "alice", ""); rec.Code != http.StatusNoContent {
@@ -529,9 +551,8 @@ func TestReservationBlocksCreation(t *testing.T) {
 	}
 	e.tm.CreateItemTree()
 	move := func(body string) *httpRecorder { return e.doBody(http.MethodPost, "/move/", "alice", body) }
-	if rec = move(`{"type":"resource","id":"` + e.docID("guide/image.png") + `","parent":"` + wiki.RootSectionID + `","name":"neu"}`); rec.Code != http.StatusConflict {
-		t.Errorf("a file onto a needed folder = %d %s", rec.Code, rec.Body.String())
-	}
+	existsAnswer(t, "a file onto a needed folder",
+		move(`{"type":"resource","id":"`+e.docID("guide/image.png")+`","parent":"`+wiki.RootSectionID+`","name":"neu"}`), "neu", true)
 	if rec = move(`{"type":"section","id":"` + guide + `","parent":"` + wiki.RootSectionID + `","name":"neu"}`); rec.Code != http.StatusConflict ||
 		errorReason(t, rec) != collab.MoveReasonExists || !strings.Contains(rec.Body.String(), "neu/image.png") {
 		t.Errorf("a folder whose image lands on the reserved path = %d %s", rec.Code, rec.Body.String())

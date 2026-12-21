@@ -277,7 +277,7 @@ func (s *SyncServer) validateMove(lookup *references.TreeLookup, req *MoveReques
 	} else if reserved != "" {
 		// a reserved path is taken: a file is on its way there, see docs/offline-resources.md
 		return nil, &MoveError{Kind: MoveConflict, Message: reserved + " is reserved for a file on its way",
-			Details: map[string]any{"reason": MoveReasonExists, "path": reserved}}
+			Details: map[string]any{"reason": MoveReasonExists, "path": reserved, "reserved": true}}
 	}
 
 	return &moveOp{

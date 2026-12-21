@@ -44,6 +44,27 @@ var (
 	ErrNotFound = errors.New("item not found")
 )
 
+// ExistsError is the ErrAlreadyExists of a creation: Path, relative to the docs folder, is taken.
+// Reserved is true when no file is there, but a file on its way to the server holds the path or
+// needs it as its folder (docs/offline-resources.md section 9).
+type ExistsError struct {
+	Name     string
+	Path     string
+	Reserved bool
+}
+
+func (e *ExistsError) Error() string {
+	if e.Reserved {
+		return fmt.Sprintf("%v: %s (reserved for a file on its way)", ErrAlreadyExists, e.Name)
+	}
+	return fmt.Sprintf("%v: %s", ErrAlreadyExists, e.Name)
+}
+
+// Unwrap makes errors.Is(err, ErrAlreadyExists) true
+func (e *ExistsError) Unwrap() error {
+	return ErrAlreadyExists
+}
+
 type (
 	Section struct {
 		Type        string      `json:"type"`
@@ -519,8 +540,11 @@ func (tm *TreeManager) newChildPath(parentSectionID string, fileName string, fol
 	if err != nil {
 		return "", err
 	}
-	if exists || tm.reserved != nil && tm.reserved(tm.relPath(filePath), folder) {
-		return "", fmt.Errorf("%w: %s", ErrAlreadyExists, fileName)
+	if exists {
+		return "", &ExistsError{Name: fileName, Path: tm.relPath(filePath)}
+	}
+	if tm.reserved != nil && tm.reserved(tm.relPath(filePath), folder) {
+		return "", &ExistsError{Name: fileName, Path: tm.relPath(filePath), Reserved: true}
 	}
 	return filePath, nil
 }

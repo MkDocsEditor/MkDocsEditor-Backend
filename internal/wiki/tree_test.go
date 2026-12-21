@@ -285,7 +285,9 @@ func TestCreateRefusesReservedPaths(t *testing.T) {
 	if _, err := tm.CreateDocument(guide, "page"); !errors.Is(err, wiki.ErrAlreadyExists) {
 		t.Errorf("CreateDocument: %v", err)
 	}
-	if _, err := tm.CreateResource(guide, "needed", strings.NewReader("x")); !errors.Is(err, wiki.ErrAlreadyExists) {
+	_, err := tm.CreateResource(guide, "needed", strings.NewReader("x"))
+	var exists *wiki.ExistsError
+	if !errors.As(err, &exists) || !exists.Reserved || exists.Path != "guide/needed" {
 		t.Errorf("CreateResource at a needed folder: %v", err)
 	}
 	if _, err := tm.CreateSection(guide, "needed"); err != nil {
@@ -296,6 +298,11 @@ func TestCreateRefusesReservedPaths(t *testing.T) {
 	}
 	if want := "guide/free.png"; asked[len(asked)-1] != want {
 		t.Errorf("asked %v, want %s last", asked, want)
+	}
+	// a file that is there is not reserved
+	_, err = tm.CreateResource(guide, "free.png", strings.NewReader("x"))
+	if !errors.As(err, &exists) || exists.Reserved || exists.Path != "guide/free.png" {
+		t.Errorf("CreateResource at an existing file: %v", err)
 	}
 }
 

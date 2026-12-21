@@ -759,9 +759,12 @@ func bindErrorMessage(err *echo.HTTPError) string {
 // text of other errors can name server paths, so it is only logged.
 func (rs *RestService) ReturnError(c *echo.Context, e error) error {
 	var httpErr *echo.HTTPError
+	var existsErr *wiki.ExistsError
 	switch {
 	case errors.Is(e, wiki.ErrInvalidName):
 		return apiError(c, http.StatusBadRequest, CodeBadRequest, e.Error(), nil)
+	case errors.As(e, &existsErr):
+		return apiError(c, http.StatusConflict, CodeConflict, e.Error(), existsDetails(existsErr.Path, existsErr.Reserved))
 	case errors.Is(e, wiki.ErrAlreadyExists):
 		return apiError(c, http.StatusConflict, CodeConflict, e.Error(), nil)
 	case errors.Is(e, wiki.ErrNotFound):
@@ -772,6 +775,16 @@ func (rs *RestService) ReturnError(c *echo.Context, e error) error {
 	}
 	log.Printf("%s %s: %v", c.Request().Method, c.Request().URL.Path, e)
 	return c.JSONPretty(http.StatusInternalServerError, &ErrorResult{Name: "Unknown Error", Code: CodeInternal, Message: "internal error"}, jsonIndent)
+}
+
+// existsDetails are the details of a 409 for a taken path; reserved is set when a file on its
+// way to the server holds the path, see docs/offline-resources.md section 9
+func existsDetails(relPath string, reserved bool) map[string]any {
+	details := map[string]any{"reason": collab.MoveReasonExists, "path": relPath}
+	if reserved {
+		details["reserved"] = true
+	}
+	return details
 }
 
 // notFoundError writes a 404 response

@@ -598,6 +598,13 @@ mutexes are not reentrant). Move validation follows the same rule (`MoveReasonEx
 moved item may land on a reserved path, and no file or page, also none inside a moved folder,
 may take the folder a pending file needs; a folder may be moved there.
 
+**The answer** to such a create, rename or move is `409` with `details.reason: exists`,
+`details.path` (the taken path) and `details.reserved: true`. `reserved` is absent when an item
+is there, so a client tells "a file is on its way here" from "something is here" without asking
+`GET /reservations/`. The tree manager returns a `wiki.ExistsError` (it wraps
+`ErrAlreadyExists`) with `Path` and `Reserved`, which `ReturnError` turns into these details;
+creations answer them now for taken paths too, which had no details before.
+
 **Links to pending files move** like links to files that are there: the move engine's tree lookup
 (`references.TreeLookup.Pending`) treats reserved paths as existing targets. A page that moves
 alone keeps pointing at the pending file (`bilder/x.jpg` becomes `../garten/bilder/x.jpg`), and

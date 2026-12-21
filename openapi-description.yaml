@@ -2642,7 +2642,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          $ref: "#/components/responses/Conflict"
+          $ref: "#/components/responses/Exists"
 
   /section/{sectionId}/:
     parameters:
@@ -2694,7 +2694,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          $ref: "#/components/responses/Conflict"
+          $ref: "#/components/responses/Exists"
     delete:
       summary: "Delete a section"
       description: |
@@ -2746,7 +2746,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          $ref: "#/components/responses/Conflict"
+          $ref: "#/components/responses/Exists"
 
   /document/{documentId}/:
     parameters:
@@ -2797,7 +2797,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          $ref: "#/components/responses/Conflict"
+          $ref: "#/components/responses/Exists"
     delete:
       summary: "Delete a document"
       description: |
@@ -3401,7 +3401,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          $ref: "#/components/responses/Conflict"
+          $ref: "#/components/responses/Exists"
     delete:
       summary: "Delete a resource"
       operationId: deleteResource
@@ -3477,7 +3477,7 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          $ref: "#/components/responses/Conflict"
+          $ref: "#/components/responses/Exists"
         "413":
           description: "The file is larger than `server.maxUploadBytes` (code `payload-too-large`, `details.maxBytes`)"
           content:
@@ -4059,7 +4059,11 @@ paths:
         "404":
           $ref: "#/components/responses/NotFound"
         "409":
-          description: "The new path exists (`details.reason: exists`, `details.path`)"
+          description: |
+            The new path is taken (`details.reason: exists`, `details.path`). `details.reserved` is
+            `true` when no item is there but a file registered offline is on its way to the path,
+            or needs it as its folder (docs/offline-resources.md section 9); it is absent when an
+            item is there.
           content:
             application/json:
               schema:
@@ -4696,6 +4700,16 @@ components:
             $ref: "#/components/schemas/Error"
     Conflict:
       description: "The target already exists, or clients are connected to the document"
+      content:
+        application/json:
+          schema:
+            $ref: "#/components/schemas/Error"
+    Exists:
+      description: |
+        The path is taken (`details.reason: exists`, `details.path`, relative to the docs
+        folder). `details.reserved` is `true` when no item is there but a file registered offline
+        is on its way to the path, or needs it as its folder (docs/offline-resources.md section
+        9); it is absent when an item is there.
       content:
         application/json:
           schema:
