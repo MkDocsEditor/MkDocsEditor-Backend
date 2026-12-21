@@ -6,10 +6,8 @@ server:
   # (optional) defaults to 7413
   port: 7413
   # (optional) Shown by the clients in onboarding screens (GET /server-info/). Default: the
-  # host of wikiUrl, else of auth.clientUrl, else of the request.
+  # host of auth.clientUrl, else of the request.
   #instanceName: "My Wiki"
-  # (optional) The published MkDocs site, reported by GET /server-info/
-  #wikiUrl: "https://wiki.mycompany.com"
   # (optional) The public base URL of this API including the /api prefix every route is
   # served under, put into the links that connect the Android app. Default: derived from the
   # request (scheme from trusted proxies, Host header, /api).
@@ -52,7 +50,7 @@ server:
   #  # The push services the server sends to. Push is off without any.
   #  allowedHosts:
   #    - "ntfy.example.com"
-  #  # Default: backendUrl, else wikiUrl
+  #  # Default: backendUrl, else auth.clientUrl
   #  subject: "mailto:admin@example.com"
   #  disabled: false
   # (optional) 3D models: .scad renders with OpenSCAD and PNG thumbnails of .stl and .scad

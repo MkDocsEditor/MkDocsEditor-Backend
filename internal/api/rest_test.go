@@ -211,7 +211,7 @@ func TestRestDocumentLifecycle(t *testing.T) {
 	rec := e.doJSON(http.MethodPost, "/document/", NewItemRequest{Parent: wiki.RootSectionID, Name: "todo"})
 	expectStatus(t, rec, http.StatusOK)
 	doc := decode[wiki.Document](t, rec)
-	if doc.Name != "todo" || doc.SubURL != "todo/" {
+	if doc.Name != "todo" {
 		t.Fatalf("unexpected document: %+v", doc)
 	}
 	expectStatus(t, e.doJSON(http.MethodPost, "/document/", NewItemRequest{Parent: wiki.RootSectionID, Name: "todo"}), http.StatusConflict)

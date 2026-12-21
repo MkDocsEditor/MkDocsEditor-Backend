@@ -157,13 +157,15 @@ with `make updatePreview`. It applies under `@media print`:
 - **Links:** external links show their URL after the text (`a[href^="http"]::after`). Links
   to other wiki pages must never keep the preview's URL: on Android they resolve against the
   fake origin `https://mkdocs-preview.invalid` (`PreviewPage.HOST`), on web against the app.
-  `prepareForPrint` therefore rewrites them to the published URL when `wikiUrl` is set, and
-  otherwise drops the `href` and keeps the text. Image URLs do not matter: images are embedded.
+  `prepareForPrint` therefore rewrites them to the page in the web client,
+  `<webClientUrl>/document/<id>` of the link's target (`webClientUrl` of `GET /server-info/`).
+  Without a known web client URL, or when the target does not resolve to a document of the
+  tree, it drops the `href` and keeps the text. Image URLs do not matter: images are embedded.
 - **Header block (optional, on by default):** the page title, and below it in small print the
-  page path, "last changed <date>" and the published URL of the page when `wikiUrl` is set.
-  It comes from the tree, which the clients have offline: the date is the document's
-  `modtime` (the tree has no author offline), the URL is `wikiUrl` joined with the document's
-  `url` field (the site-relative path MkDocs serves it at). The front matter is not printed.
+  page path, "last changed <date>" and a link to the page in the web client,
+  `<webClientUrl>/document/<id>`, when the web client URL is known. It comes from the tree,
+  which the clients have offline: the date is the document's `modtime` (the tree has no author
+  offline), the link uses the document's `id`. The front matter is not printed.
 - **3D models:** the still (`GET /resource/{id}/thumbnail/?size=1024`) in place of the viewer,
   with the file name below it.
 - **Not supported in the source:** mermaid and KaTeX do not render on screen either; they
@@ -179,7 +181,7 @@ prepareForPrint(root: HTMLElement, options: {
   resolveImage(src: string): Promise<string | null>,  // URL to show, null: not available
   modelStill(src: string): Promise<string | null>,
   header?: { title: string, path: string, changed?: string, url?: string },
-  wikiUrl?: string,
+  // and what it needs to link a page by its id to the web client (see Links above)
 }): Promise<{ missingImages: string[] }>
 ```
 
@@ -325,7 +327,8 @@ Phase 2. One print job with all pages of a section, in the tree order the client
   to anchors in the PDF.
 - Every page starts on a new sheet (`break-before: page`), with its own header block.
 - Links between pages of the section become anchors inside the PDF. Links to pages outside the
-  section get the published URL (with `wikiUrl`) or stay text.
+  section link to the page in the web client, `<webClientUrl>/document/<id>` of their
+  target, or stay text without a web client URL or a target in the tree.
 - **Order:** the folder's index page first (`index.md`, else `README.md`), then its subfolders
   by name, each recursively with the same rule, then the other pages by title. Both clients
   implement exactly this (web: `folderDocuments` in `src/services/folderPrint.ts`).
@@ -354,7 +357,7 @@ fine for these limits.
 
 The chosen design needs **no backend change**. It uses only existing endpoints: the tree,
 `GET /resource/{id}/content/`, `GET /resource/{id}/thumbnail/` for model stills and smaller
-images, the page metadata, and `wikiUrl` from `GET /server-info/`.
+images, the page metadata, and `webClientUrl` from `GET /server-info/`.
 
 Backend work only comes with section 9.
 

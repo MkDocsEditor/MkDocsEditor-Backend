@@ -156,7 +156,7 @@ server at `/api/mcp`, see [docs/mcp.md](docs/mcp.md); they log in with OAuth, se
 [docs/oauth.md](docs/oauth.md).
 
 Every route is served under the prefix `/api` (`/api/server-info/`, `/api/document/{id}/ws/`),
-so the web client, the MkDocs site and the API can share one host. Point `server.backendUrl`
+so the web client and the API can share one host. Point `server.backendUrl`
 at the public URL including `/api`. The only exception is the OAuth metadata under
 `/.well-known/oauth-protected-resource`, `/.well-known/oauth-authorization-server` and
 `/.well-known/openid-configuration`: the backend answers it at the root as well, where MCP

@@ -673,7 +673,7 @@ The tree objects (`GET /section/`, `GET /section/{id}/`, `GET /document/{id}/`,
 | Resource | `model` | true when `GET /resource/{id}/model/` returns it as STL, see [models.md](models.md) |
 | Resource | `modelRevision` | only with `model`: changes whenever the model or its thumbnail changes, see [models.md](models.md) |
 
-Existing fields (`filesize`, `modtime`, `url` of documents) stay.
+Existing fields (`filesize`, `modtime`) stay.
 
 `kind` by MIME type: `image/*` is `image`, `video/*` `video`, `audio/*` `audio`,
 `application/pdf` `pdf`, `text/*`, `application/json`, `application/xml`,
@@ -777,8 +777,8 @@ Clients switch on `code` and `details.reason`.
   A width is only written when the image is wider than the chosen width, so a small image
   is never scaled up; if the image width cannot be read, the width is written anyway. The
   device remembers the last chosen size. The reference parser ignores the `{ … }` after the
-  destination, so references, backlinks and moves work as before. The built MkDocs site
-  needs the `attr_list` extension in `mkdocs.yml` for the width to apply there.
+  destination, so references, backlinks and moves work as before. A MkDocs build of the
+  wiki needs the `attr_list` extension in `mkdocs.yml` for the width to apply there.
 - **Backlinks ("used by")** for documents, sections and resources, linking to the source
   line. Show them in the delete confirmation too ("3 pages use this image").
 - **Outgoing references** of the open document, with broken ones highlighted.

@@ -6,11 +6,9 @@ type (
 	ServerConfiguration struct {
 		Host string `yaml:"host"`
 		Port int    `yaml:"port"`
-		// InstanceName is shown by clients in onboarding screens (default: host of WikiURL,
-		// else of auth.clientUrl, else of the request)
+		// InstanceName is shown by clients in onboarding screens (default: host of
+		// auth.clientUrl, else of the request)
 		InstanceName string `yaml:"instanceName"`
-		// WikiURL is the published MkDocs site, reported by GET /server-info/
-		WikiURL string `yaml:"wikiUrl"`
 		// BackendURL is the public base URL of this API, used in connect links (default:
 		// derived from the request)
 		BackendURL string `yaml:"backendUrl"`
@@ -79,7 +77,7 @@ type (
 		// Without any, push is off.
 		AllowedHosts []string `yaml:"allowedHosts"`
 		// Subject is the contact in the VAPID tokens, a mailto: or https: URL
-		// (default: backendUrl, else wikiUrl, else mailto:mkdocseditor@localhost)
+		// (default: backendUrl, else auth.clientUrl, else mailto:mkdocseditor@localhost)
 		Subject string `yaml:"subject"`
 	}
 

@@ -21,7 +21,6 @@ type (
 		Version         string        `json:"version"`
 		ProtocolVersion int           `json:"protocolVersion"`
 		BackendURL      *string       `json:"backendUrl"`
-		WikiURL         *string       `json:"wikiUrl"`
 		WebClientURL    *string       `json:"webClientUrl"`
 		SetupRequired   bool          `json:"setupRequired"`
 		AuthDisabled    bool          `json:"authDisabled"`
@@ -107,14 +106,11 @@ func (rs *RestService) backendURL(c *echo.Context) string {
 	return rs.ownOrigin(c) + APIPrefix
 }
 
-// instanceName is server.instanceName, else the host of the wiki, of the web client or of the
-// request
+// instanceName is server.instanceName, else the host of the web client or of the request
 func (rs *RestService) instanceName(c *echo.Context) string {
 	name := strings.TrimSpace(rs.server.InstanceName)
-	for _, candidate := range []string{hostOf(strings.TrimRight(rs.server.WikiURL, "/")), hostOf(rs.authenticator.ClientURL())} {
-		if name == "" {
-			name = candidate
-		}
+	if name == "" {
+		name = hostOf(rs.authenticator.ClientURL())
 	}
 	if name == "" {
 		name = c.Request().Host
@@ -127,8 +123,6 @@ func (rs *RestService) instanceName(c *echo.Context) string {
 
 // GET /server-info/
 func (rs *RestService) serverInfo(c *echo.Context) error {
-	srv := rs.server
-	wikiURL := strings.TrimRight(srv.WikiURL, "/")
 	clientURL := rs.authenticator.ClientURL()
 	name := rs.instanceName(c)
 	enabled := rs.authenticator.Enabled()
@@ -164,7 +158,6 @@ func (rs *RestService) serverInfo(c *echo.Context) error {
 		Version:         global.Version,
 		ProtocolVersion: collab.ProtocolVersion,
 		BackendURL:      optionalString(rs.backendURL(c)),
-		WikiURL:         optionalString(wikiURL),
 		WebClientURL:    optionalString(clientURL),
 		SetupRequired:   rs.authenticator.SetupRequired(),
 		AuthDisabled:    !enabled,

@@ -117,8 +117,6 @@ by tag.
 ```json
 {
   "siteName": "Tips & Tricks",
-  "siteUrl": "https://wiki.example.com/",
-  "useDirectoryUrls": true,
   "theme": {
     "name": "material",
     "features": ["content.code.copy"],
@@ -136,7 +134,7 @@ by tag.
 - `plugins` and `markdownExtensions` keep the order of `mkdocs.yml`. All forms MkDocs allows
   are read: a name, a map with one name and its options, or one mapping of all of them.
 - Without a `plugins` key, `plugins` is `search` alone, the default of MkDocs.
-- `palette` is always a list, `useDirectoryUrls` is `true` unless `mkdocs.yml` turns it off.
+- `palette` is always a list.
 - A theme given as a plain name has no features and no palette.
 - Python tags such as `!!python/name:material.extensions.emoji.twemoji` become the name after
   the tag.

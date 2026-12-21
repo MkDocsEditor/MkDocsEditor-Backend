@@ -42,7 +42,7 @@ func TestForwardAuth(t *testing.T) {
 	}
 
 	// a session: 200 with the user
-	resp := forward(map[string]string{"Accept": html, headerForwardedURI: "/view/"}, admin.cookie)
+	resp := forward(map[string]string{"Accept": html, headerForwardedURI: "/photos/"}, admin.cookie)
 	if resp.StatusCode != http.StatusOK || resp.Header.Get(headerAuthUser) != "markus" || resp.Header.Get("Cache-Control") != "no-store" {
 		t.Errorf("session: %d %v", resp.StatusCode, resp.Header)
 	}
@@ -71,14 +71,14 @@ func TestForwardAuth(t *testing.T) {
 		status   int
 		location string
 	}{
-		{"page", proxied(map[string]string{"Accept": html, headerForwardedURI: "/view/haus/heizung/?x=1"}), http.StatusFound, "https://wiki.example.com/login?next=%2Fview%2Fhaus%2Fheizung%2F%3Fx%3D1"},
+		{"page", proxied(map[string]string{"Accept": html, headerForwardedURI: "/photos/garten/?x=1"}), http.StatusFound, "https://wiki.example.com/login?next=%2Fphotos%2Fgarten%2F%3Fx%3D1"},
 		{"no uri", proxied(map[string]string{"Accept": html}), http.StatusFound, "https://wiki.example.com/login"},
-		{"bad host", map[string]string{"Accept": html, headerForwardedHost: "evil.example.com/x", headerForwardedURI: "/view/"}, http.StatusFound, testWebOrigin + "/login?next=%2Fview%2F"},
+		{"bad host", map[string]string{"Accept": html, headerForwardedHost: "evil.example.com/x", headerForwardedURI: "/photos/"}, http.StatusFound, testWebOrigin + "/login?next=%2Fphotos%2F"},
 		{"other host", map[string]string{"Accept": html, headerForwardedURI: "//evil.example.com/x"}, http.StatusFound, testWebOrigin + "/login"},
 		{"scheme", map[string]string{"Accept": html, headerForwardedURI: "https://evil.example.com/"}, http.StatusFound, testWebOrigin + "/login"},
 		{"backslash", map[string]string{"Accept": html, headerForwardedURI: "/\\evil.example.com"}, http.StatusFound, testWebOrigin + "/login"},
-		{"not html", map[string]string{"Accept": "text/css,*/*", headerForwardedURI: "/view/style.css"}, http.StatusUnauthorized, ""},
-		{"post", map[string]string{"Accept": html, headerForwardedMethod: http.MethodPost, headerForwardedURI: "/view/"}, http.StatusUnauthorized, ""},
+		{"not html", map[string]string{"Accept": "text/css,*/*", headerForwardedURI: "/photos/style.css"}, http.StatusUnauthorized, ""},
+		{"post", map[string]string{"Accept": html, headerForwardedMethod: http.MethodPost, headerForwardedURI: "/photos/"}, http.StatusUnauthorized, ""},
 	} {
 		resp := forward(tc.headers, nil)
 		if resp.StatusCode != tc.status || resp.Header.Get("Location") != tc.location {
@@ -89,7 +89,7 @@ func TestForwardAuth(t *testing.T) {
 	// an expired session: the cookie is cleared, and the login follows
 	stale := *admin.cookie
 	expect(t, admin.do(http.MethodPost, "/auth/logout/", nil), http.StatusNoContent, "")
-	if resp := forward(map[string]string{"Accept": html, headerForwardedURI: "/view/"}, &stale); resp.StatusCode != http.StatusFound {
+	if resp := forward(map[string]string{"Accept": html, headerForwardedURI: "/photos/"}, &stale); resp.StatusCode != http.StatusFound {
 		t.Errorf("logged out: %d", resp.StatusCode)
 	}
 	// many checks do not hit the login rate limit
@@ -106,7 +106,7 @@ func TestForwardAuthUntrustedHeaders(t *testing.T) {
 	e.setupAdmin()
 	req, _ := http.NewRequest(http.MethodGet, e.srv.URL+APIPrefix+EndpointPathForward, nil)
 	req.Header.Set("Accept", "text/html")
-	req.Header.Set(headerForwardedURI, "/view/")
+	req.Header.Set(headerForwardedURI, "/photos/")
 	resp, err := (&http.Client{CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}).Do(req)
 	if err != nil {
 		t.Fatal(err)

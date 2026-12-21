@@ -13,8 +13,6 @@ import (
 // WikiConfig is the part of mkdocs.yml a renderer needs, without secrets, see docs/page-meta.md
 type WikiConfig struct {
 	SiteName           string      `json:"siteName"`
-	SiteURL            string      `json:"siteUrl"`
-	UseDirectoryURLs   bool        `json:"useDirectoryUrls"`
 	Theme              ThemeConfig `json:"theme"`
 	Plugins            []Extension `json:"plugins"`
 	MarkdownExtensions []Extension `json:"markdownExtensions"`
@@ -69,13 +67,9 @@ func ReadWikiConfig(configFile string) (*WikiConfig, error) {
 		top[root.Content[i].Value] = root.Content[i+1]
 	}
 
-	config := &WikiConfig{UseDirectoryURLs: true, Theme: ThemeConfig{Features: []string{}, Palette: []map[string]any{}},
+	config := &WikiConfig{Theme: ThemeConfig{Features: []string{}, Palette: []map[string]any{}},
 		ExtraCSS: []string{}, MarkdownExtensions: []Extension{}}
 	config.SiteName, _ = scalar(top["site_name"]).(string)
-	config.SiteURL, _ = scalar(top["site_url"]).(string)
-	if v, ok := scalar(top["use_directory_urls"]).(bool); ok {
-		config.UseDirectoryURLs = v
-	}
 	if theme := top["theme"]; theme != nil {
 		switch theme.Kind {
 		case yaml.ScalarNode:

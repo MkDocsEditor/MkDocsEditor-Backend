@@ -13,7 +13,7 @@ REST endpoint, the OpenAPI file wins. For the websocket protocol, this document 
 
 **Paths.** The backend serves every route under the fixed prefix `/api`: `/api/server-info/`,
 `/api/auth/…`, `/api/document/{id}/ws/`, `/api/events/ws/`. Other paths answer 404, so the
-web client, the MkDocs site and the API can share one host. The paths in these documents and
+web client and the API can share one host. The paths in these documents and
 in the OpenAPI file are written without the prefix. `backendUrl` (connect links, `GET
 /server-info/`) includes it, for example `https://wiki.markusressel.de/api`, and clients
 append the paths to it.

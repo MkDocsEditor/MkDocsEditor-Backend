@@ -16,7 +16,7 @@ import (
 
 func TestServerInfo(t *testing.T) {
 	e := newAccountEnv(t, func(c *configuration.Configuration) {
-		c.Server.WikiURL = "https://wiki.example.com/"
+		c.Server.InstanceName = "Example Wiki"
 		// models and models-scad are tested in model_test.go, they depend on the installed openscad
 		c.Server.Models.Disabled = true
 		c.Server.BackendURL = "https://api.example.com"
@@ -25,9 +25,8 @@ func TestServerInfo(t *testing.T) {
 	expect(t, r, http.StatusOK, "")
 	var info ServerInfoResponse
 	r.json(t, &info)
-	if info.Name != "wiki.example.com" || info.ProtocolVersion != collab.ProtocolVersion || info.Version == "" ||
+	if info.Name != "Example Wiki" || info.ProtocolVersion != collab.ProtocolVersion || info.Version == "" ||
 		info.BackendURL == nil || *info.BackendURL != "https://api.example.com" ||
-		info.WikiURL == nil || *info.WikiURL != "https://wiki.example.com" ||
 		info.WebClientURL == nil || *info.WebClientURL != testWebOrigin ||
 		!info.SetupRequired || info.AuthDisabled || !info.Passkeys.Enabled || info.Passkeys.RPID != "localhost" ||
 		strings.Join(info.LoginMethods, ",") != "password,passkey,device-link" || info.Require2FA ||
@@ -37,6 +36,9 @@ func TestServerInfo(t *testing.T) {
 	// nothing about accounts
 	if strings.Contains(string(r.body), "markus") {
 		t.Error("server info mentions an account")
+	}
+	if strings.Contains(string(r.body), "wikiUrl") {
+		t.Error("server info still has wikiUrl")
 	}
 	if info.MaxUploadBytes != defaultMaxUploadBytes {
 		t.Errorf("maxUploadBytes = %d, want the default %d", info.MaxUploadBytes, defaultMaxUploadBytes)
@@ -53,7 +55,7 @@ func TestServerInfo(t *testing.T) {
 	e = newAccountEnv(t, func(c *configuration.Configuration) { c.Server.InstanceName = "  " })
 	r = e.app().do(http.MethodGet, "/server-info/", nil)
 	r.json(t, &info)
-	if info.Name != "localhost" || info.WikiURL != nil || info.BackendURL == nil || *info.BackendURL != e.srv.URL+APIPrefix {
+	if info.Name != "localhost" || info.BackendURL == nil || *info.BackendURL != e.srv.URL+APIPrefix {
 		t.Errorf("server info defaults = %s", r.body)
 	}
 
