@@ -23,6 +23,7 @@ import (
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/metrics"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/nativemem"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/push"
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/reservations"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
 	"github.com/fatih/color"
 	"github.com/pterm/pterm"
@@ -84,7 +85,14 @@ func runServer(cmd *cobra.Command, _ []string) error {
 	}()
 	treeManager := wiki.NewTreeManager(conf.MkDocs, registry)
 	if registry.NeedsSeed() {
-		if err = collab.SeedItemRegistry(registry, treeManager, conf.MkDocs.StateDir, nil, global.RebuildItemIDs); err != nil {
+		var hints []itemids.ReservationHint
+		if global.RebuildItemIDs {
+			// the files and folders created by reservations keep the reservation ids
+			if hints, err = reservations.ItemIDHints(conf.MkDocs.StateDir); err != nil {
+				return fmt.Errorf("unable to read the reservations for the rebuild: %w", err)
+			}
+		}
+		if err = collab.SeedItemRegistry(registry, treeManager, conf.MkDocs.StateDir, hints, global.RebuildItemIDs); err != nil {
 			return err
 		}
 	}

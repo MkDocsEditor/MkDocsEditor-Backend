@@ -62,7 +62,11 @@ func (f *fakeCollab) DocumentPathByUUID(uuid string) (string, bool) {
 	return p, ok
 }
 
-func (f *fakeCollab) DocumentByID(string, string) (string, string, bool) { return "", "", false }
+// DocumentByID finds a page of the fake by its id, which is the uuid of its state
+func (f *fakeCollab) DocumentByID(id string) (string, string, bool) {
+	p, ok := f.DocumentPathByUUID(id)
+	return p, id, ok
+}
 func (f *fakeCollab) ScheduleRenames(pageUUID string) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -376,13 +380,13 @@ func TestRepeatedRegistrationAndActors(t *testing.T) {
 
 	e.sync.actors["aa11"] = "alice"
 	res, err = e.m.Register("bob", &RegisterRequest{Items: []Item{{ReservationID: id2, Type: wiki.TypeResource, Path: "b.png", SHA256: hashOf([]byte("b")), Size: 1,
-		Documents: []DocumentLink{{UUID: "0123456789abcdef0123456789abcdef", ActorID: "aa11"}}}}})
+		Documents: []DocumentLink{{ID: "0123456789abcdef0123456789abcdef", ActorID: "aa11"}}}}})
 	if err != nil || res[0].Reason != ReasonForeignActor {
 		t.Errorf("foreign actor: %+v %v", res, err)
 	}
 	// unbound actors are bound to the registering account
 	if _, err = e.m.Register("bob", &RegisterRequest{Items: []Item{{ReservationID: id3, Type: wiki.TypeResource, Path: "c.png", SHA256: hashOf([]byte("c")), Size: 1,
-		Documents: []DocumentLink{{UUID: "0123456789abcdef0123456789abcdef", ActorID: "bb22"}}}}}); err != nil {
+		Documents: []DocumentLink{{ID: "0123456789abcdef0123456789abcdef", ActorID: "bb22"}}}}}); err != nil {
 		t.Fatal(err)
 	}
 	if owner := e.sync.ActorOwner("bb22"); owner != "bob" {
@@ -416,7 +420,7 @@ func TestMove(t *testing.T) {
 func TestRegistrationChecksPagesUnderTheTreeLock(t *testing.T) {
 	e := newTestEnv(t)
 	e.sync.pages = map[string]string{"0123456789abcdef0123456789abcdef": "gone.md", "fedcba9876543210fedcba9876543210": "index.md"}
-	gone := DocumentLink{UUID: "0123456789abcdef0123456789abcdef", ActorID: "bb22"}
+	gone := DocumentLink{ID: "0123456789abcdef0123456789abcdef", ActorID: "bb22"}
 	res, err := e.m.Register("bob", &RegisterRequest{Items: []Item{{ReservationID: id1, Type: wiki.TypeResource, Path: "neu/a.png",
 		SHA256: hashOf([]byte("a")), Size: 1, Documents: []DocumentLink{gone}}}})
 	if err != nil || res[0].Reason != ReasonPageDeleted {
@@ -425,7 +429,7 @@ func TestRegistrationChecksPagesUnderTheTreeLock(t *testing.T) {
 	if _, err := os.Stat(filepath.Join(e.project, "docs", "neu")); !errors.Is(err, os.ErrNotExist) {
 		t.Errorf("the folder was created: %v", err)
 	}
-	there := DocumentLink{UUID: "fedcba9876543210fedcba9876543210", ActorID: "bb22"}
+	there := DocumentLink{ID: "fedcba9876543210fedcba9876543210", ActorID: "bb22"}
 	res, err = e.m.Register("bob", &RegisterRequest{Items: []Item{{ReservationID: id2, Type: wiki.TypeResource, Path: "neu/a.png",
 		SHA256: hashOf([]byte("a")), Size: 1, Documents: []DocumentLink{gone, there}}}})
 	if err != nil || res[0].State != StateRegistered {
@@ -435,7 +439,7 @@ func TestRegistrationChecksPagesUnderTheTreeLock(t *testing.T) {
 	const moved = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 	e.sync.moving = map[string][]string{moved: {"old/place.md", "index.md"}}
 	res, err = e.m.Register("bob", &RegisterRequest{Items: []Item{{ReservationID: id3, Type: wiki.TypeResource, Path: "c.png",
-		SHA256: hashOf([]byte("c")), Size: 1, Documents: []DocumentLink{{UUID: moved, ActorID: "bb22"}}}}})
+		SHA256: hashOf([]byte("c")), Size: 1, Documents: []DocumentLink{{ID: moved, ActorID: "bb22"}}}}})
 	if err != nil || res[0].State != StateRegistered {
 		t.Errorf("a page that moved: %+v %v", res, err)
 	}
@@ -477,7 +481,7 @@ func TestRenameRecords(t *testing.T) {
 	const page = "0123456789abcdef0123456789abcdef"
 	e.sync.pages = map[string]string{page: "index.md"}
 	link := func(actor string) []DocumentLink {
-		return []DocumentLink{{UUID: page, ActorID: actor, Path: "index.md", Destination: "guide/image.png"}}
+		return []DocumentLink{{ID: page, ActorID: actor, Path: "index.md", Destination: "guide/image.png"}}
 	}
 	item := Item{ReservationID: id1, Type: wiki.TypeResource, Path: "guide/image.png", SHA256: hashOf([]byte("mine")), Size: 4, Documents: link("aa01")}
 	res, err := e.m.Register("bob", &RegisterRequest{Items: []Item{item}})
@@ -604,7 +608,7 @@ func TestRenameRecordsAtCompletion(t *testing.T) {
 	e.sync.pages = map[string]string{page: "index.md"}
 	data := []byte("mine")
 	item := Item{ReservationID: id1, Type: wiki.TypeResource, Path: "guide/late.png", SHA256: hashOf(data), Size: 4,
-		Documents: []DocumentLink{{UUID: page, ActorID: "aa01", Path: "index.md"}}}
+		Documents: []DocumentLink{{ID: page, ActorID: "aa01", Path: "index.md"}}}
 	if res, err := e.m.Register("bob", &RegisterRequest{Items: []Item{item}}); err != nil || res[0].Renamed {
 		t.Fatalf("registration = %+v %v", res, err)
 	}

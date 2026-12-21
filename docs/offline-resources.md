@@ -5,6 +5,15 @@ and the link rewrite worker), B3 (pages and folders created offline) and B4 (rep
 delete, the list of linked files), section 23; the exact API is in `openapi-description.yaml`. Written by the backend session together with the
 Android and web sessions. Companion design: [pdf.md](pdf.md).
 
+**Stable ids** ([stable-ids.md](stable-ids.md) section 7) changed this design: the
+`reservationId` is the id of the page, folder or file a registration creates, from the
+registration on, and items keep their ids through moves. Ids are no longer path hashes, there is
+no redirect table (the path history of stable-ids.md section 4 replaced it), `documents[]` names
+pages by `id`, and `uuid-exists` became `id-exists`. The client parts below that map
+`local:<reservationId>` to a final id or re-key after a move are superseded by stable-ids.md
+sections 7, 11 and 12: a page or file keeps its `reservationId` as its id, and only the joins of
+stable-ids.md section 7 (a merged folder, the same file, a replace) answer another id.
+
 MkDocsEditor must be usable offline: that is why documents are Automerge documents. Text already
 works offline (see [sync-protocol.md](sync-protocol.md), "Guarantee: edits are never lost").
 Files and new pages do not: adding an image or creating a page needs the server today, and
@@ -69,8 +78,8 @@ By this design:
 7. **One mechanism for everything created offline: the reservation.** A file, a page or a folder
    is registered with `type: resource | document | section` and a client-made `reservationId`
    (section 5).
-8. **Items are addressed by path, not id.** Ids are a hash of the absolute server path (section
-   2), which a client cannot compute. The server returns the id with the final path.
+8. **Items are addressed by path, not id.** The id of a new item is its `reservationId`; the
+   server returns it with the final path (or the id of the item a registration joins).
 9. **Collisions are rare by construction.** Clients pick collision-resistant names for files
    (section 4), so the rename of section 8 is a rare fallback, kept as simple and safe as
    possible: scoped by the client's actor ids, recorded once, never re-checked.
@@ -149,7 +158,7 @@ A **staged item** is something the client created and the server does not have y
 | `type` | `resource`, `document` or `section` |
 | `path` | the intended path relative to the docs folder |
 | `sha256`, `size`, `mimeType` | files only: of the bytes as uploaded (after shrinking) |
-| `documents` | files and pages: the pages the client inserted links to this item into, each `{uuid, actorId, path, destination}` (section 5) |
+| `documents` | files and pages: the pages the client inserted links to this item into, each `{id, actorId, path, destination}` (section 5) |
 | `mode` | files only: `create`, or `replace` with a base (section 14) |
 | `owner` | `{server, account}`: only that account on that server registers and sends it (section 16) |
 | `state` | `staged` → `registered` → (`uploading`) → `done`, or `rejected` (+ reason) |
@@ -208,17 +217,16 @@ A file whose `documents` name only pages that were rejected in the same call is 
       "reservationId": "5b0c…", "type": "resource", "path": "garten/bilder/beet-3fa2.jpg",
       "sha256": "9f86d08…", "size": 1834201, "mimeType": "image/jpeg", "mode": "create",
       "documents": [
-        { "uuid": "0b6e…", "actorId": "a1f3…", "path": "garten/beete.md", "destination": "bilder/beet-3fa2.jpg" }
+        { "id": "0b6e…", "actorId": "a1f3…", "path": "garten/beete.md", "destination": "bilder/beet-3fa2.jpg" }
       ]
     }
   ]
 }
 ```
 
-`documents` entries name a page by its state `uuid` (from `initial-content`, section 7, or the
-`reservationId` of a page created offline). Until a client has the uuid of an older stored copy,
-it sends `id` and `epoch` instead, which the server resolves through the redirect table.
-`actorId` is the client's actor in that page; it must be bound to the registering account, or
+`documents` entries name a page by its `id`: the id from the tree, or the `reservationId` of a
+page created offline (also one registered in the same call). `uuid` and `epoch` of older clients
+are ignored. `actorId` is the client's actor in that page; it must be bound to the registering account, or
 it is bound now (an actor bound to someone else rejects the item with `foreign-actor`).
 
 **`reservationId`** is a UUID in canonical lowercase form (`8-4-4-4-12` hex digits with dashes,
@@ -228,10 +236,12 @@ a file name on the server (the state files of a page, section 7, and `<reservati
 it is never used unchecked. Server-made uuids are 32 hex digits without dashes, so the two kinds
 cannot be equal by chance. A `reservationId` that the reservations table already has for the
 same account is a repeated registration (below); one of another account is `rejected` with
-`foreign-reservation`, and the stored reservation stays as it is. Otherwise a page whose
-`reservationId` exists as a state uuid at all, among the active **or** the deleted states, is
-`rejected` with `uuid-exists`, unless it is an active state adopted for the same account
-(section 7); `ByUUID` sees only active states, so the state store gets a lookup over both.
+`foreign-reservation`, and the stored reservation stays as it is. Otherwise an item whose
+`reservationId` is an item id the server has or had (live, missing or deleted), or the uuid of
+a document state (active or deleted), is `rejected` with `id-exists`. The exceptions: the item
+is the reservation's own (the registry row was written by a reservation of the same account
+that the reservations table still holds, as after a crash), or a page the adoption recovery
+finds as adopted for the same account (section 7).
 
 **Every item is answered on its own.** Clients send all staged items on every reconnect
 (section 10), so one item must never block the others: whatever is wrong with an item is a
@@ -240,13 +250,14 @@ includes a malformed item: a `reservationId` that is no canonical UUID, an unkno
 `mode`, a missing or wrong `base`, a path that is
 empty or over 4096 bytes, a `sha256` that is no 64 lowercase hex digits, a size of 0 or above
 1 TiB, a `mimeType` over 255 characters or with control characters, a page link with an invalid
-`actorId`, without `uuid` or `id` and `epoch`, or over 8 KiB, links on a folder or a replace.
+`actorId`, without `id`, or over 8 KiB, links on a folder or a replace.
 It is `rejected` with `invalid` and `field`, the field that is wrong, and nothing of it is
 stored, also when the `reservationId` is already registered (that reservation stays as it was);
 a file that names a malformed page of the same call is `page-rejected`. The names of `field` are
 a stable contract: `reservationId`, `type`, `mode`, `base` (a `base` without a replace),
 `base.sha256` (a replace without a valid base hash), `path`, `sha256`, `size`, `mimeType`,
-`documents`, `documents[i]` and `documents[i].actorId` (`i` is the index of the link). An
+`documents`, `documents[i]`, `documents[i].id` and `documents[i].actorId` (`i` is the index of
+the link). An
 invalid `reservationId` is echoed cut to 64 bytes. `400` is only for a malformed request: a body
 that is no JSON (or has a value of the wrong JSON type), more than 100 items, or a
 `reservationId` twice in the call (a client bug: the results could not be told apart by id),
@@ -258,8 +269,8 @@ Answer `200`, one result per item in the same order:
 ```json
 {
   "results": [
-    { "reservationId": "0b6e…", "state": "done", "path": "garten/beete.md", "id": "1893…", "epoch": "k2…", "heads": ["…"], "renamed": false },
-    { "reservationId": "5b0c…", "state": "registered", "path": "garten/bilder/beet-3fa2.jpg", "id": "4471…", "renamed": false, "received": 0 }
+    { "reservationId": "0b6e…", "state": "done", "path": "garten/beete.md", "id": "0b6e…", "epoch": "k2…", "heads": ["…"], "renamed": false },
+    { "reservationId": "5b0c…", "state": "registered", "path": "garten/bilder/beet-3fa2.jpg", "id": "5b0c…", "renamed": false, "received": 0 }
   ]
 }
 ```
@@ -270,8 +281,12 @@ Answer `200`, one result per item in the same order:
 | `done` | pages and folders: created (pages with `epoch` and `heads`, section 7). Files: already there with this sha256; `resource` holds the resource JSON |
 | `rejected` | `reason` and `message` say why (section 13); the registration stays, so others see "failed" |
 
-`path` and `id` are final until a move changes them (section 9). `GET /resource/{id}/…` answers
-`404` until a file is done. `renamed` is true when the server changed the name (section 6).
+`id` is the `reservationId`, except where the registration joins an item that is there: a
+folder whose path is an existing folder, a file whose path holds the same file (`done` at once),
+a replace whose base matches or whose new version is there already. Then `id` is that item's id
+([stable-ids.md](stable-ids.md) section 7). The id never changes; `path` is final until a move
+changes it (section 9). `GET /resource/{id}/…` answers `404` until a file is done. `renamed` is
+true when the server changed the name (section 6).
 
 Registering again with the same `reservationId` returns the current state and never reserves a
 second path. For a page that is the current path and id (`ByUUID(reservationId).Path`, the page
@@ -387,7 +402,7 @@ uploader.
 The server decides the final path when an item is registered, under the tree lock (`LockFS`), so
 no REST or MCP creation can take the path between the check and the reservation:
 
-1. **Map the requested path through the redirect table.** If the folder (or a parent) the client
+1. **Map the requested path through the path history.** If the folder (or a parent) the client
    aimed at was moved meanwhile, the item goes where that folder is now, as a move would have
    taken it along. Targets stay put; links get rewritten (section 8). This also covers a page
    that moved alone: its offline link `bilder/beet.jpg` still means the old `garten/bilder/`,
@@ -472,8 +487,8 @@ Creating a page goes local-first on both clients, online too ("New page…" no l
    most 64 distinct actors. Every change's actor is bound to the registering account or unbound
    (unbound actors are bound now; one bound to someone else rejects the page with
    `foreign-actor`). Anything else is `invalid-document`;
-3. adopts the bytes **as they are**, as a new document state with `uuid = reservationId` and a
-   new `epoch`, so the server's heads equal the heads of the bytes sent. Order, all under `s.mu`
+3. adopts the bytes **as they are**, as a new document state with `uuid = reservationId`, the
+   item id `reservationId` (the sidecar's `itemId`) and a new `epoch`, so the server's heads equal the heads of the bytes sent. Order, all under `s.mu`
    (then `fsLock`, section 21): save the state first (`DiskBaseHeads` = those heads, and the
    account and the adopted heads in `adoptedBy` and `adoptedHeads`), then write the file with
    exactly the text at those heads. `s.mu` is released after the pages of a call, before its
@@ -486,8 +501,8 @@ Creating a page goes local-first on both clients, online too ("New page…" no l
 5. runs the late fix once on the new page (`lateFixEdits`, as a server change after the adopted
    heads): its links to old paths of items moved meanwhile are repaired now, not only at its
    first edit, which is when `flushLocked` would run it;
-6. answers `done` with the final `path`, `id`, `epoch` and the **adopted** `heads` (the late fix
-   change arrives through normal sync).
+6. answers `done` with the final `path`, `id` (the `reservationId`), `epoch` and the **adopted**
+   `heads` (the late fix change arrives through normal sync).
 
 A repeated registration with the same `reservationId` answers as in section 5 (current path and
 id, the heads adopted first). It is answered from the state too: an active state with that uuid
@@ -498,7 +513,7 @@ state was saved). A file missing after such a crash is written again from the st
 while the state is still the adopted one (its heads and the disk base are the adopted heads)
 and its folder is there: otherwise the file was deleted outside the server (`git pull`) while
 the page was not loaded, and the answer is `page-deleted`. A uuid
-that exists otherwise is `rejected` with `uuid-exists` (section 5). If the page was created and
+that exists otherwise is `rejected` with `id-exists` (section 5). If the page was created and
 **deleted** since, a repeated registration answers `rejected` with `page-deleted` and no path
 or id: the path may hold another page by now, and re-keying onto its id would rebase the
 client's text into it. The client keeps its copy and offers to create it again (a new
@@ -531,10 +546,10 @@ the text and lose the adopted history):
    new page in that moment would be overwritten, which is accepted for a case that should not
    happen. Both clients add this branch to their rebase with a flag "serverHeads unusable",
    never through the empty-heads shortcut;
-2. re-key the copy from `local:<reservationId>` to the final id, like a move. **A page that is
-   open is re-keyed through its live session**, never behind it in the store: the session holds
-   the newest edits and persists with its own id, epoch and heads, so a store-only re-key would
-   be overwritten by its next save under the local id. Details per client in sections 19 and 20;
+2. keep the id: it is the `reservationId` the copy is stored under (stable-ids.md section 7).
+   Until stable ids, the copy was re-keyed from `local:<reservationId>` to the final id here; a
+   page that is open goes through its live session for the epoch and heads, never behind it in
+   the store. Details per client in sections 19 and 20 and stable-ids.md sections 11 and 12;
 3. only then connect the document websocket. Edits made after the adopted state are ordinary
    unsynced changes on top of it and sync normally. A client never connects a page whose copy
    still has the placeholder epoch.
@@ -667,14 +682,14 @@ creations answer them now for taken paths too, which had no details before.
 (`references.TreeLookup.Pending`) treats reserved paths as existing targets. A page that moves
 alone keeps pointing at the pending file (`bilder/x.jpg` becomes `../garten/bilder/x.jpg`), and
 links into a moved folder follow it. Without that the link would point at a path that was never
-an old path, which neither the redirect table nor the late fix could repair. Writes outside the server (disk, `git pull`) cannot be blocked; section 6
+an old path, which neither the path history nor the late fix could repair. Writes outside the server (disk, `git pull`) cannot be blocked; section 6
 "At completion" handles them.
 
 **Moves** of a folder that holds reservations:
 
-- move the reservations with it: new path, new id;
+- move the reservations with it: a new path, the same id;
 - add path history rows for them (stable-ids.md), so the late fix of links finds them after the
-  file is done. While the file is pending, clients learn the new path and id from
+  file is done. While the file is pending, clients learn the new path from
   `reservations-changed`;
 - map the requested and final paths of the rename records of section 8 the same way (the
   mapped requested path is added, the old one kept: the client's links may point to either);
@@ -786,7 +801,7 @@ panel (web) until dismissed, and a badge points to them.
 | `hash-mismatch` | from `PUT` | automatically, at most 3 times |
 | `foreign-reservation` | the `reservationId` belongs to another account (not stored) | with a new `reservationId` |
 | `changed` | other bytes for a reservation that has received bytes or is done (not stored) | after cancelling it, or with a new `reservationId` |
-| `uuid-exists` | a page whose `reservationId` is the uuid of an existing or deleted state not adopted for the account (section 7) | with a new `reservationId` |
+| `id-exists` | the `reservationId` is the id of an item the server has or had, or the uuid of a document state, and not the reservation's own (section 5, stable-ids.md section 7) | with a new `reservationId` |
 | `internal` | the server could not save the page's state or file (nothing stays, not stored) | automatically |
 
 **The server never removes link text.** The uploader's client marks the item and shows the reason
@@ -803,7 +818,7 @@ and **Try again**. Others see the failed state until the uploader acts or it exp
 which the client knew the file. Clients that do not hold the old bytes download them first. A
 replace takes no `documents`: the links stay as they are. The path of a replace is not mapped
 through the account's renamed folders (section 6): it names a file that exists, not one the
-client created. The server finds the file at `path` and where the redirect table says it moved:
+client created. The server finds the file at `path` and where the path history says it moved:
 when the file at `path` has neither the base nor the new version but the one it moved to has,
 that one is the target. It hashes the files before the tree lock and checks under the lock that
 they did not change since (same file, size and modification time; else it hashes again), at
@@ -820,10 +835,11 @@ bytes stay (send the last chunk again):
   next to the file (`beet-2.jpg`, also next to where the file moved to) and `keptBoth` with
   the version that is there (`id`, `path`, `sha256`, `size`, `modtime`, and `changedBy`, the
   author of its last commit) for the notice. This registration is a new file at the `-2` path:
-  it holds that path, and the links stay on the other version;
-- the file is gone (deleted, and no redirect leads to a file) → `registered` with
+  it holds that path, and the links stay on the other version. Its `id` is the `reservationId`;
+- the file is gone (deleted, and no move leads to a file) → `registered` with
   `recreated: true` at the old path (the next free name if something else is there now, or
-  another registration holds the path), a new file like any other.
+  another registration holds the path), a new file like any other, with the `reservationId` as
+  its `id`.
 
 At the last chunk the same check runs once more. A file that changed during the upload is kept
 both then, one that was deleted is brought back (at the next free name if another registration
@@ -1050,10 +1066,9 @@ queue has no tab-only state, so a service worker could drive it later.
   bookmarks, the back button and other tabs land on the page. The stored copy remembers the
   `uuid` from `initial-content`. After registration (section 7 "After the answer"):
   - Open page (this tab holds the claim): a session method, e.g. `adoptRegistration({ id, epoch,
-    heads })`, sets epoch and `serverHeads` in memory (after the `hasHeads` check), re-keys
-    through the session's `followRename` (the path of `'document-renamed'` in
-    `automergeSession.ts`), calls `onRenamed`, which leads to `useDocumentSession`'s `onMoved`,
-    then starts the connection.
+    heads })`, sets epoch and `serverHeads` in memory (after the `hasHeads` check) and starts the
+    connection. The id stays the `reservationId` (stable-ids.md section 12); before stable ids
+    this step re-keyed through the session's `followRename`, which went with `document-renamed`.
   - Closed page (no tab holds the claim): write epoch and `serverHeads` into the record, then
     `rekeyStoredCopy` (`sync/rekey.ts`).
 - **Storage:** `navigator.storage.persist()` when the first item is staged. If IndexedDB refuses a
@@ -1096,8 +1111,8 @@ queue has no tab-only state, so a service worker could drive it later.
   exist): the table (SQLite in its own `reservations.db` in the state directory), partial files in
   `<stateDir>/reservations/<reservationId>.part`, the path decision, expiry, hashing on demand,
   rename records.
-- **Dependencies:** `api` → `reservations` → `collab`, `references`, `wiki` (it needs the redirect
-  table, the state store and link parsing). `collab` reaches `reservations` only through an
+- **Dependencies:** `api` → `reservations` → `collab`, `references`, `wiki`, `itemids` (it needs the
+  path history, the item registry, the state store and link parsing). `collab` reaches `reservations` only through an
   interface defined in `collab` (reserved paths for the late fix, rename records for the worker),
   and `wiki` through the `ReservedPaths` hook.
 - **Lock order:** `s.mu` → `fsLock` → `ds.mu` → the reservations mutex. Moves flush documents
@@ -1173,7 +1188,7 @@ A3 and W2, B4 before A1, A4 and W3, B5 last.
   inside the destination does not stop the match;
 - late fix vs reservation: a link to a reserved path that is also the old path of a moved item is
   not rewritten to the moved item;
-- a folder move after a registration (reservation and rename record move, redirect, event); the
+- a folder move after a registration (reservation and rename record move, path history, event); the
   requested folder moved before the registration (the file goes into the moved folder, the link is
   rewritten); a page moved alone (no stray folder); folders created; `page-deleted`;
 - a file appearing on disk at a reserved path before completion (rename at completion);
@@ -1185,7 +1200,7 @@ A3 and W2, B4 before A1, A4 and W3, B5 last.
   a page in a moved folder (its own links rewritten), `invalid-document` (missing dependencies,
   conflicting `content` puts, too long a text, too many changes), `foreign-actor`; a
   `reservationId` that is not a canonical UUID (`../../x`) is rejected with `invalid`; a uuid that exists
-  among active or deleted states is rejected with `uuid-exists`; a repeated registration after the page moved
+  among active or deleted states is rejected with `id-exists`; a repeated registration after the page moved
   answers its current path, after it was deleted `page-deleted`; a page whose registration row
   could not be stored is answered `done` again, but `page-deleted` once its file was deleted
   outside the server (its folder gone, or the page changed since); a failing state save stores nothing; the

@@ -208,7 +208,8 @@ func TestReservationChunkedUpload(t *testing.T) {
 	if res.State != reservations.StateRegistered || res.Path != "garten/bilder/beet-3fa2.png" || res.Renamed || res.Received == nil || *res.Received != 0 {
 		t.Fatalf("registration = %+v", res)
 	}
-	if res.ID != e.pendingID("garten/bilder/beet-3fa2.png") {
+	// the reservation id is the id of the file, from the registration on
+	if res.ID != id {
 		t.Errorf("id = %s", res.ID)
 	}
 	// the missing folders are created at once
@@ -379,11 +380,11 @@ func TestReservationRejections(t *testing.T) {
 	// a page that does not exist (any more), an actor of another account
 	a := newTestClient(t, e, "alice")
 	a.connect(e.docID("index.md"))
-	page := reservations.DocumentLink{ID: e.docID("index.md"), Epoch: a.epoch, ActorID: a.actorID, Path: "index.md", Destination: "x.png"}
+	page := reservations.DocumentLink{ID: e.docID("index.md"), ActorID: a.actorID, Path: "index.md", Destination: "x.png"}
 	if res := e.register("bob", fileItem(newReservationID(t), "foreign.png", small, page))[0]; res.Reason != reservations.ReasonForeignActor {
 		t.Errorf("foreign actor: %+v", res)
 	}
-	gone := reservations.DocumentLink{UUID: "0123456789abcdef0123456789abcdef", ActorID: newTestClient(t, e, "bob").actorID}
+	gone := reservations.DocumentLink{ID: "0123456789abcdef0123456789abcdef", ActorID: newTestClient(t, e, "bob").actorID}
 	if res := e.register("bob", fileItem(newReservationID(t), "orphan.png", small, gone))[0]; res.Reason != reservations.ReasonPageDeleted {
 		t.Errorf("page deleted: %+v", res)
 	}
@@ -684,7 +685,7 @@ func TestReservationBlocksCreation(t *testing.T) {
 	}
 }
 
-// A folder move takes the reservations along: new path and id, a redirect, an event
+// A folder move takes the reservations along: a new path, the same id, an event
 func TestReservationMovesWithItsFolder(t *testing.T) {
 	e := newSyncEnv(t)
 	events := dialEvents(t, e, "alice", false)
@@ -696,7 +697,7 @@ func TestReservationMovesWithItsFolder(t *testing.T) {
 
 	e.postMove("alice", collab.MoveRequest{Type: wiki.TypeSection, ID: e.docID("guide"), Parent: wiki.RootSectionID, Name: "Handbuch"})
 	r := e.reservation("bob", id)
-	if r == nil || r.Path != "Handbuch/pics/a.png" || r.ID != e.pendingID("Handbuch/pics/a.png") {
+	if r == nil || r.Path != "Handbuch/pics/a.png" || r.ID != id {
 		t.Fatalf("after the move: %+v", r)
 	}
 	eventually(t, "reservations-changed after the move", func() bool { return events.count(collab.MsgReservationsChanged) > before })
@@ -707,10 +708,9 @@ func TestReservationMovesWithItsFolder(t *testing.T) {
 	if e.readFile("Handbuch/pics/a.png") != string(data) {
 		t.Error("the file is not in the moved folder")
 	}
-	// an old id is a plain 404
-	rec := e.doBody(http.MethodGet, "/resource/"+res.ID+"/", "bob", "")
-	if rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "movedTo") {
-		t.Errorf("old id: %d %s", rec.Code, rec.Body.String())
+	// the id of the registration is the id of the file
+	if rec := e.doBody(http.MethodGet, "/resource/"+res.ID+"/", "bob", ""); rec.Code != http.StatusOK {
+		t.Errorf("the file by its id: %d %s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -786,7 +786,7 @@ func TestReservationLateFixAndBrokenLinks(t *testing.T) {
 	e.postMove("alice", collab.MoveRequest{Type: wiki.TypeResource, ID: e.docID("guide/image.png"), Name: "renamed.png"})
 	data := []byte("bob's new image")
 	id := newReservationID(t)
-	page := reservations.DocumentLink{ID: e.docID("index.md"), Epoch: b.epoch, ActorID: b.actorID, Path: "index.md", Destination: "guide/image.png"}
+	page := reservations.DocumentLink{ID: e.docID("index.md"), ActorID: b.actorID, Path: "index.md", Destination: "guide/image.png"}
 	if res := e.register("bob", fileItem(id, "guide/image.png", data, page))[0]; res.Path != "guide/image.png" || res.State != reservations.StateRegistered {
 		t.Fatalf("registration = %+v", res)
 	}
@@ -960,8 +960,8 @@ func TestReservationInvalidItems(t *testing.T) {
 	before := e.reservation("bob", pending)
 	longID := "a" + strings.Repeat("ü", 100)
 	badPage := pageItem(newReservationID(t), "kaputt.md", newClientPage(t, "dd04", "x\n"))
-	badPage.Documents = []reservations.DocumentLink{{UUID: "x", ActorID: "not an actor", Path: "index.md", Destination: "y.png"}}
-	naming := fileItem(newReservationID(t), "named.png", small, reservations.DocumentLink{UUID: badPage.ReservationID,
+	badPage.Documents = []reservations.DocumentLink{{ID: "x", ActorID: "not an actor", Path: "index.md", Destination: "y.png"}}
+	naming := fileItem(newReservationID(t), "named.png", small, reservations.DocumentLink{ID: badPage.ReservationID,
 		ActorID: newTestClient(t, e, "bob").actorID, Path: "kaputt.md", Destination: "named.png"})
 	items := []reservations.Item{
 		with(func(it *reservations.Item) { it.Size = 0 }),
@@ -971,7 +971,7 @@ func TestReservationInvalidItems(t *testing.T) {
 		with(func(it *reservations.Item) { it.Type = "video" }),
 		with(func(it *reservations.Item) { it.Mode = "append" }),
 		with(func(it *reservations.Item) {
-			it.Documents = []reservations.DocumentLink{{UUID: "u", ActorID: "", Path: "index.md", Destination: "ok.png"}}
+			it.Documents = []reservations.DocumentLink{{ID: "u", ActorID: "", Path: "index.md", Destination: "ok.png"}}
 		}),
 		with(func(it *reservations.Item) { it.Base = &reservations.Base{SHA256: strings.Repeat("a", 64)} }),
 		with(func(it *reservations.Item) { it.Mode = reservations.ModeReplace }),

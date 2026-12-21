@@ -250,7 +250,10 @@ func (m *Manager) complete(r *Reservation) (*Upload, error) {
 		return nil, &Error{Kind: KindConflict, Reason: rej.reason, Message: rej.message}
 	}
 	if !done {
-		if err := m.writeFile(cur.ReservationID, target); err != nil {
+		if !replace && cur.ItemID == "" {
+			cur.ItemID = cur.ReservationID
+		}
+		if err := m.writeFile(cur, target); err != nil {
 			if created {
 				m.tm.CreateItemTree()
 			}
@@ -262,6 +265,12 @@ func (m *Manager) complete(r *Reservation) (*Upload, error) {
 	// the file is in the tree before the path is released: a late fix in between must not take
 	// a link to the path for the item that moved away from there
 	m.tm.CreateItemTree()
+	if done || replace {
+		// the registration joins the file at the path
+		if id := m.idAt(target); id != "" {
+			cur.ItemID = id
+		}
+	}
 	previous := cur.Path
 	cur.Path, cur.State, cur.Received, cur.Renamed, cur.UpdatedAt = target, StateDone, cur.Size, target != cur.RequestedPath, m.now().UTC()
 	m.mu.Lock()
@@ -302,7 +311,7 @@ func (m *Manager) completionPath(r *Reservation) (target string, done bool, crea
 		return "", false, false, rej
 	}
 	if missing {
-		if err := m.mkdirAll(dir); err != nil {
+		if err := m.mkdirAll(dir, "", ""); err != nil {
 			log.Printf("Unable to create the folder %s: %v", dir, err)
 			return "", false, false, reject(ReasonParentIsFile, "the folder %s cannot be created", dir)
 		}
@@ -349,8 +358,8 @@ func nextNameOf(requested string, registered string) (string, int) {
 }
 
 // writeFile copies the received bytes to their path in the docs folder, atomically
-func (m *Manager) writeFile(id string, target string) error {
-	part, err := m.partFile(id)
+func (m *Manager) writeFile(r *Reservation, target string) error {
+	part, err := m.partFile(r.ReservationID)
 	if err != nil {
 		return err
 	}
@@ -370,5 +379,5 @@ func (m *Manager) writeFile(id string, target string) error {
 		// a replace keeps the id of the file
 		return write()
 	}
-	return m.tm.WriteNewItem(wiki.TypeResource, target, itemids.NewID(), itemids.OriginServer, "", write)
+	return m.tm.WriteNewItem(wiki.TypeResource, target, r.ItemID, itemids.OriginReservation, r.AccountID, write)
 }

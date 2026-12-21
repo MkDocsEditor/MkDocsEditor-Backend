@@ -157,7 +157,7 @@ func TestReplaceMatchingBase(t *testing.T) {
 			Base: &reservations.Base{SHA256: sha256Hex(original)}}, "mode"},
 		"with pages": {func() reservations.Item {
 			it := replaceItem(newReservationID(t), "guide/image.png", data, original)
-			it.Documents = []reservations.DocumentLink{{UUID: "x", ActorID: "aa01", Path: "index.md", Destination: "guide/image.png"}}
+			it.Documents = []reservations.DocumentLink{{ID: "x", ActorID: "aa01", Path: "index.md", Destination: "guide/image.png"}}
 			return it
 		}(), "documents"},
 	} {

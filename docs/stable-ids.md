@@ -1,6 +1,6 @@
 # Stable ids
 
-Status: B0 and B1 implemented (section 14 lists where the code differs from this design). Written by the backend design session, with a survey
+Status: B0, B1 and B2 implemented (section 14 lists where the code differs from this design). Written by the backend design session, with a survey
 of the Android and web clients (`origin/master`, December 2026), an independent review, and
 Markus's answers to the open questions. Companion designs:
 [offline-resources.md](offline-resources.md) (reservations), [references.md](references.md)
@@ -812,3 +812,10 @@ answer's id; a page answered `page-deleted` is re-keyed locally and registers ag
   the row it made.
 - A failed move is undone (registry and rename back) under the build lock, so no build sees the
   items at their new paths without the op.
+- `documents[]` entries need `id`: an entry with only `uuid` (how older clients named a page
+  created offline) is `invalid` with `field: documents[i].id`. `uuid` and `epoch` next to an `id`
+  are ignored.
+- Reservations stored before B2 get their `item_id` at the first start: a pending file its
+  `reservationId`, a done item the id at its path.
+- `--rebuild-item-ids` reads the done reservations of files and folders from `reservations.db`;
+  pages take their ids from their state sidecars.

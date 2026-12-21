@@ -113,9 +113,13 @@ func (m *Manager) placeReplace(r *Reservation, current *Reservation, it *Item, h
 	}
 	r.Path, r.Outcome, r.KeptBoth = d.path, d.outcome, d.keptBoth
 	r.Renamed = d.path != it.Path
-	r.State = StateRegistered
+	r.State, r.ItemID = StateRegistered, r.ReservationID
+	if d.outcome == OutcomeReplace {
+		// the registration joins the file it replaces
+		r.ItemID = m.idAt(d.path)
+	}
 	if d.done {
-		r.State, r.Received = StateDone, r.Size
+		r.State, r.Received, r.ItemID = StateDone, r.Size, m.idAt(d.path)
 	}
 	res := m.store(r, current)
 	if res.State != StateRejected && d.outcome != OutcomeReplace {
@@ -165,7 +169,7 @@ func (m *Manager) decideReplace(requested string, sha string, size int64, base s
 // keepBoth decides the path of a new version next to a file that has another version than the
 // replaced one: the next free name (beet-2.jpg). Caller holds fsLock.
 func (m *Manager) keepBoth(target string, current string, info os.FileInfo, except string) (replaceDecision, *rejection) {
-	kb := &KeptBoth{ID: m.ID(target), Path: target, SHA256: current, Size: info.Size(), ModTime: info.ModTime().UTC()}
+	kb := &KeptBoth{ID: m.idAt(target), Path: target, SHA256: current, Size: info.Size(), ModTime: info.ModTime().UTC()}
 	d, rej := m.decidePath(target, "", 0, except, 2, nil)
 	return replaceDecision{path: d.path, outcome: OutcomeKeptBoth, created: d.created, keptBoth: kb}, rej
 }
@@ -234,14 +238,14 @@ func (m *Manager) replacePath(r *Reservation, hashes fileHashes) (target string,
 			if rej != nil {
 				return "", false, d.created, rej, nil
 			}
-			r.Outcome, r.KeptBoth = OutcomeKeptBoth, d.keptBoth
+			r.Outcome, r.KeptBoth, r.ItemID = OutcomeKeptBoth, d.keptBoth, r.ReservationID
 			return d.path, false, d.created, nil, nil
 		}
 	case err == nil || errors.Is(err, fs.ErrNotExist):
 		// deleted during the upload, or something else is there now: brought back, at the next
 		// free name if the path is taken. A replace held no path, so another registration may
 		// hold it by now.
-		r.Outcome = OutcomeRecreated
+		r.Outcome, r.ItemID = OutcomeRecreated, r.ReservationID
 		if m.blocks(r.Path, r.ReservationID) {
 			d, rej := m.decidePath(r.Path, "", 0, r.ReservationID, 2, nil)
 			if rej != nil {
