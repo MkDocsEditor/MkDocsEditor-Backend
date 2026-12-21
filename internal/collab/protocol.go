@@ -23,7 +23,12 @@ const (
 	MsgDocumentRenamed  = "document-renamed"
 	MsgDocumentDeleted  = "document-deleted"
 	MsgError            = "error"
+	MsgArchivedEpoch    = "archived-epoch"
+	MsgArchivedChanges  = "archived-changes"
 )
+
+// FeatureArchivedEpoch in hello.features: the client answers MsgArchivedEpoch
+const FeatureArchivedEpoch = "archived-epoch"
 
 // Error codes of MsgError
 const (
@@ -68,6 +73,29 @@ type (
 		// InstanceID and InstanceColor are optional, see docs/sync-protocol.md section 6
 		InstanceID    string `json:"instanceId,omitempty"`
 		InstanceColor string `json:"instanceColor,omitempty"`
+		// Features lists what the client understands, see FeatureArchivedEpoch
+		Features []string `json:"features,omitempty"`
+	}
+
+	// ArchivedEpochMessage asks a client of an archived epoch for its changes, see
+	// docs/sync-protocol.md "Changes against an archived epoch"
+	ArchivedEpochMessage struct {
+		Type         string   `json:"type"`
+		DocumentID   string   `json:"documentId"`
+		Epoch        string   `json:"epoch"`
+		ArchiveHeads []string `json:"archiveHeads"`
+		// Missing are changes the archive lacks that the sent ones depend on
+		Missing []string `json:"missing,omitempty"`
+	}
+
+	// ArchivedChangesMessage is the answer of a client to ArchivedEpochMessage
+	ArchivedChangesMessage struct {
+		Type       string   `json:"type"`
+		DocumentID string   `json:"documentId"`
+		Epoch      string   `json:"epoch"`
+		Heads      []string `json:"heads"`
+		// Changes are concatenated change chunks, base64
+		Changes string `json:"changes"`
 	}
 
 	// UserInfo describes a user to other users
@@ -136,6 +164,9 @@ type (
 		ReadOnly      bool        `json:"readOnly"`
 		You           UserInfo    `json:"you"`
 		Actors        []ActorInfo `json:"actors"`
+		// BaseHeads are the heads of the client's document of an archived epoch whose text
+		// DocumentState has: the client diffs its unsynced edits from them
+		BaseHeads []string `json:"baseHeads,omitempty"`
 	}
 
 	SyncMessage struct {

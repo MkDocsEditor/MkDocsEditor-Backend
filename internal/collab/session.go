@@ -146,6 +146,12 @@ func (s *SyncServer) openSession(relPath string, absPath string, docID string) (
 
 	meta, saved, err := s.store.Load(relPath)
 	if err == nil && meta != nil {
+		if ops, cerr := countOperations(saved); cerr == nil {
+			meta.Operations = ops
+			s.warnLoadedSize(relPath, ops)
+		} else {
+			log.Printf("Unable to count the operations of %s: %v", relPath, cerr)
+		}
 		session.doc, err = automerge.Load(saved)
 		if err == nil {
 			// changes saved while they waited for their dependencies: the clients send them again
@@ -179,7 +185,9 @@ func (s *SyncServer) openSession(relPath string, absPath string, docID string) (
 		session.diskBaseText = fileText
 		session.diskBaseHeads = doc.Heads()
 		session.meta.DiskBaseHeads = formatHeads(session.diskBaseHeads)
-		if err = s.store.Save(session.meta, doc.Save()); err != nil {
+		state := doc.Save()
+		session.noteOperationsLocked(state)
+		if err = s.store.Save(session.meta, state); err != nil {
 			return nil, err
 		}
 		return session, nil
@@ -407,11 +415,13 @@ func (ds *docSession) flushLocked() {
 		}
 	}
 	state := ds.doc.Save()
+	ds.noteOperationsLocked(state)
 	if err := ds.server.store.Save(ds.meta, state); err != nil {
 		log.Printf("Unable to save the state of %s: %v", ds.meta.Path, err)
 		failed = true
 	} else {
 		ds.positionsDirty = false
+		metrics.DocumentOperationsMax.Set(float64(ds.server.store.MaxOperations()))
 	}
 	metrics.DocumentFlushDuration.Observe(time.Since(start).Seconds())
 	if failed {
@@ -624,6 +634,7 @@ func (ds *docSession) flushAfterDelay() {
 			delete(s.sessions, ds.meta.Path)
 		}
 		s.logSyncEvent(SyncEvent{Kind: SyncEventUnloaded, Path: ds.meta.Path})
+		s.noteUnloaded(ds.meta)
 	}
 }
 

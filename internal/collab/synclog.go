@@ -15,18 +15,21 @@ const maxLoggedClientName = 64
 
 // Kinds of sync events, see docs/metrics.md
 const (
-	SyncEventJoined         = "client-joined"
-	SyncEventLeft           = "client-left"
-	SyncEventChangesApplied = "changes-applied"
-	SyncEventRejected       = "sync-rejected"
-	SyncEventExternalChange = "external-change"
-	SyncEventFlushed        = "flushed"
-	SyncEventFlushFailed    = "flush-failed"
-	SyncEventLoaded         = "document-loaded"
-	SyncEventLoadFailed     = "document-load-failed"
-	SyncEventUnloaded       = "document-unloaded"
-	SyncEventDeleted        = "document-deleted"
-	SyncEventStateCorrupt   = "state-corrupt"
+	SyncEventJoined          = "client-joined"
+	SyncEventLeft            = "client-left"
+	SyncEventChangesApplied  = "changes-applied"
+	SyncEventRejected        = "sync-rejected"
+	SyncEventExternalChange  = "external-change"
+	SyncEventFlushed         = "flushed"
+	SyncEventFlushFailed     = "flush-failed"
+	SyncEventLoaded          = "document-loaded"
+	SyncEventLoadFailed      = "document-load-failed"
+	SyncEventUnloaded        = "document-unloaded"
+	SyncEventDeleted         = "document-deleted"
+	SyncEventStateCorrupt    = "state-corrupt"
+	SyncEventCompacted       = "compacted"
+	SyncEventArchiveTransfer = "archive-transfer"
+	SyncEventArchiveExpired  = "archive-expired"
 )
 
 // SyncEvent is one line of the sync event log. It describes what happened to a document and

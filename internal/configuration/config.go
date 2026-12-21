@@ -18,6 +18,13 @@ const DefaultMetricsPort = 9413
 // DefaultStateDirName is the name of the state folder inside the project folder
 const DefaultStateDirName = ".mkdocseditor"
 
+// Defaults of mkdocs.history
+const (
+	DefaultWarnOperations      = 500_000
+	DefaultCompactIntervalDays = 30
+	DefaultArchiveDays         = 183
+)
+
 type Configuration struct {
 	Server ServerConfiguration `yaml:"server"`
 	MkDocs MkDocsConfiguration `yaml:"mkdocs"`
@@ -92,6 +99,15 @@ func setDefaultValues() {
 	}
 	if CurrentConfig.MkDocs.StateDir == "" {
 		CurrentConfig.MkDocs.StateDir = filepath.Join(CurrentConfig.MkDocs.ProjectPath, DefaultStateDirName)
+	}
+	if CurrentConfig.MkDocs.History.WarnOperations == 0 {
+		CurrentConfig.MkDocs.History.WarnOperations = DefaultWarnOperations
+	}
+	if CurrentConfig.MkDocs.History.CompactIntervalDays == 0 {
+		CurrentConfig.MkDocs.History.CompactIntervalDays = DefaultCompactIntervalDays
+	}
+	if CurrentConfig.MkDocs.History.ArchiveDays == 0 {
+		CurrentConfig.MkDocs.History.ArchiveDays = DefaultArchiveDays
 	}
 	if CurrentConfig.MkDocs.ConfigFile == "" {
 		CurrentConfig.MkDocs.ConfigFile = filepath.Join(CurrentConfig.MkDocs.ProjectPath, mkdocsConfigFileDefaultName)

@@ -236,16 +236,22 @@ func (s *SyncServer) runAuthorshipJob(job *authorshipJob, ds *docSession, uuid s
 // writes the new snapshot. It also writes what it got so far when the server shuts down, so a long
 // replay does not start over.
 func (s *SyncServer) replayFromSnapshot(uuid string, epoch string, saved []byte) (*authorshipState, error) {
+	state, _, err := s.replayWithDoc(uuid, epoch, saved)
+	return state, err
+}
+
+// replayWithDoc is replayFromSnapshot that also returns the loaded document
+func (s *SyncServer) replayWithDoc(uuid string, epoch string, saved []byte) (*authorshipState, *automerge.Doc, error) {
 	select {
 	case s.authorshipSlots <- struct{}{}:
 		defer func() { <-s.authorshipSlots }()
 	case <-s.stop:
-		return nil, errAuthorshipStopped
+		return nil, nil, errAuthorshipStopped
 	}
 	start := time.Now()
 	doc, err := automerge.Load(saved)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	mode := metrics.AuthorshipReplayFull
@@ -265,7 +271,7 @@ func (s *SyncServer) replayFromSnapshot(uuid string, epoch string, saved []byte)
 	}
 	if mode == metrics.AuthorshipReplayFull {
 		if changes, err = doc.Changes(); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 
@@ -273,19 +279,19 @@ func (s *SyncServer) replayFromSnapshot(uuid string, epoch string, saved []byte)
 		select {
 		case <-s.stop:
 			s.writeAuthorshipSnapshot(uuid, epoch, state)
-			return nil, errAuthorshipStopped
+			return nil, nil, errAuthorshipStopped
 		default:
 		}
 		batch := changes[:min(authorshipBatchChanges, len(changes))]
 		changes = changes[len(batch):]
 		if err = state.advance(batch); err != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
 	s.writeAuthorshipSnapshot(uuid, epoch, state)
 	metrics.AuthorshipReplays.WithLabelValues(mode).Inc()
 	metrics.AuthorshipReplayDuration.WithLabelValues(mode).Observe(time.Since(start).Seconds())
-	return state, nil
+	return state, doc, nil
 }
 
 func (s *SyncServer) writeAuthorshipSnapshot(uuid string, epoch string, state *authorshipState) {

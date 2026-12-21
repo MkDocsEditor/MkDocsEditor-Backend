@@ -324,6 +324,31 @@ func (m *Manager) PageMoved(pageUUID string, heads []string) {
 	}
 }
 
+// CopyRenameActor copies the rename records of an actor in a page to another actor: the
+// transfer of an archived epoch writes the changes of an actor with a fresh actor of the same
+// subject when the actor already wrote after the transfer marker, and the links of those
+// changes still need the records
+func (m *Manager) CopyRenameActor(pageUUID string, from string, to string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	var copies []collab.RenameRecord
+	for k, r := range m.renames[pageUUID] {
+		if k.actor == from {
+			c := cloneRecord(r)
+			c.ActorID = to
+			copies = append(copies, c)
+		}
+	}
+	for i := range copies {
+		if err := m.saveRenameLocked(&copies[i]); err != nil {
+			log.Printf("Unable to copy the rename record %s/%s to actor %s: %v", pageUUID, copies[i].ReservationID, to, err)
+		}
+	}
+	if len(copies) > 0 {
+		m.schedule([]string{pageUUID})
+	}
+}
+
 // moveRenamesLocked maps the paths of the rename records with the move of a folder. The mapped
 // paths are added, the old ones kept: the move engine does not rewrite links to paths that do
 // not exist, so the client's links may point to either. It returns the pages whose records
