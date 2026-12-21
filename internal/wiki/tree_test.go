@@ -2,6 +2,7 @@ package wiki_test
 
 import (
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -258,5 +259,85 @@ func TestCreateDocumentFrontMatter(t *testing.T) {
 		if doc.Title == "" || (name != "index" && doc.Title != name) {
 			t.Errorf("%s: title %q", name, doc.Title)
 		}
+	}
+}
+
+// The url of a document is where MkDocs serves its page: index.md and README.md are the page of
+// their folder, also without use_directory_urls
+func TestDocumentURL(t *testing.T) {
+	for _, c := range []struct {
+		relPath     string
+		directories bool
+		hasIndex    bool
+		want        string
+	}{
+		{"index.md", true, true, ""},
+		{"index.md", false, true, "index.html"},
+		{"guide/setup.md", true, false, "guide/setup/"},
+		{"guide/setup.md", false, false, "guide/setup.html"},
+		{"Foo/index.md", true, true, "Foo/"},
+		{"Foo/index.md", false, true, "Foo/index.html"},
+		{"Smart Home/README.md", true, false, "Smart%20Home/"},
+		{"Smart Home/README.md", false, false, "Smart%20Home/index.html"},
+		// MkDocs leaves a README next to an index.md out of the site
+		{"Foo/README.md", true, true, "Foo/README/"},
+		{"README.md", true, false, ""},
+		// both names are case-sensitive, as in MkDocs
+		{"Foo/Index.md", true, false, "Foo/Index/"},
+		{"Foo/readme.md", true, false, "Foo/readme/"},
+		{"notes.md/a b.md", true, false, "notes.md/a%20b/"},
+	} {
+		if got := wiki.DocumentURL(c.relPath, c.directories, c.hasIndex); got != c.want {
+			t.Errorf("DocumentURL(%q, %v, %v) = %q, want %q", c.relPath, c.directories, c.hasIndex, got, c.want)
+		}
+	}
+}
+
+// The tree uses the rules of DocumentURL and use_directory_urls of mkdocs.yml
+func TestTreeDocumentURLs(t *testing.T) {
+	project := wikitest.New(t)
+	docs := filepath.Join(project, "docs")
+	for name, content := range map[string]string{
+		"guide/index.md":   "# Guide\n",
+		"guide/README.md":  "# Readme\n",
+		"Smart/README.md":  "# Smart\n",
+		"Smart/devices.md": "# Devices\n",
+	} {
+		if err := os.MkdirAll(filepath.Dir(filepath.Join(docs, name)), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(docs, name), []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	urls := func(tm *wiki.TreeManager) map[string]string {
+		out := map[string]string{}
+		for s := range tm.Root().Walk() {
+			for _, d := range s.Documents {
+				out[d.RelPath] = d.SubURL
+			}
+		}
+		return out
+	}
+	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs)
+	want := map[string]string{"index.md": "", "guide/setup.md": "guide/setup/", "guide/index.md": "guide/",
+		"guide/README.md": "guide/README/", "Smart/README.md": "Smart/", "Smart/devices.md": "Smart/devices/"}
+	if got := urls(tm); !maps.Equal(got, want) {
+		t.Errorf("urls = %v, want %v", got, want)
+	}
+
+	config := configuration.CurrentConfig.MkDocs.ConfigFile
+	data, err := os.ReadFile(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(config, append(data, []byte("use_directory_urls: false\n")...), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	tm.CreateItemTree()
+	want = map[string]string{"index.md": "index.html", "guide/setup.md": "guide/setup.html", "guide/index.md": "guide/index.html",
+		"guide/README.md": "guide/README.html", "Smart/README.md": "Smart/index.html", "Smart/devices.md": "Smart/devices.html"}
+	if got := urls(tm); !maps.Equal(got, want) {
+		t.Errorf("without directory urls: %v, want %v", got, want)
 	}
 }
