@@ -993,6 +993,7 @@ func TestSyncConcurrentClients(t *testing.T) {
 func TestStateDirInsideDocsIsRefused(t *testing.T) {
 	project := wikitest.New(t)
 	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs)
+	tm.CreateItemTree()
 	if _, err := collab.NewSyncServer(tm, newTestAuthenticator(t, t.TempDir()), filepath.Join(project, "docs", ".state"), nil); err == nil {
 		t.Error("state dir inside docs accepted")
 	}

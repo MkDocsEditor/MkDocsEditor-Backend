@@ -50,6 +50,7 @@ func newRestTestEnvWithAuth(t *testing.T, accounts bool, configure ...func(c *co
 		srv.Auth.Disabled = true
 	}
 	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs)
+	tm.CreateItemTree()
 	authenticator := newTestAuthenticator(t, filepath.Join(project, ".mkdocseditor"))
 	ss, err := collab.NewSyncServer(tm, authenticator, filepath.Join(project, ".mkdocseditor"), configuration.CurrentConfig.Server.CORS.AllowedOrigins)
 	if err != nil {

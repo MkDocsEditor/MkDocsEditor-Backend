@@ -312,7 +312,7 @@ func (s *SyncServer) FinishAdoption(uuid string, requestedPath string) {
 	if !ok {
 		return
 	}
-	d := s.treeManager.GetDocument(s.treeManager.IDOfRelPath(relPath))
+	d := s.treeManager.DocumentAt(relPath)
 	if d == nil {
 		log.Printf("The adopted page %s is not in the tree", relPath)
 		return
@@ -361,7 +361,7 @@ func (s *SyncServer) adoptedPageEdits(text string, uuid string, requestedPath st
 		case s.reservations != nil && s.reservations.RenamedFrom(uuid, target):
 			// the rename worker takes it to the file the server renamed
 		default:
-			item, _, ok := s.ResolveRedirect(s.treeManager.IDOfRelPath(target), "")
+			item, ok := s.movedFromIn(lookup, target)
 			if !ok {
 				// broken: stays as written
 				continue

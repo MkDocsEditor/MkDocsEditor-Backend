@@ -105,7 +105,7 @@ func (t *mcpTools) requestUpload(_ context.Context, _ *mcp.CallToolRequest, in m
 		return nil, nil, err
 	}
 	tm := t.rs.treeManager
-	if existing := tm.GetResource(tm.IDOfRelPath(rel)); existing != nil && !in.Replace {
+	if existing := tm.ResourceAt(rel); existing != nil && !in.Replace {
 		return nil, nil, fmt.Errorf("%s exists (%s): pass replace to overwrite it", rel, formatBytes(int(existing.Filesize)))
 	}
 	if err = t.allowWrite(); err != nil {

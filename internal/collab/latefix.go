@@ -16,7 +16,7 @@ type movedReference struct {
 // MovedTarget returns the item a broken destination's path was moved to, and the destination
 // that points there from the document at sourcePath, see docs/references.md section 7
 func (s *SyncServer) MovedTarget(sourcePath string, d references.Destination) (movedReference, bool) {
-	if d.Outside || !s.redirects.hasEntries() {
+	if d.Outside || !s.hasMoves() {
 		return movedReference{}, false
 	}
 	if s.isReserved(d.Path) || s.renamedFrom(sourcePath, d.Path) {
@@ -25,8 +25,7 @@ func (s *SyncServer) MovedTarget(sourcePath string, d references.Destination) (m
 		// docs/offline-resources.md section 9
 		return movedReference{}, false
 	}
-	id := s.treeManager.IDOfRelPath(d.Path)
-	item, _, ok := s.ResolveRedirect(id, "")
+	item, ok := s.MovedFrom(d.Path)
 	if !ok {
 		return movedReference{}, false
 	}
@@ -35,7 +34,7 @@ func (s *SyncServer) MovedTarget(sourcePath string, d references.Destination) (m
 
 // lateFixEdits finds the broken references of a text whose path is the old path of a moved item
 func (s *SyncServer) lateFixEdits(text string, sourcePath string) []references.TextEdit {
-	if !s.redirects.hasEntries() {
+	if !s.hasMoves() {
 		return nil
 	}
 	var lookup *references.TreeLookup

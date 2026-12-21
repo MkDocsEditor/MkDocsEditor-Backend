@@ -32,7 +32,7 @@ func (t *mcpTools) documentURL(d *wiki.Document) string {
 // there now (deleted or moved since)
 func (t *mcpTools) documentURLOfPath(rel string) string {
 	tm := t.rs.treeManager
-	return t.documentURL(tm.GetDocument(tm.IDOfRelPath(rel)))
+	return t.documentURL(tm.DocumentAt(rel))
 }
 
 // urlPattern is the url of an item of a kind with the placeholder <id>, for lists

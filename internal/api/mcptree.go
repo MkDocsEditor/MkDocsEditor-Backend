@@ -160,7 +160,7 @@ func (t *mcpTools) ensureSection(rel string) (s *wiki.Section, created []string,
 		return s, nil, nil
 	}
 	for _, name := range strings.Split(rel, "/") {
-		next := tm.GetSection(tm.IDOfRelPath(path.Join(s.RelPath, name)))
+		next := tm.SectionAt(path.Join(s.RelPath, name))
 		if next == nil {
 			if next, err = tm.CreateSection(s.ID, name); err != nil {
 				return nil, created, fmt.Errorf("cannot create the section %s: %w", path.Join(s.RelPath, name), err)
@@ -209,7 +209,7 @@ func (t *mcpTools) uploadTarget(p, document string) (string, error) {
 		return "", fmt.Errorf("invalid file name %q: no leading dot, no slashes or control characters", path.Base(rel))
 	}
 	tm := t.rs.treeManager
-	if tm.GetDocument(tm.IDOfRelPath(rel)) != nil || tm.GetSection(tm.IDOfRelPath(rel)) != nil {
+	if tm.DocumentAt(rel) != nil || tm.SectionAt(rel) != nil {
 		return "", fmt.Errorf("%s is a page or a section, not a file", rel)
 	}
 	return rel, nil
@@ -226,7 +226,7 @@ func (t *mcpTools) storeResource(rel string, content io.Reader, replace bool) (s
 	var created []string
 	var err error
 	verb, done := "Upload", "uploaded"
-	if existing := tm.GetResource(tm.IDOfRelPath(rel)); existing != nil {
+	if existing := tm.ResourceAt(rel); existing != nil {
 		if !replace {
 			return "", fmt.Errorf("%s exists (%s): pass replace to overwrite it", rel, formatBytes(int(existing.Filesize)))
 		}
@@ -260,7 +260,7 @@ func (t *mcpTools) createSection(_ context.Context, _ *mcp.CallToolRequest, in m
 		return nil, nil, err
 	}
 	tm := t.rs.treeManager
-	if tm.GetSection(tm.IDOfRelPath(rel)) != nil {
+	if tm.SectionAt(rel) != nil {
 		return nil, nil, fmt.Errorf("the section %s exists", rel)
 	}
 	if err = t.allowWrite(); err != nil {

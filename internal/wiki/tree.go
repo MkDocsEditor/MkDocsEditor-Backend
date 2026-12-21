@@ -148,7 +148,8 @@ type TreeManager struct {
 
 	rootPath string
 	mkdocs   configuration.MkDocsConfiguration
-	tree     *Section
+	// tree is the current snapshot, nil before the first build
+	tree *treeSnapshot
 
 	listenerLock sync.Mutex
 	listeners    []func(oldTree *Section, newTree *Section)
@@ -166,14 +167,50 @@ type TreeManager struct {
 	reserved func(relPath string, folder bool) bool
 }
 
-// NewTreeManager creates a TreeManager for the configured docs path and builds the initial tree
+// treeSnapshot is one immutable tree with its items by id and by path relative to the docs folder
+type treeSnapshot struct {
+	root       *Section
+	sections   map[string]*Section
+	documents  map[string]*Document
+	resources  map[string]*Resource
+	sectionAt  map[string]*Section
+	documentAt map[string]*Document
+	resourceAt map[string]*Resource
+}
+
+// newTreeSnapshot indexes a tree
+func newTreeSnapshot(root *Section) *treeSnapshot {
+	t := &treeSnapshot{
+		root:       root,
+		sections:   map[string]*Section{},
+		documents:  map[string]*Document{},
+		resources:  map[string]*Resource{},
+		sectionAt:  map[string]*Section{},
+		documentAt: map[string]*Document{},
+		resourceAt: map[string]*Resource{},
+	}
+	for s := range root.Walk() {
+		t.sections[s.ID] = s
+		t.sectionAt[s.RelPath] = s
+		for _, d := range s.Documents {
+			t.documents[d.ID] = d
+			t.documentAt[d.RelPath] = d
+		}
+		for _, r := range s.Resources {
+			t.resources[r.ID] = r
+			t.resourceAt[r.RelPath] = r
+		}
+	}
+	return t
+}
+
+// NewTreeManager creates a TreeManager for the configured docs path. It has no tree until the
+// first CreateItemTree.
 func NewTreeManager(mkdocs configuration.MkDocsConfiguration) *TreeManager {
-	treeManager := &TreeManager{
+	return &TreeManager{
 		rootPath: filepath.Clean(mkdocs.DocsPath),
 		mkdocs:   mkdocs,
 	}
-	treeManager.CreateItemTree()
-	return treeManager
 }
 
 // SetModelPreviews sets which 3D model features work and the function that gives the
@@ -228,8 +265,16 @@ func (tm *TreeManager) AddTreeChangeListener(f func(oldTree *Section, newTree *S
 	tm.listeners = append(tm.listeners, f)
 }
 
-// Root returns the current snapshot of the tree
+// Root returns the current snapshot of the tree, nil before the first build
 func (tm *TreeManager) Root() *Section {
+	if t := tm.snapshot(); t != nil {
+		return t.root
+	}
+	return nil
+}
+
+// snapshot returns the current tree snapshot, nil before the first build
+func (tm *TreeManager) snapshot() *treeSnapshot {
 	tm.lock.RLock()
 	defer tm.lock.RUnlock()
 	return tm.tree
@@ -248,9 +293,13 @@ func (tm *TreeManager) CreateItemTree() {
 	setSectionIndexes(root)
 	tm.meta.prune(tm.build)
 
+	snapshot := newTreeSnapshot(root)
 	tm.lock.Lock()
-	oldTree := tm.tree
-	tm.tree = root
+	var oldTree *Section
+	if tm.tree != nil {
+		oldTree = tm.tree.root
+	}
+	tm.tree = snapshot
 	tm.lock.Unlock()
 
 	tm.listenerLock.Lock()
@@ -420,32 +469,50 @@ func (tm *TreeManager) createResourceForTree(parentFolderPath string, f os.FileI
 	return r
 }
 
-// GetSection finds a section with the given id in the document tree
+// GetSection returns the section with the given id, or nil
 func (tm *TreeManager) GetSection(id string) *Section {
-	for s := range tm.Root().Walk() {
-		if s.ID == id {
-			return s
-		}
+	if t := tm.snapshot(); t != nil {
+		return t.sections[id]
 	}
 	return nil
 }
 
-// GetDocument finds a document with the given id in the document tree
+// GetDocument returns the document with the given id, or nil
 func (tm *TreeManager) GetDocument(id string) *Document {
-	for s := range tm.Root().Walk() {
-		if i := slices.IndexFunc(s.Documents, func(d *Document) bool { return d.ID == id }); i >= 0 {
-			return s.Documents[i]
-		}
+	if t := tm.snapshot(); t != nil {
+		return t.documents[id]
 	}
 	return nil
 }
 
-// GetResource finds a resource with the given id in the document tree
+// GetResource returns the resource with the given id, or nil
 func (tm *TreeManager) GetResource(id string) *Resource {
-	for s := range tm.Root().Walk() {
-		if i := slices.IndexFunc(s.Resources, func(r *Resource) bool { return r.ID == id }); i >= 0 {
-			return s.Resources[i]
-		}
+	if t := tm.snapshot(); t != nil {
+		return t.resources[id]
+	}
+	return nil
+}
+
+// SectionAt returns the section at a path relative to the docs folder ("" is the root), or nil
+func (tm *TreeManager) SectionAt(relPath string) *Section {
+	if t := tm.snapshot(); t != nil {
+		return t.sectionAt[relPath]
+	}
+	return nil
+}
+
+// DocumentAt returns the document at a path relative to the docs folder, or nil
+func (tm *TreeManager) DocumentAt(relPath string) *Document {
+	if t := tm.snapshot(); t != nil {
+		return t.documentAt[relPath]
+	}
+	return nil
+}
+
+// ResourceAt returns the resource at a path relative to the docs folder, or nil
+func (tm *TreeManager) ResourceAt(relPath string) *Resource {
+	if t := tm.snapshot(); t != nil {
+		return t.resourceAt[relPath]
 	}
 	return nil
 }
@@ -518,7 +585,7 @@ func (tm *TreeManager) CreateSection(parentSectionID string, sectionName string)
 		return nil, err
 	}
 	tm.CreateItemTree()
-	return tm.GetSection(tm.GenerateID(sectionPath)), nil
+	return tm.SectionAt(tm.relPath(sectionPath)), nil
 }
 
 // CreateDocument creates a new document as a child of the given parent section. It starts with
@@ -546,7 +613,7 @@ func (tm *TreeManager) CreateDocument(parentSectionID string, documentName strin
 		return nil, err
 	}
 	tm.CreateItemTree()
-	return tm.GetDocument(tm.GenerateID(documentPath)), nil
+	return tm.DocumentAt(tm.relPath(documentPath)), nil
 }
 
 // CreateResource creates a new resource file with the given content as a child of the given parent section
@@ -572,7 +639,7 @@ func (tm *TreeManager) CreateResource(parentSectionID string, resourceName strin
 		return nil, err
 	}
 	tm.CreateItemTree()
-	return tm.GetResource(tm.GenerateID(resourcePath)), nil
+	return tm.ResourceAt(tm.relPath(resourcePath)), nil
 }
 
 // ReplaceResource replaces the content of a resource. The file is replaced atomically, so

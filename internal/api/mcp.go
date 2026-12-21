@@ -258,7 +258,7 @@ func (t *mcpTools) document(ref string) (*wiki.Document, error) {
 		rel += wiki.MarkdownFileExtension
 	}
 	if rel != wiki.MarkdownFileExtension && path.Clean(rel) == rel {
-		if d := tm.GetDocument(tm.IDOfRelPath(rel)); d != nil {
+		if d := tm.DocumentAt(rel); d != nil {
 			return d, nil
 		}
 	}
@@ -274,7 +274,7 @@ func (t *mcpTools) section(ref string) (*wiki.Section, error) {
 	}
 	rel := strings.Trim(ref, "/")
 	if rel == "" || path.Clean(rel) == rel {
-		if s := tm.GetSection(tm.IDOfRelPath(rel)); s != nil {
+		if s := tm.SectionAt(rel); s != nil {
 			return s, nil
 		}
 	}

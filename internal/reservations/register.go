@@ -492,7 +492,7 @@ func (m *Manager) recheckDocuments(p *prepared) *rejection {
 
 // inTree reports whether a page is in the tree
 func (m *Manager) inTree(relPath string) bool {
-	return m.tm.GetDocument(m.tm.IDOfRelPath(relPath)) != nil
+	return m.tm.DocumentAt(relPath) != nil
 }
 
 // place decides the state of an item: the current state of a repeated registration, or a new
@@ -848,7 +848,7 @@ func (m *Manager) mapMovedFolder(rel string) string {
 		if info, err := os.Stat(abs); err == nil && info.IsDir() {
 			return rel
 		}
-		if item, _, ok := m.sync.ResolveRedirect(m.tm.IDOfRelPath(dir), ""); ok && item.Type == wiki.TypeSection {
+		if item, ok := m.sync.MovedFrom(dir); ok && item.Type == wiki.TypeSection {
 			if mapped, ok := wiki.MovePath(rel, dir, item.Path); ok {
 				return mapped
 			}
