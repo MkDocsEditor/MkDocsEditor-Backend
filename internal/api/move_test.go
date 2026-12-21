@@ -293,3 +293,34 @@ func TestBrokenReferenceMovedTo(t *testing.T) {
 		t.Fatalf("broken: %+v", found)
 	}
 }
+
+// The path history answers the newest move away from a path, and nothing once the item of that
+// move is back at the path
+func TestPathHistoryMovedFrom(t *testing.T) {
+	e := newRestTestEnv(t)
+	if _, ok := e.rs.sync.MovedFrom("guide"); ok {
+		t.Fatal("nothing moved yet")
+	}
+	guide := wikitest.FindSection(e.tm.Root(), "guide")
+	e.move(collab.MoveRequest{Type: wiki.TypeSection, ID: guide.ID, Parent: wiki.RootSectionID, Name: "a"}, http.StatusOK)
+	if item, ok := e.rs.sync.MovedFrom("guide"); !ok || item.Path != "a" || item.Type != wiki.TypeSection {
+		t.Fatalf("after the first move: %+v %v", item, ok)
+	}
+	if item, ok := e.rs.sync.MovedFrom("guide/setup.md"); !ok || item.Path != "a/setup.md" {
+		t.Errorf("a document below the moved folder: %+v %v", item, ok)
+	}
+
+	// a new folder at the old path moves away too: the newest move wins
+	second := decode[wiki.Section](t, e.doJSON(http.MethodPost, "/section/", NewItemRequest{Parent: wiki.RootSectionID, Name: "guide"}))
+	e.move(collab.MoveRequest{Type: wiki.TypeSection, ID: second.ID, Parent: wiki.RootSectionID, Name: "b"}, http.StatusOK)
+	item, ok := e.rs.sync.MovedFrom("guide")
+	if !ok || item.Path != "b" {
+		t.Fatalf("after the second move: %+v %v", item, ok)
+	}
+
+	// that folder comes back to the old path
+	e.move(collab.MoveRequest{Type: wiki.TypeSection, ID: item.ID, Parent: wiki.RootSectionID, Name: "guide"}, http.StatusOK)
+	if item, ok := e.rs.sync.MovedFrom("guide"); ok {
+		t.Errorf("the item is back at its old path, got %+v", item)
+	}
+}
