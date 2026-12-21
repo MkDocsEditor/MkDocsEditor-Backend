@@ -22,12 +22,20 @@ const (
 	MaxClientDocumentBytes = 4 << 20
 )
 
-// The largest history and the longest text of a page a client registers (4 MiB, the limit of
-// the content API); variables for the tests
+// The bounds of a page a client registers, variables for the tests. Loading costs about 2 µs
+// and 1 KiB of memory per operation, so a million operations take about 2 s and 1 GiB; the text
+// may have half as many bytes, which leaves room for its history. See
+// docs/offline-resources.md section 7.
 var (
-	maxClientDocumentChanges = 100_000
-	maxClientDocumentText    = 4 << 20
+	maxClientDocumentChanges  = 100_000
+	maxClientDocumentOps      = 1_000_000
+	maxClientDocumentText     = 512 << 10
+	maxClientDocumentActors   = 64
+	maxClientDocumentInflated = 16 << 20
 )
+
+// clientDocumentParses limits how many client documents are loaded at the same time
+var clientDocumentParses = make(chan struct{}, 2)
 
 // ErrInvalidDocument is a client document that the server does not adopt
 var ErrInvalidDocument = errors.New("invalid document")
@@ -48,8 +56,10 @@ func invalidDocument(format string, args ...any) error {
 }
 
 // ParseClientDocument loads and checks the saved state of a page a client created: at most 4 MiB
-// of state, 4 MiB of text and 100 000 changes, no missing changes, the root has exactly the key
-// content with exactly one value, a Text object, and the text has no "\r". The errors wrap
+// of state, 512 KiB of text, a million operations, 100 000 changes and 64 actors, no missing
+// changes, the root has exactly the key content with exactly one value, a Text object, and the
+// text has no "\r". The operations, changes and actors are counted before the state is loaded,
+// see docscan.go. At most two states are loaded at the same time. The errors wrap
 // ErrInvalidDocument.
 func ParseClientDocument(state []byte) (*ClientDocument, error) {
 	if len(state) == 0 {
@@ -58,6 +68,12 @@ func ParseClientDocument(state []byte) (*ClientDocument, error) {
 	if len(state) > MaxClientDocumentBytes {
 		return nil, invalidDocument("the document state is larger than %d bytes", MaxClientDocumentBytes)
 	}
+	if _, err := scanDocument(state, docLimits{ops: int64(maxClientDocumentOps), changes: int64(maxClientDocumentChanges),
+		actors: int64(maxClientDocumentActors), inflated: int64(maxClientDocumentInflated)}); err != nil {
+		return nil, invalidDocument("%v", err)
+	}
+	clientDocumentParses <- struct{}{}
+	defer func() { <-clientDocumentParses }()
 	doc, err := automerge.Load(state)
 	if err != nil {
 		return nil, invalidDocument("the document state cannot be loaded: %v", err)
@@ -79,15 +95,21 @@ func ParseClientDocument(state []byte) (*ClientDocument, error) {
 	if len(changes) > maxClientDocumentChanges {
 		return nil, invalidDocument("the document has more than %d changes", maxClientDocumentChanges)
 	}
+	seen := map[string]bool{}
 	var actors []string
 	for _, c := range changes {
 		actor := c.ActorID()
+		if seen[actor] {
+			continue
+		}
+		if len(seen) == maxClientDocumentActors {
+			return nil, invalidDocument("the document has more than %d actors", maxClientDocumentActors)
+		}
 		if err = ValidateActorID(actor); err != nil {
 			return nil, invalidDocument("%v", err)
 		}
-		if !slices.Contains(actors, actor) {
-			actors = append(actors, actor)
-		}
+		seen[actor] = true
+		actors = append(actors, actor)
 	}
 	slices.Sort(actors)
 	keys, err := doc.RootMap().Keys()
@@ -149,10 +171,12 @@ func (s *SyncServer) StateByUUID(uuid string) (relPath string, epoch string, ok 
 }
 
 // AdoptLocked makes a client document the state of a new page at relPath: the uuid, a new epoch,
-// its heads as the disk base, saved before the file is written with its text. A state indexed
-// at the path without a file (the file went outside the server) is archived first. The caller
-// holds s.mu and fsLock, and checked that nothing is at relPath. It returns the new epoch.
-func (s *SyncServer) AdoptLocked(cd *ClientDocument, uuid string, relPath string) (string, error) {
+// its heads as the disk base, saved before the file is written with its text. The meta keeps the
+// account and the adopted heads, so a repeated registration finds the page (RecoverAdoptionLocked).
+// A state indexed at the path without a file (the file went outside the server) is archived
+// first. When the state or the file cannot be written, nothing stays. The caller holds s.mu and
+// fsLock, and checked that nothing is at relPath. It returns the new epoch.
+func (s *SyncServer) AdoptLocked(cd *ClientDocument, uuid string, relPath string, accountID string) (string, error) {
 	if s.closed {
 		return "", errors.New("server is shutting down")
 	}
@@ -171,28 +195,83 @@ func (s *SyncServer) AdoptLocked(cd *ClientDocument, uuid string, relPath string
 			return "", err
 		}
 	}
-	meta := &DocumentMeta{UUID: uuid, Path: relPath, Epoch: newRandomID(), DiskBaseHeads: cd.Heads}
+	meta := &DocumentMeta{UUID: uuid, Path: relPath, Epoch: newRandomID(), DiskBaseHeads: cd.Heads,
+		AdoptedBy: accountID, AdoptedHeads: cd.Heads}
+	// the client still has the page and registers it again
+	discard := func(what string, cause error) {
+		if derr := s.store.Discard(meta); derr != nil {
+			log.Printf("Unable to discard the state of %s after %s could not be written (%v): %v", relPath, what, cause, derr)
+		}
+	}
 	if err = s.store.Save(meta, cd.doc.Save()); err != nil {
+		discard("its state", err)
 		return "", err
 	}
 	if err = wiki.WriteFile(abs, []byte(cd.Text)); err != nil {
-		// the client still has the page and registers it again
-		if derr := s.store.Discard(meta); derr != nil {
-			log.Printf("Unable to discard the state of %s after its file could not be written: %v", relPath, derr)
-		}
+		discard("its file", err)
 		return "", err
 	}
 	return meta.Epoch, nil
 }
 
+// Adoption is a page created offline that the server adopted
+type Adoption struct {
+	// Path is where the page is now, Epoch and Heads are those of the adoption
+	Path  string
+	Epoch string
+	Heads []string
+	// Written is true when the file was missing and was written again
+	Written bool
+}
+
+// RecoverAdoptionLocked finds the page that an account registered with the uuid: the answer to a
+// repeated registration whose first answer was lost, or whose registration row could not be
+// saved. A missing file (a crash between the state and the file) is written again from the
+// state. ok is false when no active state with the uuid was adopted for the account. The caller
+// holds s.mu and fsLock.
+func (s *SyncServer) RecoverAdoptionLocked(uuid string, accountID string) (*Adoption, bool, error) {
+	meta := s.store.ByUUID(uuid)
+	if meta == nil || meta.AdoptedBy == "" || meta.AdoptedBy != accountID {
+		return nil, false, nil
+	}
+	a := &Adoption{Path: meta.Path, Epoch: meta.Epoch, Heads: meta.AdoptedHeads}
+	if meta.Epoch != "" && s.sessions[meta.Path] == nil {
+		abs, err := s.absPath(meta.Path)
+		if err != nil {
+			return nil, false, err
+		}
+		exists, err := wiki.FileExists(abs)
+		if err != nil {
+			return nil, false, err
+		}
+		if !exists {
+			_, data, err := s.store.Load(meta.Path)
+			if err != nil {
+				return nil, false, err
+			}
+			doc, err := automerge.Load(data)
+			if err != nil {
+				return nil, false, err
+			}
+			text, err := doc.Path(ContentKey).Text().Get()
+			if err != nil {
+				return nil, false, err
+			}
+			if err = wiki.WriteFile(abs, []byte(text)); err != nil {
+				return nil, false, err
+			}
+			a.Written = true
+		}
+	}
+	return a, true, nil
+}
+
 // absPath is the absolute path of a path relative to the docs folder
 func (s *SyncServer) absPath(relPath string) (string, error) {
-	root := filepath.Clean(s.treeManager.RootPath())
-	abs := filepath.Join(root, filepath.FromSlash(relPath))
-	if !strings.HasPrefix(abs, root+string(filepath.Separator)) {
-		return "", fmt.Errorf("the path %s is outside of the docs folder", relPath)
+	if relPath == "" {
+		return "", errors.New("no path")
 	}
-	return abs, nil
+	return wiki.Within(s.treeManager.RootPath(), filepath.FromSlash(relPath))
 }
 
 // FinishAdoption runs the server's rewrites on an adopted page, as one server change after the

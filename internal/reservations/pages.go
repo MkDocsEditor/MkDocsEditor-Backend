@@ -147,6 +147,17 @@ func (m *Manager) mapAccountFolders(accountID string, p string) string {
 	return p
 }
 
+// storeAdopted stores the registration of an adopted page. When the row cannot be saved, the
+// answer is still the page: a repeated registration finds it by its state.
+func (m *Manager) storeAdopted(r *Reservation, current *Reservation) *Result {
+	res := m.store(r, current)
+	if res.State == StateRejected && res.Reason == ReasonInternal {
+		log.Printf("The page %s was adopted, but its registration %s was not stored", r.Path, r.ReservationID)
+		res = m.lockedResult(r)
+	}
+	return res
+}
+
 // placePage adopts a page a client created offline, see docs/offline-resources.md section 7.
 // Caller holds the lock of the sync server and fsLock.
 func (m *Manager) placePage(accountID string, device string, it *Item, p *prepared) (*Result, bool) {
@@ -160,18 +171,31 @@ func (m *Manager) placePage(accountID string, device string, it *Item, p *prepar
 	if current != nil {
 		r.CreatedAt = current.CreatedAt
 	}
-	rej := p.rejected
-	if rej == nil && m.sync.UUIDExists(it.ReservationID) {
-		rej = reject(ReasonUUIDExists, "a page with the uuid %s exists or existed: register with a new reservationId", it.ReservationID)
+	if m.sync.UUIDExists(it.ReservationID) {
+		// adopted before for this account: its answer was lost, or its row was not stored
+		a, ok, err := m.sync.RecoverAdoptionLocked(it.ReservationID, accountID)
+		if err != nil {
+			log.Printf("Unable to recover the adopted page %s: %v", it.ReservationID, err)
+			return &Result{ReservationID: it.ReservationID, State: StateRejected, Reason: ReasonInternal,
+				Message: "the server cannot store the page: register it again"}, false
+		}
+		if ok {
+			r.Path, r.State, r.Renamed, r.Epoch, r.Heads = a.Path, StateDone, a.Path != it.Path, a.Epoch, a.Heads
+			res := m.storeAdopted(r, current)
+			res.Created, res.Recovered = a.Written, true
+			return res, a.Written
+		}
+		return m.storeRejection(r, current, reject(ReasonUUIDExists,
+			"a page with the uuid %s exists or existed: register with a new reservationId", it.ReservationID)), false
 	}
-	if rej != nil {
-		return m.storeRejection(r, current, rej), false
+	if p.rejected != nil {
+		return m.storeRejection(r, current, p.rejected), false
 	}
 	decision, rej := m.decidePath(m.mapAccountFolders(accountID, it.Path), "", 0, it.ReservationID, 1, m.sync.PageBusyLocked)
 	if rej != nil {
 		return m.storeRejection(r, current, rej), decision.created
 	}
-	epoch, err := m.sync.AdoptLocked(p.client, it.ReservationID, decision.path)
+	epoch, err := m.sync.AdoptLocked(p.client, it.ReservationID, decision.path, accountID)
 	if err != nil {
 		log.Printf("Unable to adopt the page %s: %v", decision.path, err)
 		return &Result{ReservationID: it.ReservationID, State: StateRejected, Reason: ReasonInternal,
@@ -179,10 +203,7 @@ func (m *Manager) placePage(accountID string, device string, it *Item, p *prepar
 	}
 	r.Path, r.State, r.Renamed = decision.path, StateDone, decision.path != it.Path
 	r.Epoch, r.Heads = epoch, p.client.Heads
-	res := m.store(r, current)
-	if res.State != StateDone {
-		log.Printf("The page %s was adopted, but its registration %s was not stored", decision.path, it.ReservationID)
-	}
+	res := m.storeAdopted(r, current)
 	res.Created = true
 	if r.Renamed {
 		metrics.ReservationRenames.WithLabelValues("registration").Inc()

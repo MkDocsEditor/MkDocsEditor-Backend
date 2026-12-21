@@ -46,6 +46,11 @@ type DocumentMeta struct {
 	// Ghosts are the client instances that left recently, by instance id. They are saved because
 	// a document unloads when its last connection leaves.
 	Ghosts map[string]InstanceGhost `json:"ghosts,omitempty"`
+	// AdoptedBy and AdoptedHeads are set for a page created offline: the account that registered
+	// it and the heads of the document the server adopted. A repeated registration of the page
+	// by that account is answered from them, see docs/offline-resources.md section 7.
+	AdoptedBy    string   `json:"adoptedBy,omitempty"`
+	AdoptedHeads []string `json:"adoptedHeads,omitempty"`
 }
 
 // InstanceGhost is where a client instance was when it left
@@ -237,9 +242,9 @@ func (s *StateStore) UUIDExists(uuid string) bool {
 	return false
 }
 
-// Discard removes the state of a page the server adopted a moment ago and whose file could not
-// be written. It is the only case in which state files are deleted: the client still has the
-// page and registers it again.
+// Discard removes the state of a page the server adopted a moment ago and whose state or file
+// could not be written. It is the only case in which state files are deleted: the client still
+// has the page and registers it again.
 func (s *StateStore) Discard(meta *DocumentMeta) error {
 	s.lock.Lock()
 	defer s.lock.Unlock()
@@ -375,6 +380,7 @@ func (s *StateStore) MarkCorrupt(meta *DocumentMeta) error {
 func copyMeta(m *DocumentMeta) *DocumentMeta {
 	c := *m
 	c.DiskBaseHeads = append([]string(nil), m.DiskBaseHeads...)
+	c.AdoptedHeads = append([]string(nil), m.AdoptedHeads...)
 	c.LastPositions = maps.Clone(m.LastPositions)
 	c.Ghosts = maps.Clone(m.Ghosts)
 	return &c

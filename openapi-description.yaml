@@ -4807,10 +4807,11 @@ components:
           format: byte
           description: |
             Pages: base64 of the Automerge `save()` of the page. The server adopts it as it is,
-            after these checks (else `invalid-document`): at most 4 MiB, at most 4 MiB of text
-            and 100 000 changes, no missing changes, the root has exactly the key `content`
-            with exactly one value, a Text object, and the text has no `\r`. Every change's
-            actor must be the registering account's or unbound (`foreign-actor`).
+            after these checks (else `invalid-document`): at most 4 MiB, at most 1 000 000
+            operations, 100 000 changes and 64 actors (counted before loading), at most 512 KiB
+            of text, no missing changes, the root has exactly the key `content` with exactly one
+            value, a Text object, and the text has no `\r`. Every change's actor must be the
+            registering account's or unbound (`foreign-actor`).
         documents:
           type: array
           maxItems: 100
@@ -4873,8 +4874,11 @@ components:
             old reservation or uses a new reservationId. `invalid-document`: the page's state
             fails the checks of `documentState`. `page-rejected`: every page a file names was
             rejected in the same call; it registers again with the page. `uuid-exists`: the
-            page's reservationId is the uuid of a page state the server has or had. `internal`:
-            the server could not store the item; it is not stored, register it again. All other
+            page's reservationId is the uuid of a page state the server has or had (a page the
+            same account registered before answers `done` instead). `page-deleted` for a page:
+            it was created and deleted since; no path or id is given, the client keeps its copy
+            and may create it again with a new reservationId. `internal`: the server could not
+            save the page's state or file; nothing stays, register it again. All other
             rejections of files are stored and listed until they expire.
         message:
           type: string

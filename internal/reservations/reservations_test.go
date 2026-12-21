@@ -75,8 +75,11 @@ func (f *fakeCollab) LockSync() func()                          { return func() 
 func (f *fakeCollab) UUIDExists(string) bool                    { return false }
 func (f *fakeCollab) StateByUUID(string) (string, string, bool) { return "", "", false }
 func (f *fakeCollab) PageBusyLocked(string) bool                { return false }
-func (f *fakeCollab) AdoptLocked(*collab.ClientDocument, string, string) (string, error) {
+func (f *fakeCollab) AdoptLocked(*collab.ClientDocument, string, string, string) (string, error) {
 	return "", errors.New("the fake adopts no pages")
+}
+func (f *fakeCollab) RecoverAdoptionLocked(string, string) (*collab.Adoption, bool, error) {
+	return nil, false, nil
 }
 func (f *fakeCollab) FinishAdoption(string, string) {}
 
@@ -430,25 +433,6 @@ func partPath(t *testing.T, m *Manager, id string) string {
 		t.Fatal(err)
 	}
 	return p
-}
-
-func TestWithin(t *testing.T) {
-	root := filepath.Join(t.TempDir(), "docs")
-	for _, rel := range []string{"a.png", "Garten/beet.png", ".", "", "a/../b.png", "x..y.png"} {
-		p, err := within(root, filepath.FromSlash(rel))
-		if err != nil {
-			t.Errorf("%q: %v", rel, err)
-			continue
-		}
-		if want := filepath.Join(root, filepath.FromSlash(rel)); p != want {
-			t.Errorf("%q: %s, want %s", rel, p, want)
-		}
-	}
-	for _, rel := range []string{"..", "../x.png", "a/../../x.png", "../docs-other/x.png"} {
-		if p, err := within(root, filepath.FromSlash(rel)); err == nil {
-			t.Errorf("%q: %s, want an error", rel, p)
-		}
-	}
 }
 
 // Rename records: one per page and actor of a renamed registration, mapped by folder moves,

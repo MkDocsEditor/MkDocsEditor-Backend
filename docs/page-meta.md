@@ -81,7 +81,9 @@ page at `path`:
    first, then letters, digits, spaces and these marks), does not end with a space, and is
    none of `y`, `yes`, `n`, `no`, `true`, `false`, `on`, `off`, `null` in any case (YAML 1.1,
    which MkDocs reads through PyYAML, takes those as booleans or null). Otherwise it is written
-   in **single quotes**, with every `'` doubled.
+   in **single quotes**, with every `'` doubled. Names cannot hold control characters or the
+   line and paragraph separators U+2028 and U+2029 (`ValidateName`), which YAML readers take
+   differently, so a quoted title is one line.
 3. The text is `---\ntitle: <title>\n---\n\n`: the front matter and an empty line, nothing
    else.
 

@@ -2,6 +2,7 @@ package api
 
 import (
 	"encoding/base64"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/auth"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/collab"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/gitstore"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/reservations"
@@ -291,5 +293,194 @@ func TestOfflineFolders(t *testing.T) {
 	// another account's items do not follow: for bob, notizen is a file
 	if other := e.register("bob", pageItem(newReservationID(t), "notizen/c.md", newClientPage(t, automerge.NewActorID(), "# C\n")))[0]; other.Reason != reservations.ReasonParentIsFile {
 		t.Errorf("bob's page in notizen %+v", other)
+	}
+}
+
+// More rejected pages: names that leave the folder or are hidden, too many actors, a
+// reservationId reused for another type of item; readers and read tokens cannot register
+func TestOfflinePageRejectionsMore(t *testing.T) {
+	e := newSyncEnv(t)
+	actors := newClientPage(t, "aa00", "")
+	for i := range 65 {
+		if err := actors.SetActorID(fmt.Sprintf("%04x", 0x1000+i)); err != nil {
+			t.Fatal(err)
+		}
+		if err := actors.Path(collab.ContentKey).Text().Append("x"); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := actors.Commit("x"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	page := func() *automerge.Doc { return newClientPage(t, automerge.NewActorID(), "x\n") }
+	results := e.register("bob",
+		pageItem(newReservationID(t), "../x.md", page()),
+		pageItem(newReservationID(t), ".x.md", page()),
+		pageItem(newReservationID(t), "garten/.x.md", page()),
+		pageItem(newReservationID(t), "viele.md", actors),
+	)
+	for i, want := range []string{reservations.ReasonInvalidName, reservations.ReasonInvalidName, reservations.ReasonInvalidName,
+		reservations.ReasonInvalidDocument} {
+		if r := results[i]; r.State != reservations.StateRejected || r.Reason != want {
+			t.Errorf("item %d: %+v, want %s", i, r, want)
+		}
+	}
+	for _, p := range []string{"../x.md", ".x.md", "garten/.x.md", "viele.md"} {
+		if e.exists(p) {
+			t.Errorf("%s was created", p)
+		}
+	}
+
+	// a reservationId used for a folder, then for a page, and for a file, then for a page
+	folderID, fileID := newReservationID(t), newReservationID(t)
+	e.register("bob", folderItem(folderID, "sammlung"), fileItem(fileID, "bild.png", []byte("x")))
+	results = e.register("bob", pageItem(folderID, "sammlung.md", page()), pageItem(fileID, "bild.md", page()))
+	for i, r := range results {
+		if r.State != reservations.StateRejected || r.Reason != reservations.ReasonChanged {
+			t.Errorf("reused id %d: %+v", i, r)
+		}
+	}
+	if e.exists("sammlung.md") || e.exists("bild.md") {
+		t.Error("a page was created with a reused id")
+	}
+
+	body := reservations.RegisterRequest{Items: []reservations.Item{pageItem(newReservationID(t), "leser.md", page())}}
+	if rec := e.registerRaw("carol", body); rec.Code != http.StatusForbidden {
+		t.Errorf("a reader: %d", rec.Code)
+	}
+	if rec := e.doToken(http.MethodPost, "/reservations/", e.appToken("bob", "reader", auth.ScopeRead), body); rec.Code != http.StatusForbidden {
+		t.Errorf("a read token: %d", rec.Code)
+	}
+	if e.exists("leser.md") {
+		t.Error("leser.md was created")
+	}
+}
+
+// A page that was created and deleted since is answered page-deleted, without the id of the page
+// someone created at its path later
+func TestOfflinePageDeletedSince(t *testing.T) {
+	e := newSyncEnv(t)
+	id := newReservationID(t)
+	doc := newClientPage(t, automerge.NewActorID(), "# Bobs Seite\n")
+	res := e.register("bob", pageItem(id, "seite.md", doc))[0]
+	if res.State != reservations.StateDone {
+		t.Fatalf("register: %+v", res)
+	}
+	if rec := e.doBody(http.MethodDelete, "/document/"+res.ID+"/", "alice", ""); rec.Code != http.StatusOK {
+		t.Fatalf("delete: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := e.doBody(http.MethodPost, "/document/", "alice", `{"parent":"`+wiki.RootSectionID+`","name":"seite"}`); rec.Code != http.StatusOK {
+		t.Fatalf("Anna's page: %d %s", rec.Code, rec.Body.String())
+	}
+	again := e.register("bob", pageItem(id, "seite.md", doc))[0]
+	if again.State != reservations.StateRejected || again.Reason != reservations.ReasonPageDeleted || again.ID != "" || again.Epoch != "" {
+		t.Errorf("after the delete: %+v", again)
+	}
+}
+
+// Nothing stays when the state cannot be saved; a page whose state was saved but whose
+// registration was not stored (a crash) is answered done, its missing file written again
+func TestOfflinePageStoreFailures(t *testing.T) {
+	e := newSyncEnv(t)
+	doc := newClientPage(t, automerge.NewActorID(), "# Neu\n")
+
+	if os.Geteuid() != 0 {
+		documents := filepath.Join(e.stateDir, "documents")
+		if err := os.Chmod(documents, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		id := newReservationID(t)
+		res := e.register("bob", pageItem(id, "neu.md", doc))[0]
+		if err := os.Chmod(documents, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if res.State != reservations.StateRejected || res.Reason != reservations.ReasonInternal {
+			t.Errorf("failing save: %+v", res)
+		}
+		if e.ss.UUIDExists(id) || e.exists("neu.md") {
+			t.Fatal("something stayed of the failed adoption")
+		}
+		if res = e.register("bob", pageItem(id, "neu.md", doc))[0]; res.State != reservations.StateDone || res.Path != "neu.md" {
+			t.Errorf("registered again: %+v", res)
+		}
+	}
+
+	// a crash after the state was saved, before the file and the registration
+	id := newReservationID(t)
+	cd, err := collab.ParseClientDocument(doc.Save())
+	if err != nil {
+		t.Fatal(err)
+	}
+	unlock := e.ss.LockSync()
+	e.tm.LockFS()
+	epoch, err := e.ss.AdoptLocked(cd, id, "absturz.md", e.authn.UserByUsername("bob").ID)
+	if err == nil {
+		err = os.Remove(filepath.Join(e.project, "docs", "absturz.md"))
+	}
+	e.tm.UnlockFS()
+	unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.tm.CreateItemTree()
+	res := e.register("bob", pageItem(id, "absturz.md", doc))[0]
+	if res.State != reservations.StateDone || res.Path != "absturz.md" || res.Epoch != epoch || !slices.Equal(res.Heads, headsOf(doc)) ||
+		res.ID != e.docID("absturz.md") {
+		t.Errorf("after the crash: %+v", res)
+	}
+	if got := e.readFile("absturz.md"); got != "# Neu\n" {
+		t.Errorf("file %q", got)
+	}
+	// a uuid adopted for another account
+	other := newReservationID(t)
+	unlock = e.ss.LockSync()
+	e.tm.LockFS()
+	cd, _ = collab.ParseClientDocument(newClientPage(t, automerge.NewActorID(), "y\n").Save())
+	_, err = e.ss.AdoptLocked(cd, other, "anna.md", e.authn.UserByUsername("alice").ID)
+	e.tm.UnlockFS()
+	unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.tm.CreateItemTree()
+	if r := e.register("bob", pageItem(other, "anna.md", doc))[0]; r.State != reservations.StateRejected || r.Reason != reservations.ReasonUUIDExists {
+		t.Errorf("bob with Anna's uuid: %+v", r)
+	}
+}
+
+// An open of the path during the adoption finds the adopted state: the same epoch and no change
+// from disk
+func TestOfflinePageConcurrentOpen(t *testing.T) {
+	e := newSyncEnv(t)
+	doc := newClientPage(t, automerge.NewActorID(), "# Gleichzeitig\n")
+	done := make(chan *reservations.Result, 1)
+	go func() {
+		results, err := e.rs.reservations.Register(e.authn.UserByUsername("bob").ID,
+			&reservations.RegisterRequest{Items: []reservations.Item{pageItem(newReservationID(t), "gleichzeitig.md", doc)}})
+		if err != nil {
+			t.Error(err)
+		}
+		done <- results[0]
+	}()
+	id := e.docID("gleichzeitig.md")
+	for e.tm.GetDocument(id) == nil {
+		select {
+		case <-done:
+			t.Fatal("the registration finished before the open")
+		default:
+		}
+		e.tm.CreateItemTree()
+	}
+	a := newTestClient(t, e, "alice")
+	a.connect(id)
+	res := <-done
+	if res.State != reservations.StateDone || a.epoch != res.Epoch || !slices.Equal(headsOf(a.doc), res.Heads) {
+		t.Errorf("alice sees epoch %s heads %v, the registration %+v", a.epoch, headsOf(a.doc), res)
+	}
+	a.settle()
+	for _, user := range a.actors {
+		if user == collab.ActorUserDisk {
+			t.Error("a change from disk")
+		}
 	}
 }

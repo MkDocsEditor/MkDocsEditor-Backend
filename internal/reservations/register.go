@@ -72,10 +72,13 @@ type (
 		Message string   `json:"message,omitempty"`
 
 		// Type and RequestedPath are those of the item; Created is true when this call created
-		// the page or folder (for the commit and the feed)
+		// the page or folder (for the commit and the feed); Recovered is true for a page adopted
+		// before whose registration was not stored (committed again, a commit without changes is
+		// none)
 		Type          string `json:"-"`
 		RequestedPath string `json:"-"`
 		Created       bool   `json:"-"`
+		Recovered     bool   `json:"-"`
 	}
 
 	// rejection is why an item is rejected
@@ -151,6 +154,9 @@ func (m *Manager) Register(accountID string, req *RegisterRequest) ([]*Result, e
 				treeChanged = false
 			}
 			m.resolveCallPages(req.Items, results, preps)
+			// the files need only fsLock: the sync server goes on while they are hashed
+			unlockSync()
+			unlockSync = func() {}
 		}
 		var created bool
 		switch it.Type {
@@ -565,10 +571,14 @@ func (m *Manager) result(r *Reservation) *Result {
 		return res
 	}
 	if r.Type == wiki.TypeDocument {
-		// the page may have moved alone since
-		if p, _, ok := m.sync.StateByUUID(r.ReservationID); ok {
-			res.Path = p
+		// the page may have moved alone since, or have been deleted: then no id is given, which
+		// could be that of another page created at the path later
+		p, _, ok := m.sync.StateByUUID(r.ReservationID)
+		if !ok {
+			return &Result{ReservationID: r.ReservationID, State: StateRejected, Reason: ReasonPageDeleted,
+				Message: "the page was created and deleted since: register it with a new reservationId to create it again"}
 		}
+		res.Path = p
 		res.Epoch, res.Heads = r.Epoch, append([]string(nil), r.Heads...)
 	}
 	res.ID = m.ID(res.Path)
@@ -751,7 +761,7 @@ func isBlocked(blocked []string, p string) bool {
 
 // abs is the absolute path of a path relative to the docs folder
 func (m *Manager) abs(rel string) (string, error) {
-	return within(m.tm.RootPath(), filepath.FromSlash(rel))
+	return wiki.Within(m.tm.RootPath(), filepath.FromSlash(rel))
 }
 
 // mkdirAll creates a folder relative to the docs folder, with its parents
@@ -761,23 +771,6 @@ func (m *Manager) mkdirAll(rel string) error {
 		return err
 	}
 	return os.MkdirAll(abs, 0o755)
-}
-
-// within joins rel onto root and fails when the result is not inside root (or root itself).
-// Paths are validated before they get here (canonical uuids, valid names, no symbolic links),
-// so this only guards against a mistake in that validation.
-func within(root string, rel string) (string, error) {
-	root = filepath.Clean(root)
-	// Join cleans the result: no .. is left in it
-	p := filepath.Join(root, rel)
-	if !strings.HasPrefix(p, root) {
-		return "", fmt.Errorf("the path %s is outside of %s", rel, root)
-	}
-	// a sibling with the same beginning (docs-other next to docs) is outside too
-	if p != root && !strings.HasPrefix(p, strings.TrimSuffix(root, string(filepath.Separator))+string(filepath.Separator)) {
-		return "", fmt.Errorf("the path %s is outside of %s", rel, root)
-	}
-	return p, nil
 }
 
 // fileHash returns the sha256 of a file in hex, "" if it cannot be read

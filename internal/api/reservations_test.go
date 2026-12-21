@@ -481,6 +481,24 @@ func TestReservationQuota(t *testing.T) {
 	}
 }
 
+// Rejected pages and folders count by number too; created ones never count
+func TestReservationQuotaCountsRejectedPages(t *testing.T) {
+	e := newSyncEnv(t, func(c *configuration.Configuration) { c.Server.Reservations.MaxPending = 2 })
+	results := e.register("bob",
+		folderItem(newReservationID(t), "neu"),
+		pageItem(newReservationID(t), "neu/seite.md", newClientPage(t, "dd04", "x\n")),
+		pageItem(newReservationID(t), ".versteckt.md", newClientPage(t, "dd04", "x\n")),
+		folderItem(newReservationID(t), ".versteckt"))
+	for i, want := range []string{reservations.StateDone, reservations.StateDone, reservations.StateRejected, reservations.StateRejected} {
+		if results[i].State != want {
+			t.Errorf("item %d: %+v", i, results[i])
+		}
+	}
+	if res := e.register("bob", fileItem(newReservationID(t), "bild.png", []byte("x")))[0]; res.Reason != reservations.ReasonQuota {
+		t.Errorf("after two rejected items: %+v", res)
+	}
+}
+
 // A reservation blocks every other way to create something at its path
 func TestReservationBlocksCreation(t *testing.T) {
 	e := newSyncEnv(t)
@@ -500,12 +518,22 @@ func TestReservationBlocksCreation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	upload := &httpRecorder{Code: resp.StatusCode}
+	_, _ = upload.Body.ReadFrom(resp.Body)
 	_ = resp.Body.Close()
-	if resp.StatusCode != http.StatusConflict {
-		t.Errorf("POST /resource/ at a reserved path = %d", resp.StatusCode)
-	}
+	existsAnswer(t, "POST /resource/ at a reserved path", upload, "guide/new.png", true)
 	existsAnswer(t, "POST /section/ at a reserved path",
 		e.doBody(http.MethodPost, "/section/", "alice", `{"parent":"`+guide+`","name":"new.png"}`), "guide/new.png", true)
+	existsAnswer(t, "POST /document/ at an existing page",
+		e.doBody(http.MethodPost, "/document/", "alice", `{"parent":"`+guide+`","name":"setup"}`), "guide/setup.md", false)
+	// the folder the registration created was deleted
+	e.register("bob", fileItem(newReservationID(t), "guide/seite.md/bild.png", []byte("bytes")))
+	if err := os.Remove(filepath.Join(e.project, "docs", "guide", "seite.md")); err != nil {
+		t.Fatal(err)
+	}
+	e.tm.CreateItemTree()
+	existsAnswer(t, "POST /document/ where a pending file needs its folder",
+		e.doBody(http.MethodPost, "/document/", "alice", `{"parent":"`+guide+`","name":"seite"}`), "guide/seite.md", true)
 	existsAnswer(t, "POST /section/ at an existing file",
 		e.doBody(http.MethodPost, "/section/", "alice", `{"parent":"`+guide+`","name":"image.png"}`), "guide/image.png", false)
 	existsAnswer(t, "rename onto a reserved path",

@@ -189,15 +189,17 @@ func (rs *RestService) postReservations(c *echo.Context) error {
 		return rs.reservationError(c, err)
 	}
 	for _, r := range results {
-		if !r.Created {
+		if !r.Created && !r.Recovered {
 			continue
 		}
 		abs := filepath.Join(rs.treeManager.RootPath(), filepath.FromSlash(r.Path))
-		if r.Type == wiki.TypeDocument {
+		if r.Type == wiki.TypeDocument && r.State == reservations.StateDone {
 			// git does not track empty folders: only pages are committed
 			rs.commitTreeWithBody(user, "Create %s", uploadCommitBody(r.RequestedPath, r.Path), abs)
 		}
-		rs.itemCreatedBy(user.ID, r.Type, abs)
+		if r.Created {
+			rs.itemCreatedBy(user.ID, r.Type, abs)
+		}
 	}
 	return c.JSONPretty(http.StatusOK, &ReservationsResponse{Results: results}, jsonIndent)
 }

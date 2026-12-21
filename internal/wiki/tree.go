@@ -509,7 +509,9 @@ func (tm *TreeManager) ReadDocumentContent(d *Document) (string, error) {
 // that cannot escape its parent folder. Control characters are rejected because names end up
 // in the plain log lines, where a line break would forge a log entry.
 func ValidateName(name string) error {
-	if name == "" || strings.ContainsAny(name, "/\\") || strings.HasPrefix(name, ".") || strings.ContainsFunc(name, unicode.IsControl) {
+	// the line and paragraph separators end a line in some YAML readers (PyYAML) but not in
+	// others (yaml.v3), which would read a page title differently
+	if name == "" || strings.ContainsAny(name, "/\\\u2028\u2029") || strings.HasPrefix(name, ".") || strings.ContainsFunc(name, unicode.IsControl) {
 		return fmt.Errorf("%w: %q", ErrInvalidName, name)
 	}
 	return nil

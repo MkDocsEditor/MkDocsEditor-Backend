@@ -180,9 +180,13 @@ type Collab interface {
 	// PageBusyLocked reports whether a document is loaded at the path. Caller holds the lock
 	// of the sync server.
 	PageBusyLocked(relPath string) bool
-	// AdoptLocked makes a client document the state of a new page at relPath and writes the
-	// file; it returns the new epoch. Caller holds the lock of the sync server and fsLock.
-	AdoptLocked(cd *collab.ClientDocument, uuid string, relPath string) (string, error)
+	// AdoptLocked makes a client document the state of a new page at relPath for an account and
+	// writes the file; it returns the new epoch. Caller holds the lock of the sync server and
+	// fsLock.
+	AdoptLocked(cd *collab.ClientDocument, uuid string, relPath string, accountID string) (string, error)
+	// RecoverAdoptionLocked finds the page an account registered with the uuid before, also when
+	// its registration was not stored. Caller holds the lock of the sync server and fsLock.
+	RecoverAdoptionLocked(uuid string, accountID string) (*collab.Adoption, bool, error)
 	// FinishAdoption rewrites the links of an adopted page that landed in another folder and
 	// runs the late fix on it. It takes the lock of the sync server.
 	FinishAdoption(uuid string, requestedPath string)
@@ -237,10 +241,10 @@ func (r *Reservation) pending() bool {
 }
 
 // counts reports whether the reservation counts towards the limits of its account: pending files
-// by number and size, rejected ones only by number. Pages and folders are created at once and
-// hold nothing.
+// by number and size, rejected items (files, pages and folders) only by number. Pages and folders
+// that were created hold nothing.
 func (r *Reservation) counts() bool {
-	return r.Type == wiki.TypeResource && (r.pending() || r.State == StateRejected && r.Reason != ReasonQuota)
+	return r.Type == wiki.TypeResource && r.pending() || r.State == StateRejected && r.Reason != ReasonQuota
 }
 
 func (r *Reservation) clone() *Reservation {
@@ -536,7 +540,7 @@ func (m *Manager) get(id string) *Reservation {
 
 // partFile is the file of the bytes received so far
 func (m *Manager) partFile(id string) (string, error) {
-	return within(m.dir, id+".part")
+	return wiki.Within(m.dir, id+".part")
 }
 
 // removePart deletes the received bytes of a reservation
