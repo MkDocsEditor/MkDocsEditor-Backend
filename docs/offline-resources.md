@@ -237,15 +237,21 @@ same account is a repeated registration (below); one of another account is `reje
 **Every item is answered on its own.** Clients send all staged items on every reconnect
 (section 10), so one item must never block the others: whatever is wrong with an item is a
 `rejected` result with its `reason`, and the other items of the call are registered. That
-includes a malformed item: a `reservationId` that is no canonical UUID or appears twice in the
-call (the later one), an unknown `type` or `mode`, a missing or wrong `base`, a path that is
+includes a malformed item: a `reservationId` that is no canonical UUID, an unknown `type` or
+`mode`, a missing or wrong `base`, a path that is
 empty or over 4096 bytes, a `sha256` that is no 64 lowercase hex digits, a size of 0 or above
 1 TiB, a `mimeType` over 255 characters or with control characters, a page link with an invalid
 `actorId`, without `uuid` or `id` and `epoch`, or over 8 KiB, links on a folder or a replace.
-It is `rejected` with `invalid` and `field`, the field that is wrong (`size`, `path`,
-`documents[2].actorId`, ...), and nothing of it is stored; a file that names a malformed page of
-the same call is `page-rejected`. `400` is only for a malformed request: a body that is no JSON
-(or has a value of the wrong JSON type) or more than 100 items, and then nothing is registered.
+It is `rejected` with `invalid` and `field`, the field that is wrong, and nothing of it is
+stored, also when the `reservationId` is already registered (that reservation stays as it was);
+a file that names a malformed page of the same call is `page-rejected`. The names of `field` are
+a stable contract: `reservationId`, `type`, `mode`, `base` (a `base` without a replace),
+`base.sha256` (a replace without a valid base hash), `path`, `sha256`, `size`, `mimeType`,
+`documents`, `documents[i]` and `documents[i].actorId` (`i` is the index of the link). An
+invalid `reservationId` is echoed cut to 64 bytes. `400` is only for a malformed request: a body
+that is no JSON (or has a value of the wrong JSON type), more than 100 items, or a
+`reservationId` twice in the call (a client bug: the results could not be told apart by id),
+and then nothing is registered.
 `403` is only for the account (a reader, a token with `read`), never for an item.
 
 Answer `200`, one result per item in the same order:
@@ -307,7 +313,9 @@ with `details.reason: "foreign-reservation"` means the `reservationId` belongs t
 account: the client stages the file again with a new `reservationId`, as after the same reason at
 registration. `HEAD` answers it with `403` and the header `Reservation-Reason:
 foreign-reservation` (a `HEAD` answer has no body), and `DELETE` without the file's `sha256`
-(section 16) with `403` and the same `details.reason`.
+(section 16) with `403` and the same `details.reason`. An admin may `HEAD` and `DELETE` another
+account's reservation (`200` with `Reservation-Received`), but only the uploader may `PUT` its
+bytes.
 
 Each chunk is answered with `204` and `Reservation-Received`. The last chunk is answered once the
 server has checked size and sha256 and written, committed and indexed the file: `201` with the

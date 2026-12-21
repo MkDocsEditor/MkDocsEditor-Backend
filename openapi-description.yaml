@@ -3558,7 +3558,8 @@ paths:
         Every item is answered on its own: an item that cannot be registered is a `rejected`
         result with its `reason`, the other items of the call are registered. A malformed item
         (a wrong field: see the reason `invalid`) is rejected on its own too. `400` is only for a
-        body that is no JSON or has more than 100 items (no item is registered then), `403`
+        body that is no JSON, has more than 100 items or has a `reservationId` twice (a client
+        bug; no item is registered then), `403`
         only for the account (its role or the token's scope), never for a single item.
       operationId: postReservations
       tags: [ Reservations ]
@@ -3597,6 +3598,7 @@ paths:
       - $ref: "#/components/parameters/reservationId"
     head:
       summary: "How many bytes of a registered file the server has"
+      description: "For the uploader or an admin (like `DELETE`); only the uploader may upload the bytes (`PUT .../content/`)."
       operationId: headReservation
       tags: [ Reservations ]
       responses:
@@ -3609,7 +3611,7 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
-          description: "A reader, or the reservation of another account: then the header `Reservation-Reason` is `foreign-reservation`, and the client stages the file again with a new reservationId"
+          description: "A reader, or the reservation of another account (for a caller who is no admin): then the header `Reservation-Reason` is `foreign-reservation`, and the client stages the file again with a new reservationId"
           headers:
             Reservation-Reason:
               schema:
@@ -5000,7 +5002,21 @@ components:
           type: string
         field:
           type: string
-          description: "Only for `invalid`: the malformed field of the item, e.g. `size`, `path`, `mimeType`, `reservationId`, `documents[2].actorId`"
+          description: |
+            Only for `invalid`: the malformed field of the item. The names are stable, `i` is the
+            index in the item's `documents`:
+            - `reservationId`: no UUID in lowercase canonical form (echoed in `reservationId` cut to 64 bytes)
+            - `type`: not `resource`, `document` or `section`
+            - `mode`: not `create` or `replace`, or a replace of a page or folder
+            - `base`: a `base` without `mode: replace`
+            - `base.sha256`: a replace without `base.sha256` of 64 lowercase hex digits
+            - `path`: empty or over 4096 bytes
+            - `sha256`: a file's hash is no 64 lowercase hex digits
+            - `size`: a file's size is 0 or above 1 TiB
+            - `mimeType`: over 255 characters or with control characters
+            - `documents`: links on a folder or a replace, or more links than allowed
+            - `documents[i]`: a link without `uuid` or `id` and `epoch`, or over 8 KiB
+            - `documents[i].actorId`: an invalid actor id
           example: "size"
     ReservationResults:
       type: object

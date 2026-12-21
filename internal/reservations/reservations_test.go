@@ -319,7 +319,7 @@ func TestStartupCleanup(t *testing.T) {
 		t.Error("the stray partial file is still there")
 	}
 	for id, want := range map[string]int64{id1: 5, id2: 0, id3: 5} {
-		if got, _, err := e.m.Received("bob", id); err != nil || got != want {
+		if got, _, err := e.m.Received("bob", false, id); err != nil || got != want {
 			t.Errorf("%s: received %d, want %d", id, got, want)
 		}
 	}

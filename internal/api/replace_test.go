@@ -147,7 +147,12 @@ func TestReplaceMatchingBase(t *testing.T) {
 			it := replaceItem(newReservationID(t), "guide/image.png", data, original)
 			it.Base = nil
 			return it
-		}(), "base"},
+		}(), "base.sha256"},
+		"bad base hash": {func() reservations.Item {
+			it := replaceItem(newReservationID(t), "guide/image.png", data, original)
+			it.Base.SHA256 = "ABC"
+			return it
+		}(), "base.sha256"},
 		"base of a create": {func() reservations.Item {
 			it := replaceItem(newReservationID(t), "guide/image.png", data, original)
 			it.Mode = reservations.ModeCreate

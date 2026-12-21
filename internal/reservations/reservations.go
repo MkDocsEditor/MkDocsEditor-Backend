@@ -807,13 +807,14 @@ func (m *Manager) List() []*Reservation {
 	return out
 }
 
-// Received returns the number of bytes received of a reservation
-func (m *Manager) Received(accountID string, id string) (int64, bool, error) {
+// Received returns the number of bytes received of a reservation, for its uploader or an admin
+// (like Cancel); ok is false for an unknown reservation
+func (m *Manager) Received(accountID string, admin bool, id string) (received int64, ok bool, err error) {
 	r := m.get(id)
 	if r == nil {
 		return 0, false, nil
 	}
-	if r.AccountID != accountID {
+	if r.AccountID != accountID && !admin {
 		return 0, true, foreignReservation()
 	}
 	return r.Received, true, nil

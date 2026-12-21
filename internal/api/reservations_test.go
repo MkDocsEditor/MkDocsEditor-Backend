@@ -954,7 +954,11 @@ func TestReservationInvalidItems(t *testing.T) {
 		return it
 	}
 	valid := newReservationID(t)
-	dup := newReservationID(t)
+	// registered and pending before; a malformed retry leaves it as it was
+	pending := newReservationID(t)
+	e.register("bob", fileItem(pending, "wartet.png", small))
+	before := e.reservation("bob", pending)
+	longID := "a" + strings.Repeat("ü", 100)
 	badPage := pageItem(newReservationID(t), "kaputt.md", newClientPage(t, "dd04", "x\n"))
 	badPage.Documents = []reservations.DocumentLink{{UUID: "x", ActorID: "not an actor", Path: "index.md", Destination: "y.png"}}
 	naming := fileItem(newReservationID(t), "named.png", small, reservations.DocumentLink{UUID: badPage.ReservationID,
@@ -969,8 +973,14 @@ func TestReservationInvalidItems(t *testing.T) {
 		with(func(it *reservations.Item) {
 			it.Documents = []reservations.DocumentLink{{UUID: "u", ActorID: "", Path: "index.md", Destination: "ok.png"}}
 		}),
-		fileItem(dup, "eins.png", small),
-		fileItem(dup, "zwei.png", small),
+		with(func(it *reservations.Item) { it.Base = &reservations.Base{SHA256: strings.Repeat("a", 64)} }),
+		with(func(it *reservations.Item) { it.Mode = reservations.ModeReplace }),
+		with(func(it *reservations.Item) { it.ReservationID = longID }),
+		func() reservations.Item {
+			it := fileItem(pending, "anders.png", small)
+			it.Size = 0
+			return it
+		}(),
 		badPage,
 		naming,
 		fileItem(valid, "gut.png", small),
@@ -983,35 +993,53 @@ func TestReservationInvalidItems(t *testing.T) {
 		{reservations.ReasonInvalid, "type"},
 		{reservations.ReasonInvalid, "mode"},
 		{reservations.ReasonInvalid, "documents[0].actorId"},
-		{"", ""},
+		{reservations.ReasonInvalid, "base"},
+		{reservations.ReasonInvalid, "base.sha256"},
 		{reservations.ReasonInvalid, "reservationId"},
+		{reservations.ReasonInvalid, "size"},
 		{reservations.ReasonInvalid, "documents[0].actorId"},
 		{reservations.ReasonPageRejected, ""},
 		{"", ""},
 	}
 	results := e.register("bob", items...)
 	for i, r := range results {
-		if r.Reason != want[i].reason || r.Field != want[i].field || r.ReservationID != items[i].ReservationID {
+		id := items[i].ReservationID
+		if id == longID {
+			// echoed cut to 64 bytes, at a character
+			id = "a" + strings.Repeat("ü", 31)
+		}
+		if r.Reason != want[i].reason || r.Field != want[i].field || r.ReservationID != id {
 			t.Errorf("item %d: %+v, want %s %s", i, r.Result, want[i].reason, want[i].field)
 		}
 		if want[i].reason == reservations.ReasonInvalid && r.Message == "" {
 			t.Errorf("item %d has no message", i)
 		}
 	}
-	if r := e.reservation("bob", dup); r == nil || r.Path != "eins.png" {
-		t.Errorf("the first item with the id: %+v", r)
+	if r := e.reservation("bob", pending); r == nil || r.Path != before.Path || r.Size != before.Size ||
+		r.State != before.State || !r.UpdatedAt.Equal(before.UpdatedAt) {
+		t.Errorf("the malformed retry changed the pending reservation: %+v, was %+v", r, before)
 	}
 	if r := e.reservation("bob", valid); r == nil || r.State != reservations.StateRegistered {
 		t.Errorf("the valid item: %+v", r)
 	}
 	if n := len(e.listReservations("bob")); n != 3 {
-		t.Errorf("%d reservations stored, want 3 (eins.png, the page-rejected file, gut.png)", n)
+		t.Errorf("%d reservations stored, want 3 (wartet.png, the page-rejected file, gut.png)", n)
 	}
 	if e.exists("kaputt.md") {
 		t.Error("the malformed page was created")
 	}
 
-	// still 400: too many items, a body that is no JSON
+	// still 400: too many items, a body that is no JSON, a reservationId twice (a client bug);
+	// nothing of the call is registered
+	dup := newReservationID(t)
+	if rec := e.registerRaw("bob", reservations.RegisterRequest{Items: []reservations.Item{
+		fileItem(newReservationID(t), "vorher.png", small), fileItem(dup, "eins.png", small), fileItem(dup, "zwei.png", small),
+	}}); rec.Code != http.StatusBadRequest {
+		t.Errorf("a reservationId twice: %d", rec.Code)
+	}
+	if n := len(e.listReservations("bob")); n != 3 {
+		t.Errorf("%d reservations stored after the 400", n)
+	}
 	many := make([]reservations.Item, reservations.MaxItems+1)
 	for i := range many {
 		many[i] = fileItem(newReservationID(t), "viele.png", small)
@@ -1066,5 +1094,23 @@ func TestReservationForeignID(t *testing.T) {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK || resp.Header.Get(headerReservationReceived) != "4" {
 		t.Errorf("HEAD of the uploader: %d %v", resp.StatusCode, resp.Header)
+	}
+
+	// an admin (alice) may check another account's reservation, as she may cancel it, but not
+	// upload to it
+	bobs := newReservationID(t)
+	e.register("bob", fileItem(bobs, "bobs.png", data))
+	adminHead, _ := http.NewRequest(http.MethodHead, e.http.URL+APIPrefix+"/reservations/"+bobs+"/", nil)
+	adminHead.Header.Set("Authorization", authHeader(t, e.authn, "alice", testPasswords["alice"]))
+	if resp, err = http.DefaultClient.Do(adminHead); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.Header.Get(headerReservationReceived) != "0" {
+		t.Errorf("HEAD of an admin: %d %v", resp.StatusCode, resp.Header)
+	}
+	rec, received = e.putContent("alice", bobs, "", data)
+	if rec.Code != http.StatusForbidden || recDetails(t, rec)["reason"] != reservations.ReasonForeignReservation || received != "" {
+		t.Errorf("PUT of an admin: %d %s, Reservation-Received %q", rec.Code, rec.Body.String(), received)
 	}
 }

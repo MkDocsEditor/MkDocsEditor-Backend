@@ -108,11 +108,20 @@ func reject(reason string, format string, args ...any) *rejection {
 }
 
 // Register registers the items of an account, see docs/offline-resources.md section 5. The
-// results are in the order of the items. Only a call with too many items (KindInvalid) changes
-// nothing; everything else, also a malformed item, is answered per item.
+// results are in the order of the items. Only a call with too many items or with a
+// reservationId twice (KindInvalid) changes nothing; everything else, also a malformed item, is
+// answered per item.
 func (m *Manager) Register(accountID string, req *RegisterRequest) ([]*Result, error) {
 	if len(req.Items) > MaxItems {
 		return nil, invalid("at most %d items per registration", MaxItems)
+	}
+	// a client bug, and the results of such a call could not be told apart by id
+	seen := make(map[string]bool, len(req.Items))
+	for _, it := range req.Items {
+		if it.ReservationID != "" && seen[it.ReservationID] {
+			return nil, invalid("the reservationId %s appears twice in the call", echoID(it.ReservationID))
+		}
+		seen[it.ReservationID] = true
 	}
 	// malformed items are answered at once; a file that names a malformed page of the call is
 	// rejected with page-rejected like one that names a rejected page
@@ -222,26 +231,37 @@ func (m *Manager) Register(accountID string, req *RegisterRequest) ([]*Result, e
 // others a client has queued.
 func (m *Manager) validate(items []Item) []*Result {
 	results := make([]*Result, len(items))
-	seen := map[string]bool{}
 	for i := range items {
-		if f, msg := validateItem(&items[i], seen); f != "" {
-			results[i] = &Result{ReservationID: items[i].ReservationID, State: StateRejected, Reason: ReasonInvalid,
+		if f, msg := validateItem(&items[i]); f != "" {
+			results[i] = &Result{ReservationID: echoID(items[i].ReservationID), State: StateRejected, Reason: ReasonInvalid,
 				Field: f, Message: msg}
 		}
 	}
 	return results
 }
 
+// maxEchoedID is the length of a reservationId that is echoed in an answer: a valid one has 36
+const maxEchoedID = 64
+
+// echoID is a reservationId to echo in an answer, cut to maxEchoedID bytes at a character
+func echoID(id string) string {
+	if len(id) <= maxEchoedID {
+		return id
+	}
+	cut := maxEchoedID
+	for cut > 0 && !utf8.RuneStart(id[cut]) {
+		cut--
+	}
+	return id[:cut]
+}
+
 // validateItem checks the form of an item; it returns the malformed field and why, "" when
-// the item is well-formed. Fields of a page link are named like documents[2].actorId.
-func validateItem(it *Item, seen map[string]bool) (field string, message string) {
+// the item is well-formed. Fields of a page link are named like documents[2].actorId. The
+// names are a contract, listed in the OpenAPI (ReservationResult.field).
+func validateItem(it *Item) (field string, message string) {
 	if !ValidReservationID(it.ReservationID) {
 		return "reservationId", "reservationId must be a UUID in lowercase canonical form"
 	}
-	if seen[it.ReservationID] {
-		return "reservationId", "the reservationId appears twice in the call"
-	}
-	seen[it.ReservationID] = true
 	switch it.Type {
 	case wiki.TypeResource, wiki.TypeDocument, wiki.TypeSection:
 	default:
@@ -257,7 +277,7 @@ func validateItem(it *Item, seen map[string]bool) (field string, message string)
 			return "mode", "only files can be replaced"
 		}
 		if it.Base == nil || !sha256Pattern.MatchString(it.Base.SHA256) {
-			return "base", "a replace needs base.sha256, 64 lowercase hex digits"
+			return "base.sha256", "a replace needs base.sha256, 64 lowercase hex digits"
 		}
 		if len(it.Documents) > 0 {
 			return "documents", "a replace names no pages: the links stay as they are"

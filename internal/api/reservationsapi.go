@@ -246,12 +246,13 @@ func (rs *RestService) reservationResult(r *reservations.Result) *ReservationRes
 	return out
 }
 
-// HEAD /reservations/:id/: how many bytes the server has
+// HEAD /reservations/:id/: how many bytes the server has, for the uploader or an admin
 func (rs *RestService) headReservation(c *echo.Context) error {
 	if err := rs.requireWrite(c); err != nil {
 		return err
 	}
-	received, ok, err := rs.reservations.Received(UserFromContext(c).ID, c.Param(urlParamID))
+	user := UserFromContext(c)
+	received, ok, err := rs.reservations.Received(user.ID, user.IsAdmin(), c.Param(urlParamID))
 	if !ok {
 		return c.NoContent(http.StatusNotFound)
 	}
@@ -294,7 +295,8 @@ func (rs *RestService) putReservationContent(c *echo.Context) error {
 	user := UserFromContext(c)
 	body := http.MaxBytesReader(c.Response(), c.Request().Body, reservations.MaxChunkBytes)
 	upload, err := rs.reservations.Receive(user.ID, id, rng, body)
-	if received, ok, rerr := rs.reservations.Received(user.ID, id); ok && rerr == nil {
+	// only the uploader may upload, also when an admin sends the bytes
+	if received, ok, rerr := rs.reservations.Received(user.ID, false, id); ok && rerr == nil {
 		c.Response().Header().Set(headerReservationReceived, strconv.FormatInt(received, 10))
 	}
 	if err != nil {
