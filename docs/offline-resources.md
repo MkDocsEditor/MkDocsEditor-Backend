@@ -364,13 +364,17 @@ same. A uuid that exists for another account is `409`.
 **After the answer** (a rule for both clients, because a wrong epoch would make the client rebase
 the text and lose the adopted history):
 
-1. write `epoch` = the epoch from the answer and `serverHeads` = the heads of exactly the bytes
-   sent (equal to `heads` in the answer) into the stored copy;
+1. write `epoch` and `serverHeads` = `heads` **from the answer**, always, into the stored copy.
+   After a lost answer and a registration with newer bytes, the server still answers with the
+   heads of the bytes it adopted first, and the edits in between must stay unsynced. The client
+   checks that its document contains those heads (`getHeads`/`hasHeads`); if not, that is an
+   error, and it does not connect;
 2. re-key the stored copy from `local:<reservationId>` to the final id, like a move (Android
    `FileDocumentStore.move` and the `onDocumentRenamed` path of the editor, web
    `sync/rekey.ts` `rekeyStoredCopy` and `onMoved`);
-3. only then connect the document websocket. Edits made after the snapshot are ordinary unsynced
-   changes on top of it and sync normally.
+3. only then connect the document websocket. Edits made after the adopted state are ordinary
+   unsynced changes on top of it and sync normally. A client never connects a page whose copy
+   still has the placeholder epoch.
 
 **Links.** If the page landed elsewhere than requested:
 
@@ -717,6 +721,12 @@ queue has no tab-only state, so a service worker could drive it later.
   Sign-out keeps both (section 16); the runner registers and sends only records whose owner
   matches the current server and account. `sync/idb.ts` gets support for two stores per database
   and starts closing on `versionchange` and reporting `blocked`, so later upgrades are safe.
+- **Which tab finishes a page registration:** the answer (`finalId`, `epoch`, `heads`) goes into
+  the queue record and out over the `BroadcastChannel`. The tab holding the claim of
+  `local:<reservationId>` (`sync/storedCopy.ts`) does the steps of section 7 "After the answer"
+  (epoch and `serverHeads`, re-key, `onMoved`, connect); `rekeyStoredCopy` answers `kept` in
+  other tabs, and the claiming tab has the newest edits in memory. When no tab holds the claim,
+  the registering tab does them.
 - **Pages created offline:** "New page…" (`components/tree/CreateDialogs.vue`) creates the page
   locally, online too. An `offlineStore` record under `local:<reservationId>` with the placeholder
   epoch (`automergeSession.ts` persists only with an epoch and must not send it in
@@ -725,7 +735,9 @@ queue has no tab-only state, so a service worker could drive it later.
   answer", with `sync/rekey.ts` `rekeyStoredCopy` and `useDocumentSession`'s `onMoved`. The
   stored copy remembers the `uuid` from `initial-content`.
 - **Storage:** `navigator.storage.persist()` when the first item is staged. If IndexedDB refuses a
-  Blob (quota), staging stops with a clear error, and the file is uploaded directly if online. The
+  Blob (quota), the file is registered and sent straight from memory while the tab is open, and
+  the user is told that it is lost if the tab closes before the upload is done. Offline, a quota
+  error means the file cannot be added, with a clear error. The
   sha256 (`crypto.subtle.digest`) needs the whole file in memory, fine up to
   `server.maxUploadBytes` (64 MiB). Chunks are `Blob.slice` + `PUT`, with progress through the
   XHR path in `api/client.ts`.
@@ -840,7 +852,8 @@ A3 and W2, B4 before A1, A4 and W3, B5 last.
 **Client tests:** overlay resolution (staged, others pending, failed, missing); the gate before
 every connect, its timeout and stay-open rule; resume; re-keying after a rename and after a move of
 a reservation; a staged file is not dropped on a path match without `done`; a page created offline,
-re-keyed with epoch and heads from the answer, syncs later edits without a rebase; `local:` ids
+re-keyed with epoch and heads from the answer, syncs later edits without a rebase; a lost
+registration answer, more edits, a registration with newer bytes, then connect: the edits arrive; `local:` ids
 never reach the server (no websocket, no text upload, no move lookup); re-registration after an
 epoch rebase; eviction never touching staged files (Android); the queue surviving reload and
 sign-out, one runner across tabs, other accounts' items only counted (web); a Playwright offline

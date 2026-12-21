@@ -189,8 +189,9 @@ prepareForPrint(root: HTMLElement, options: {
   about 150 dpi across the A4 text width) for images larger than 1 MB, and the original
   otherwise. Offline it takes what the client has (the original, or the prefetched 1024
   thumbnail).
-- Web: `resolveImage` goes tree → `resourceObjectUrl` (with the size rule), or the staged Blob
-  of an own upload. `modelStill` uses `thumbnail/`. (A still from an open `ModelPreview`
+- Web: `resolveImage` goes tree → `resourceObjectUrl`: the original if the in-memory cache
+  already has it (no extra download, better quality), else the size rule; or the staged Blob of
+  an own upload. `modelStill` uses `thumbnail/`. (A still from an open `ModelPreview`
   canvas does not work: its `WebGLRenderer` has no `preserveDrawingBuffer`, so a capture
   outside a frame is blank.)
 - Android: `resolveImage` is the identity, because `shouldInterceptRequest` serves the `src`
