@@ -735,17 +735,22 @@ queue has no tab-only state, so a service worker could drive it later.
   and starts closing on `versionchange` and reporting `blocked`, so later upgrades are safe.
 - **Which tab finishes a page registration:** the answer (`finalId`, `epoch`, `heads`) goes into
   the queue record and out over the `BroadcastChannel`. The tab holding the claim of
-  `local:<reservationId>` (`sync/storedCopy.ts`) does the steps of section 7 "After the answer"
-  (epoch and `serverHeads`, re-key, `onMoved`, connect); `rekeyStoredCopy` answers `kept` in
-  other tabs, and the claiming tab has the newest edits in memory. When no tab holds the claim,
-  the registering tab does them.
+  `local:<reservationId>` (`sync/storedCopy.ts`) does the steps of section 7 "After the answer",
+  since it has the newest edits in memory; `rekeyStoredCopy` answers `kept` in other tabs. When
+  no tab holds the claim, the registering tab does them (closed page, see the next point).
 - **Pages created offline:** "New page…" (`components/tree/CreateDialogs.vue`) creates the page
   locally, online too. An `offlineStore` record under `local:<reservationId>` with the placeholder
   epoch (`automergeSession.ts` persists only with an epoch and must not send it in
   `hello.epoch`). The route `/document/local:<uuid>` opens a normal `DocumentView` with a
-  local-only session ("Offline – changes stay here"). After registration: section 7 "After the
-  answer", with `sync/rekey.ts` `rekeyStoredCopy` and `useDocumentSession`'s `onMoved`. The
-  stored copy remembers the `uuid` from `initial-content`.
+  local-only session ("Offline – changes stay here"). The stored copy remembers the `uuid` from
+  `initial-content`. After registration (section 7 "After the answer"):
+  - Open page (this tab holds the claim): a session method, e.g. `adoptRegistration({ id, epoch,
+    heads })`, sets epoch and `serverHeads` in memory (after the `hasHeads` check), re-keys
+    through the session's `followRename` (the path of `'document-renamed'` in
+    `automergeSession.ts`), calls `onRenamed`, which leads to `useDocumentSession`'s `onMoved`,
+    then starts the connection.
+  - Closed page (no tab holds the claim): write epoch and `serverHeads` into the record, then
+    `rekeyStoredCopy` (`sync/rekey.ts`).
 - **Storage:** `navigator.storage.persist()` when the first item is staged. If IndexedDB refuses a
   Blob (quota), the file is registered and sent straight from memory while the tab is open, and
   the user is told that it is lost if the tab closes before the upload is done. Offline, a quota
