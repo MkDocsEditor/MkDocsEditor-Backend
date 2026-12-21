@@ -257,8 +257,7 @@ func (m *Manager) RenamePages() []string {
 	return out
 }
 
-// StoreRename stores the heads and ranges of a run of the rename worker, and the heads at which
-// it saw that the page had moved. A record whose paths changed meanwhile (a rename at
+// StoreRename stores the heads and ranges of a run of the rename worker. A record whose paths changed meanwhile (a rename at
 // completion, a folder move) keeps its new paths and is looked at again.
 func (m *Manager) StoreRename(r collab.RenameRecord) {
 	m.mu.Lock()
@@ -269,9 +268,6 @@ func (m *Manager) StoreRename(r collab.RenameRecord) {
 	}
 	c := cloneRecord(cur)
 	c.Heads, c.Ranges = slices.Clone(r.Heads), slices.Clone(r.Ranges)
-	if c.PageMoved && c.PagePathHeads == nil {
-		c.PagePathHeads = slices.Clone(r.PagePathHeads)
-	}
 	if err := m.saveRenameLocked(&c); err != nil {
 		log.Printf("Unable to store the run of the rename record %s/%s: %v", r.PageUUID, r.ReservationID, err)
 	}
@@ -302,27 +298,30 @@ func (m *Manager) HasRenameActor(pageUUID string, actors []string) bool {
 	return false
 }
 
-// PageMoved notes that a page with rename records moved: from now on, a link is read from the
-// path the client knew the page by only if it was in the page before the move. Caller holds the
-// lock of the sync server and fsLock.
-func (m *Manager) PageMoved(pageUUID string) {
+// HasRenameRecords reports whether a page has rename records, active or not
+func (m *Manager) HasRenameRecords(pageUUID string) bool {
 	m.mu.Lock()
-	var pages []string
+	defer m.mu.Unlock()
+	return len(m.renames[pageUUID]) > 0
+}
+
+// PageMoved notes that a page with rename records moved, with the heads of the page at the
+// move: from now on, a link is read from the path the client knew the page by only if it was in
+// the page at these heads. The first move counts. Caller holds the lock of the sync server and
+// fsLock.
+func (m *Manager) PageMoved(pageUUID string, heads []string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
 	for _, r := range m.renames[pageUUID] {
 		if r.PageMoved {
 			continue
 		}
 		c := cloneRecord(r)
-		c.PageMoved, c.PagePathHeads = true, nil
+		c.PageMoved, c.PagePathHeads = true, slices.Clone(heads)
 		if err := m.saveRenameLocked(&c); err != nil {
 			log.Printf("Unable to note the move of page %s in rename record %s: %v", pageUUID, r.ReservationID, err)
-			continue
 		}
-		pages = []string{pageUUID}
 	}
-	m.mu.Unlock()
-	// the worker takes the heads of the move soon
-	m.schedule(pages)
 }
 
 // moveRenamesLocked maps the paths of the rename records with the move of a folder. The mapped

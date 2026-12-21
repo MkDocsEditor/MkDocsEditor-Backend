@@ -38,8 +38,11 @@ type Reservations interface {
 	HasRenameActor(pageUUID string, actors []string) bool
 	// RenamePages returns the pages with active rename records
 	RenamePages() []string
-	// PageMoved notes that a page moved, for its rename records. Caller holds s.mu and fsLock.
-	PageMoved(pageUUID string)
+	// HasRenameRecords reports whether a page has rename records, active or not
+	HasRenameRecords(pageUUID string) bool
+	// PageMoved notes that a page moved, with its heads at the move, for its rename records.
+	// Caller holds s.mu and fsLock.
+	PageMoved(pageUUID string, heads []string)
 }
 
 // SetReservations connects the reservations: moves take them along and the late fix leaves

@@ -322,7 +322,8 @@ The uploader (or an admin) gives up a file: the reservation and the received byt
 ### Limits
 
 - `server.maxUploadBytes` (default 64 MiB) for each file: registrations above it are rejected
-  `too-large`.
+  `too-large`. `GET /server-info/` reports it as `maxUploadBytes`, so a client can refuse a
+  larger file before it copies it into staging.
 - Per account: `server.reservations.maxPendingBytes` (1 GiB of the declared sizes of pending
   files, each counted at most as `maxUploadBytes`) and `server.reservations.maxPending` (500
   registrations, pending and rejected). Rejected registrations count by number until they are
@@ -514,8 +515,10 @@ legitimate item, with links to it that are correct. So the rewrite is scoped tig
 actor wrote earlier, online, to the legitimate file at the requested path. That needs the same
 session (web: the same tab; Android: the same page on the same device) to have linked the other
 file at exactly that path before going offline and adding its own file there; offline names
-carry four random hex digits, so this is rare. Narrowing it would need the heads of the page at
-the moment the client staged the file, which clients do not send.
+carry four random hex digits, so this is rare. The same holds for later runs: a copy of such a
+link that the actor pastes again, and a destination the actor edits partly (one character of
+the actor is enough), are rewritten like the actor's own links. Narrowing it would need the
+heads of the page at the moment the client staged the file, which clients do not send.
 
 **What it writes:** the destination that points from the page's current path to the final path,
 built like the late fix (`references.RewriteDestination` + `EscapeReplacement`), keeping the
@@ -535,8 +538,9 @@ used for this: it skips links that are broken, which these are until the item ex
 - **Which path a link is read from:** the page's current path, and the path the client knew
   the page by (when they differ) only for a link that does not mean an existing or reserved
   item from the current path. After the page moves (after the registration), the old path only
-  holds for links that were in the page before the move: the worker notes the heads of the page
-  when it sees the move, and a link the actor types later is read from the new path only.
+  holds for links that were in the page before the move: the move stores the heads of the page
+  in its records (those of the open session, else those of the stored state), and a link the
+  actor types later is read from the new path only.
 - A background worker in `collab` applies the records of a page: at registration (it loads the
   page if nobody has it open), after the page receives changes from that actor, at completion,
   after a move changed a record or the page, and for every page with active records at startup
@@ -575,8 +579,8 @@ pages also a path above one (where a reserved file needs its folder). A folder t
 created: someone may have deleted the empty folder a pending file needs. The hook is called with
 `fsLock` held, and the reservations package answers from memory without taking `fsLock` (Go
 mutexes are not reentrant). Move validation follows the same rule (`MoveReasonExists`): no
-moved item may land on a reserved path, and a file or page may not take the folder a pending
-file needs; a folder may be moved there.
+moved item may land on a reserved path, and no file or page, also none inside a moved folder,
+may take the folder a pending file needs; a folder may be moved there.
 
 **Links to pending files move** like links to files that are there: the move engine's tree lookup
 (`references.TreeLookup.Pending`) treats reserved paths as existing targets. A page that moves

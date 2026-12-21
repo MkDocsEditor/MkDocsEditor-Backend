@@ -541,6 +541,17 @@ func TestReservationBlocksCreation(t *testing.T) {
 	if rec = move(`{"type":"section","id":"` + e.docID("empty") + `","parent":"` + wiki.RootSectionID + `","name":"neu"}`); rec.Code != http.StatusOK {
 		t.Errorf("a folder onto a needed folder = %d %s", rec.Code, rec.Body.String())
 	}
+
+	// nor may a file inside a moved folder take a folder a pending file needs
+	e.register("bob", fileItem(newReservationID(t), "x2/image.png/b.jpg", []byte("bytes")))
+	if err := os.RemoveAll(filepath.Join(e.project, "docs", "x2")); err != nil {
+		t.Fatal(err)
+	}
+	e.tm.CreateItemTree()
+	if rec = move(`{"type":"section","id":"` + guide + `","parent":"` + wiki.RootSectionID + `","name":"x2"}`); rec.Code != http.StatusConflict ||
+		errorReason(t, rec) != collab.MoveReasonExists || !strings.Contains(rec.Body.String(), "x2/image.png is reserved") {
+		t.Errorf("a folder whose file lands on a needed folder = %d %s", rec.Code, rec.Body.String())
+	}
 }
 
 // A folder move takes the reservations along: new path and id, a redirect, an event

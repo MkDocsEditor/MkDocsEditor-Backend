@@ -297,14 +297,21 @@ func TestRenameNewLinkAfterPageMove(t *testing.T) {
 	e.register("bob", fileItem(newReservationID(t), "garten/bilder/x.png", []byte("bob's"), link))
 	b.waitFor("the rewrite", func() bool { return b.textLocked() == "# Beete\n![X](bilder/x-2.png)\n" })
 
+	// the move notes the heads of the page itself: the worker does not run before the new link
+	e.ss.SetRenameDelay(time.Hour)
 	e.postMove("alice", collab.MoveRequest{Type: wiki.TypeDocument, ID: e.docID("garten/beete.md"), Parent: e.docID("haus")})
 	newID := waitRenamed(t, b)
-	// the worker notes the heads of the move
-	b.settle()
 	b.connect(newID)
 	b.waitFor("the moved link", func() bool { return b.textLocked() == "# Beete\n![X](../garten/bilder/x-2.png)\n" })
 	b.appendText("![Neu](bilder/x.png)\n")
 	want := "# Beete\n![X](../garten/bilder/x-2.png)\n![Neu](bilder/x.png)\n"
+	eventually(t, "the new link on the server", func() bool { return strings.HasSuffix(e.serverText("haus/beete.md"), "![Neu](bilder/x.png)\n") })
+	_, uuid, ok := e.ss.DocumentByID(newID, b.epoch)
+	if !ok {
+		t.Fatal("the moved page is not found")
+	}
+	e.ss.SetRenameDelay(20 * time.Millisecond)
+	e.ss.ScheduleRenames(uuid)
 	eventually(t, "the file", func() bool { return e.readFile("haus/beete.md") == want })
 	b.settle()
 	if got := b.text(); got != want {

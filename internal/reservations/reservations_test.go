@@ -512,8 +512,8 @@ func TestRenameRecords(t *testing.T) {
 	}
 
 	// a page move: links are read from the old page path only if they are older
-	e.m.PageMoved(page)
-	if got := e.m.RenameRecords(page); !got[0].PageMoved || got[0].PagePathHeads != nil {
+	e.m.PageMoved(page, []string{"h1"})
+	if got := e.m.RenameRecords(page); !got[0].PageMoved || !slices.Equal(got[0].PagePathHeads, []string{"h1"}) {
 		t.Errorf("after the page move: %+v", got[0])
 	}
 	if pages := e.m.RenamePages(); !slices.Equal(pages, []string{page}) {

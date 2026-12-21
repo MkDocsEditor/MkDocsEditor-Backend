@@ -39,8 +39,8 @@ type (
 		// relative links are written from there
 		PagePath string
 		// PageMoved is true when the page moved after the registration; PagePathHeads are the
-		// heads at which the worker first saw that. Links inserted later are read from the
-		// page's current path only.
+		// heads of the page at the move. Links inserted later are read from the page's current
+		// path only.
 		PageMoved     bool
 		PagePathHeads []string
 		// From are the paths the client asked for: the requested path and where moves took it.
@@ -316,7 +316,7 @@ func (ds *docSession) applyRenamesLocked(records []RenameRecord) (renameOutcome,
 	formatted := formatHeads(ds.doc.Heads())
 	var due []RenameRecord
 	for _, r := range records {
-		if !sameStringSet(r.Heads, formatted) || r.PageMoved && r.PagePathHeads == nil {
+		if !sameStringSet(r.Heads, formatted) {
 			due = append(due, r)
 		}
 	}
@@ -340,13 +340,6 @@ func (ds *docSession) applyRenamesLocked(records []RenameRecord) (renameOutcome,
 		log.Printf("The authorship of %s is not at its heads, trying the links to renamed uploads again later", ds.meta.Path)
 		return renameFailed, nil
 	}
-	for i := range due {
-		if due[i].PageMoved && due[i].PagePathHeads == nil {
-			// the links in the page now were written before the move
-			due[i].PagePathHeads = formatted
-		}
-	}
-
 	matches := ds.findRenameMatches(text, due, actorsByRune(authorship.Runs, utf8.RuneCountInString(text)))
 	ranges := make([][]TextRange, len(due))
 	if len(matches) > 0 {
