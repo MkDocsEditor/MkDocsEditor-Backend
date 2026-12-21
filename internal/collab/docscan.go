@@ -89,6 +89,8 @@ type docScan struct {
 	// inflater is reused for every deflated column
 	inflater io.ReadCloser
 	deflated int
+	// authors are the actors of the change chunks, at most lim.actors
+	authors map[string]struct{}
 }
 
 // chunk scans the chunk at the start of data and returns the bytes after it
@@ -154,8 +156,19 @@ func (s *docScan) document(b []byte) error {
 // change scans the contents of a change chunk
 func (s *docScan) change(b []byte) error {
 	r := &reader{b: b}
-	r.skipHashes()      // dependencies
-	r.bytes(r.length()) // actor
+	r.skipHashes() // dependencies
+	author := r.bytes(r.length())
+	if r.err == nil {
+		if s.authors == nil {
+			s.authors = map[string]struct{}{}
+		}
+		if _, ok := s.authors[string(author)]; !ok {
+			if int64(len(s.authors)) == s.lim.actors {
+				return fmt.Errorf("changes of more than %d actors: %w", s.lim.actors, errScanLimit)
+			}
+			s.authors[string(author)] = struct{}{}
+		}
+	}
 	r.uleb()            // seq
 	r.uleb()            // start op
 	r.sleb()            // time

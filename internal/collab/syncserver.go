@@ -87,9 +87,11 @@ type SyncServer struct {
 	closed   bool
 
 	clientCounter atomic.Uint64
-	treeChanges   chan struct{}
-	stop          chan struct{}
-	workerDone    chan struct{}
+	// heavy limits the rate of large sync messages of each user
+	heavy       heavyLimiters
+	treeChanges chan struct{}
+	stop        chan struct{}
+	workerDone  chan struct{}
 
 	// events websocket
 	eventsMu     sync.Mutex
@@ -765,6 +767,8 @@ type wsConn struct {
 	// viewerpositions.go
 	at       *PresenceIndexes
 	warnedRO bool
+	// shadowQueue counts the changes of a reader that wait in its shadow
+	shadowQueue depQueue
 	// instanceID identifies the client instance, see resolveInstanceLocked. deviceName is what
 	// others see as its device, instanceColor is a color that client chose for this instance.
 	instanceID    string
@@ -1192,6 +1196,12 @@ func (c *wsConn) handleSync(m SyncMessage) bool {
 		return false
 	}
 	if counts.ops > heavySyncMessageOps {
+		if !c.server.heavy.wait(c.user.ID, counts.ops, c.done) {
+			c.rejectSync(metrics.RejectTooLarge, "")
+			c.sendError(ErrCodeTooLarge, "too many large sync messages: send them more slowly")
+			c.close(CloseMessageTooBig, "sync messages too large")
+			return false
+		}
 		// taken before the session lock, see loadSlots
 		loadSlots <- struct{}{}
 		defer func() { <-loadSlots }()
@@ -1212,7 +1222,11 @@ func (c *wsConn) handleSync(m SyncMessage) bool {
 	}
 
 	if c.shadow != nil {
-		return c.handleReaderSyncLocked(raw, len(changes) > 0)
+		return c.handleReaderSyncLocked(raw, changes, counts.ops)
+	}
+	if len(changes) > 0 && session.depQueue.full() {
+		c.rejectQueued(session.meta.Path)
+		return false
 	}
 
 	newActors, ok := c.bindChangeActors(changes)
@@ -1229,6 +1243,9 @@ func (c *wsConn) handleSync(m SyncMessage) bool {
 		return false
 	}
 	metrics.SyncApplyDuration.Observe(time.Since(start).Seconds())
+	if len(changes) > 0 {
+		session.depQueue.update(session.doc, changes, counts.ops, len(raw))
+	}
 	for _, actor := range newActors {
 		session.announceActorLocked(actor, c.user.ID, nil)
 	}
@@ -1258,7 +1275,12 @@ func (c *wsConn) handleSync(m SyncMessage) bool {
 
 // handleReaderSyncLocked applies a sync message of a reader: changes only ever reach the private
 // shadow. It returns false if the connection must close. Caller holds session.mu.
-func (c *wsConn) handleReaderSyncLocked(raw []byte, hasChanges bool) bool {
+func (c *wsConn) handleReaderSyncLocked(raw []byte, changes []*automerge.Change, ops int64) bool {
+	hasChanges := len(changes) > 0
+	if hasChanges && c.shadowQueue.full() {
+		c.rejectQueued(c.session.meta.Path)
+		return false
+	}
 	if hasChanges {
 		c.rejectSync(metrics.RejectReadOnly, c.session.meta.Path)
 	}
@@ -1270,8 +1292,20 @@ func (c *wsConn) handleReaderSyncLocked(raw []byte, hasChanges bool) bool {
 		c.fail(CloseProtocolError, ErrCodeBadRequest, "unable to apply the sync message")
 		return false
 	}
+	if hasChanges {
+		c.shadowQueue.update(c.shadow, changes, ops, len(raw))
+	}
 	c.syncLocked()
 	return true
+}
+
+// rejectQueued closes a connection that sends changes while too many changes of the document
+// wait for changes they depend on. Caller holds session.mu.
+func (c *wsConn) rejectQueued(path string) {
+	log.Printf("%s: too many changes wait for missing dependencies in %s", c.clientID, path)
+	c.rejectSync(metrics.RejectTooLarge, path)
+	c.sendError(ErrCodeTooLarge, "too many changes wait for changes they depend on")
+	c.close(CloseMessageTooBig, "too many waiting changes")
 }
 
 // bindChangeActors checks that every change comes from an actor of this user and returns the

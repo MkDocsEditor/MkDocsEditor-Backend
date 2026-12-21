@@ -2,8 +2,10 @@ package collab
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/automerge/automerge-go"
 )
@@ -143,5 +145,182 @@ func TestScanSyncMessageBomb(t *testing.T) {
 	}
 	if !rejected {
 		t.Error("two changes passed a limit of one")
+	}
+}
+
+// syncMessage builds a sync message with no heads and needs, the haves and the change chunks
+func syncMessage(haves [][]byte, changes ...[]byte) []byte {
+	b := []byte{syncMessageType, 0, 0}
+	b = uleb(b, len(haves))
+	for _, bloom := range haves {
+		b = append(b, 0) // no last sync hashes
+		b = uleb(b, len(bloom))
+		b = append(b, bloom...)
+	}
+	b = uleb(b, len(changes))
+	for _, c := range changes {
+		b = uleb(b, len(c))
+		b = append(b, c...)
+	}
+	return b
+}
+
+// bloomFilter is the encoding of a bloom filter with the given parameters and bits
+func bloomFilter(entries int, bitsPerEntry int, probes int, bits int) []byte {
+	b := uleb(uleb(uleb(nil, entries), bitsPerEntry), probes)
+	return append(b, make([]byte, bits)...)
+}
+
+// The bloom filter of a have is checked: Automerge 0.5 computes as many probes as it says for
+// every change since the last sync
+func TestScanSyncMessageBloom(t *testing.T) {
+	for name, c := range map[string]struct {
+		haves [][]byte
+		ok    bool
+	}{
+		"no filter":       {[][]byte{{}}, true},
+		"as Automerge":    {[][]byte{bloomFilter(20, 10, 7, 25)}, true},
+		"no have":         {nil, true},
+		"10 million":      {[][]byte{bloomFilter(1, 10, 10_000_000, 2)}, false},
+		"11 probes":       {[][]byte{bloomFilter(1, 10, 11, 2)}, false},
+		"11 bits":         {[][]byte{bloomFilter(1, 11, 7, 2)}, false},
+		"too few bits":    {[][]byte{bloomFilter(20, 10, 7, 24)}, false},
+		"too many bits":   {[][]byte{bloomFilter(20, 10, 7, 26)}, false},
+		"two haves":       {[][]byte{{}, {}}, false},
+		"huge entries":    {[][]byte{bloomFilter(1<<40, 10, 7, 0)}, false},
+		"truncated count": {[][]byte{{0x80}}, false},
+	} {
+		_, err := scanSyncMessage(syncMessage(c.haves), syncMessageLimits())
+		if (err == nil) != c.ok || errors.Is(err, errSyncMessageTooLarge) {
+			t.Errorf("%s: %v", name, err)
+		}
+	}
+}
+
+// The authors of the changes of a message count towards the actor limit, and a compressed change
+// is scanned like any other (Automerge 0.5 sends changes uncompressed, but a client may not)
+func TestScanSyncMessageAuthorsAndCompressed(t *testing.T) {
+	doc := clientPage(t, "aa00", "x")
+	var chunks [][]byte
+	for i := range 4 {
+		if err := doc.SetActorID(fmt.Sprintf("aa%02d", i+1)); err != nil {
+			t.Fatal(err)
+		}
+		if err := doc.Path(ContentKey).Text().Insert(0, "y"); err != nil {
+			t.Fatal(err)
+		}
+		hash, err := doc.Commit("edit")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch, err := doc.Change(hash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		chunks = append(chunks, ch.Save())
+	}
+	lim := syncMessageLimits()
+	lim.actors = 3
+	if _, err := scanSyncMessage(syncMessage(nil, chunks[:3]...), lim); err != nil {
+		t.Errorf("three authors: %v", err)
+	}
+	if _, err := scanSyncMessage(syncMessage(nil, chunks...), lim); !errors.Is(err, errSyncMessageTooLarge) {
+		t.Errorf("four authors: %v", err)
+	}
+
+	big := clientPage(t, "bb01", "")
+	if err := big.Path(ContentKey).Text().Insert(0, strings.Repeat("z", 5000)); err != nil {
+		t.Fatal(err)
+	}
+	hash, err := big.Commit("big")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ch, err := big.Change(hash)
+	if err != nil {
+		t.Fatal(err)
+	}
+	compressed := compressChange(t, ch.Save())
+	counts, err := scanSyncMessage(syncMessage(nil, compressed), syncMessageLimits())
+	if err != nil || counts.ops < 5000 || counts.inflated == 0 {
+		t.Fatalf("compressed change: %+v %v", counts, err)
+	}
+}
+
+// Changes that wait for missing dependencies are counted until nothing is missing; a document
+// that is loaded drops them
+func TestDepQueue(t *testing.T) {
+	defer func(n int) { maxQueuedChanges = n }(maxQueuedChanges)
+	maxQueuedChanges = 2
+	server := clientPage(t, "aa01", "x")
+	client, err := server.Fork()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = client.SetActorID("bb01"); err != nil {
+		t.Fatal(err)
+	}
+	var changes []*automerge.Change
+	for i := range 3 {
+		if err = client.Path(ContentKey).Text().Insert(0, fmt.Sprint(i)); err != nil {
+			t.Fatal(err)
+		}
+		hash, err := client.Commit("edit")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ch, err := client.Change(hash)
+		if err != nil {
+			t.Fatal(err)
+		}
+		changes = append(changes, ch)
+	}
+	var q depQueue
+	// the second and third change without the first: both wait
+	for _, ch := range changes[1:] {
+		if err = server.Apply(ch); err != nil {
+			t.Fatal(err)
+		}
+		q.update(server, []*automerge.Change{ch}, 1, 100)
+	}
+	if q.changes != 2 || !q.full() {
+		t.Errorf("waiting: %+v", q)
+	}
+	dropped, err := dropQueued(server)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if missing, _ := dropped.MissingDeps(); len(missing) != 0 {
+		t.Errorf("a loaded document keeps waiting changes: %v", missing)
+	}
+	// the first arrives: nothing waits any more
+	if err = server.Apply(changes[0]); err != nil {
+		t.Fatal(err)
+	}
+	q.update(server, changes[:1], 1, 100)
+	if q != (depQueue{}) {
+		t.Errorf("after the missing change: %+v", q)
+	}
+}
+
+// Large messages of a user wait for their share of the rate; one that would wait too long is
+// refused
+func TestHeavyLimiters(t *testing.T) {
+	defer func(burst int, wait time.Duration) { heavyOpsBurst, maxHeavyWait = burst, wait }(heavyOpsBurst, maxHeavyWait)
+	heavyOpsBurst, maxHeavyWait = 100_000, 100*time.Millisecond
+	var h heavyLimiters
+	done := make(chan struct{})
+	if !h.wait("bob", 100_000, done) {
+		t.Fatal("the burst")
+	}
+	if !h.wait("alice", 100_000, done) {
+		t.Error("another user has a burst of her own")
+	}
+	if h.wait("bob", 100_000, done) {
+		t.Error("bob's second burst right away")
+	}
+	start := time.Now()
+	if !h.wait("bob", 10_000, done) || time.Since(start) < 30*time.Millisecond {
+		t.Errorf("a small message waits for its share: %v", time.Since(start))
 	}
 }

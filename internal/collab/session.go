@@ -69,6 +69,9 @@ type docSession struct {
 
 	// authorship replay state, advanced on request
 	authorship *authorshipState
+
+	// depQueue counts the changes that wait for missing dependencies. Guarded by mu.
+	depQueue depQueue
 	// authorshipPending counts the changes since the last authorship job started
 	authorshipPending int
 
@@ -143,6 +146,10 @@ func (s *SyncServer) openSession(relPath string, absPath string, docID string) (
 	meta, saved, err := s.store.Load(relPath)
 	if err == nil && meta != nil {
 		session.doc, err = automerge.Load(saved)
+		if err == nil {
+			// changes saved while they waited for their dependencies: the clients send them again
+			session.doc, err = dropQueued(session.doc)
+		}
 		if err == nil {
 			session.meta = meta
 			session.diskBaseHeads, err = parseHeads(meta.DiskBaseHeads)

@@ -376,18 +376,31 @@ each side**. Sync states are never persisted.
 - Clients should batch keystrokes, for example by generating at most one sync message
   every 50 to 100 ms while the user types.
 
-**Limits.** The server counts the changes of every incoming sync message before Automerge
-decodes and applies them: a change of a few kilobytes can hold millions of operations (insert
-a million characters and delete them again), and applying it takes as long as loading a
-document of that many. A message may carry at most 1 000 000 operations, 100 000 changes, 64
-actors per change and 16 MiB of deflated columns, summed over its changes. A message above a
-limit is not applied: the server sends `error` with code `too-large` and closes with `1009`. Its
-changes stay in the client's copy. The client must not reconnect in a loop: it would send them
-again. It tells the user that the page has changes the server does not take, and keeps them
-locally (the text can be copied out). Normal editing never comes close: typing the largest page
-a client may create offline (512 KiB) is about half a million operations. A message above
-10 000 operations waits for one of two server-wide slots before it is decoded and applied, so
-a few large messages at once cannot use all the memory.
+**Limits.** The server checks every incoming sync message before Automerge decodes and
+applies it: a change of a few kilobytes can hold millions of operations (insert a million
+characters and delete them again), and applying it takes as long as loading a document of that
+many. Per message, summed over its changes: at most 1 000 000 operations, 100 000 changes, 64
+actors (the authors of the changes and the other actors they name) and 16 MiB of deflated
+columns; at most one `have`, whose bloom filter has at most 10 bits per entry and 10 probes and
+exactly the bits its entries need (Automerge writes 10 and 7). Per document, at most 10 000
+changes (1 000 000 operations, 16 MiB) may wait for changes they depend on; a document that is
+loaded drops those that were saved while waiting, and clients send them again. Per user,
+messages above 10 000 operations share a rate of 200 000 operations per second after a burst of
+4 000 000; one that would wait more than 10 seconds is refused.
+
+A message above a limit is not applied: the server sends `error` with code `too-large` and
+closes with `1009` (a malformed bloom filter is `bad-request`, `4400`). Its changes stay in the
+client's copy. The client must not reconnect in a loop: it would send them again. It tells the
+user that the page has changes the server does not take, and keeps them locally (the text can
+be copied out). Normal editing stays far below the limits; a client hits them with one paste
+or offline edit of more than about a million characters (inserted plus deleted, each character
+is an operation), with an offline history of more than 100 000 changes or from more than 64
+actors in one message, or with many such pages at once (the rate). Those changes stay refused
+with `1009`; a client can still save the text by applying it as a text diff to the server's
+`documentState`, as after a new epoch ("Epochs and offline edits"): the diff holds only what
+changed in the end, not every character typed and deleted. A message above 10 000 operations also waits for one of two
+server-wide slots before it is decoded and applied, so a few large messages at once cannot use
+all the memory.
 
 ### Readers
 

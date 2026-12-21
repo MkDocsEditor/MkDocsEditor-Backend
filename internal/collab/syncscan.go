@@ -3,6 +3,7 @@ package collab
 import (
 	"errors"
 	"fmt"
+	"math"
 )
 
 // A scan of an incoming sync message (https://automerge.org/automerge-binary-format-spec/, and
@@ -12,6 +13,14 @@ import (
 
 // syncMessageType is the first byte of a sync message of Automerge 0.5
 const syncMessageType = 0x42
+
+// Bounds of the bloom filter of a sync message; Automerge writes one have with 10 bits per entry
+// and 7 probes
+const (
+	maxSyncHaves         = 1
+	maxBloomProbes       = 10
+	maxBloomBitsPerEntry = 10
+)
 
 // Limits of one sync message from a client. A message carries the changes the server does not
 // have yet: some keystrokes while online, a page's offline edits after a reconnect. A million
@@ -44,13 +53,22 @@ func scanSyncMessage(data []byte, lim docLimits) (*docCounts, error) {
 	}
 	r.skipHashes() // heads
 	r.skipHashes() // need
+	// Automerge writes at most one have. Its bloom filter is checked here: Automerge 0.5
+	// takes the number of probes from the message and allocates and computes that many for
+	// every change since the last sync, so a message of 46 bytes could take hours.
 	haves := r.count()
-	if r.err == nil && haves > r.remaining() {
-		r.err = errTruncated
+	if r.err == nil && haves > maxSyncHaves {
+		return nil, fmt.Errorf("more than %d haves", maxSyncHaves)
 	}
 	for range haves {
-		r.skipHashes()      // last sync
-		r.bytes(r.length()) // bloom filter
+		r.skipHashes() // last sync
+		bloom := r.bytes(r.length())
+		if r.err != nil {
+			return nil, r.err
+		}
+		if err := checkBloom(bloom); err != nil {
+			return nil, err
+		}
 	}
 	changes := r.count()
 	if r.err != nil {
@@ -80,6 +98,27 @@ func scanSyncMessage(data []byte, lim docLimits) (*docCounts, error) {
 		}
 	}
 	return &s.counts, nil
+}
+
+// checkBloom checks the bloom filter of a have: its number of entries, bits per entry and
+// probes, then its bits. Automerge writes 10 bits per entry and 7 probes; empty is no filter.
+func checkBloom(b []byte) error {
+	if len(b) == 0 {
+		return nil
+	}
+	r := &reader{b: b}
+	entries, bits, probes := r.uleb(), r.uleb(), r.uleb()
+	if r.err != nil {
+		return r.err
+	}
+	if probes > maxBloomProbes || bits > maxBloomBitsPerEntry {
+		return fmt.Errorf("a bloom filter with %d probes and %d bits per entry", probes, bits)
+	}
+	// entries*bits cannot overflow: at most 2^32 times 10
+	if entries > math.MaxUint32 || uint64(len(r.b[r.pos:])) != (entries*bits+7)/8 {
+		return errors.New("a bloom filter whose bits do not match its entries")
+	}
+	return nil
 }
 
 // isScanLimit reports whether a scan stopped at a limit, not at malformed data
