@@ -788,6 +788,13 @@ them.
 - **Another account** signed in on the same device or browser sees only a count ("2 files of
   another account are waiting"), never registers or sends them, and can discard them only behind
   a strong warning ("They are not uploaded and will be lost for Anna").
+  Discarding them deletes only the local copies: the device cannot `DELETE` Anna's reservations
+  without her session. The files she registered already stay `registered` on the server until they expire
+  after `pendingDays` (section 17), or until Anna (from another device) or an admin cancels them.
+  Until then they hold their paths: creates, renames and moves there answer `409` with
+  `details.reserved` (section 9), and every client shows the placeholder "Waiting for upload from
+  Anna" (section 11). Her pages and folders are not affected: they are created at registration,
+  so unregistered ones exist only on the device.
 - An expired or revoked session never deletes anything either.
 - **Removing a server** on Android still deletes its data, behind the warning dialog that counts
   unsynced pages and staged items (section 19).
