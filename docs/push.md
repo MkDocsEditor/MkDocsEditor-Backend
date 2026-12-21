@@ -20,7 +20,7 @@ server:
     # The push services the server sends to, as host or host:port. Push is off without any.
     allowedHosts:
       - "ntfy.example.com"
-    # Contact in the VAPID tokens. Default: backendUrl, else wikiUrl
+    # Contact in the VAPID tokens. Default: backendUrl, else auth.clientUrl
     subject: "mailto:admin@example.com"
     # Turns push off
     disabled: false

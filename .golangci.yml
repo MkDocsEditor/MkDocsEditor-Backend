@@ -12,7 +12,7 @@ linters:
       excludes:
         # file paths come from the tree of the configured docs folder
         - G304
-        # wiki files are meant to be readable by the MkDocs server
+        # wiki files are meant to be readable by other tools, such as git and the MkDocs build
         - G301
         - G302
         - G306

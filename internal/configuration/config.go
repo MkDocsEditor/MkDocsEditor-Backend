@@ -2,6 +2,7 @@ package configuration
 
 import (
 	"fmt"
+	"log"
 	"os"
 	"path/filepath"
 
@@ -24,6 +25,12 @@ type Configuration struct {
 }
 
 var CurrentConfig Configuration
+
+// obsoleteKeys are keys that the backend no longer reads. A configuration file that still has
+// one loads as before; the backend only logs a warning.
+var obsoleteKeys = []struct{ key, reason string }{
+	{"server.wikiUrl", "there is no published MkDocs site anymore"},
+}
 
 // InitConfig reads the configuration file into CurrentConfig
 func InitConfig(cfgFile string) error {
@@ -52,9 +59,24 @@ func InitConfig(cfgFile string) error {
 	if err := viper.Unmarshal(&CurrentConfig); err != nil {
 		return fmt.Errorf("unable to decode the configuration file: %w", err)
 	}
+	for _, key := range ObsoleteKeysInUse() {
+		log.Printf("WARNING: the configuration key %s is obsolete and ignored, delete it", key)
+	}
 
 	setDefaultValues()
 	return nil
+}
+
+// ObsoleteKeysInUse returns the obsolete keys that the configuration file read last still has,
+// each with the reason it is gone
+func ObsoleteKeysInUse() []string {
+	var keys []string
+	for _, k := range obsoleteKeys {
+		if viper.IsSet(k.key) {
+			keys = append(keys, k.key+" ("+k.reason+")")
+		}
+	}
+	return keys
 }
 
 func setDefaultValues() {

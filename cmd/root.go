@@ -203,7 +203,7 @@ func startPush(conf configuration.Configuration, authenticator *auth.Service, sy
 		return nil, nil
 	}
 	subject := cfg.Subject
-	for _, u := range []string{conf.Server.BackendURL, conf.Server.WikiURL, "mailto:mkdocseditor@localhost"} {
+	for _, u := range []string{conf.Server.BackendURL, conf.Server.Auth.ClientURL, "mailto:mkdocseditor@localhost"} {
 		if subject == "" {
 			subject = u
 		}

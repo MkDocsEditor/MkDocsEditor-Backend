@@ -3,6 +3,7 @@ package configuration
 import (
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 	"time"
 )
@@ -141,7 +142,6 @@ func TestInitConfigAuthSettings(t *testing.T) {
 server:
   trustedProxies: [ "10.42.0.0/16" ]
   instanceName: "Example Wiki"
-  wikiUrl: "https://wiki.example.com"
   backendUrl: "https://api.example.com"
   auth:
     clientUrl: "https://edit.example.com"
@@ -171,7 +171,7 @@ mkdocs:
 
 	s := CurrentConfig.Server
 	a := s.Auth
-	if s.InstanceName != "Example Wiki" || s.WikiURL != "https://wiki.example.com" || s.BackendURL != "https://api.example.com" {
+	if s.InstanceName != "Example Wiki" || s.BackendURL != "https://api.example.com" {
 		t.Errorf("server = %+v", s)
 	}
 	if len(s.TrustedProxies) != 1 || a.ClientURL != "https://edit.example.com" ||
@@ -186,5 +186,34 @@ mkdocs:
 	if w.RPID != "example.com" || len(w.Origins) != 1 || !w.ServeAssetLinks || len(w.Android) != 1 ||
 		w.Android[0].PackageName != "de.markusressel.mkdocseditor" || len(w.Android[0].SHA256CertFingerprints) != 1 {
 		t.Errorf("webauthn = %+v", w)
+	}
+}
+
+// A configuration file of an older version with a key that is gone still loads
+func TestInitConfigObsoleteKeys(t *testing.T) {
+	path := writeConfig(t, `
+server:
+  instanceName: "Example Wiki"
+  wikiUrl: "https://wiki.example.com"
+mkdocs:
+  projectPath: "/wiki"
+`)
+	CurrentConfig = Configuration{}
+	if err := InitConfig(path); err != nil {
+		t.Fatal(err)
+	}
+	if CurrentConfig.Server.InstanceName != "Example Wiki" {
+		t.Errorf("server = %+v", CurrentConfig.Server)
+	}
+	if got := ObsoleteKeysInUse(); len(got) != 1 || !strings.HasPrefix(got[0], "server.wikiUrl ") {
+		t.Errorf("obsolete keys = %v", got)
+	}
+
+	path = writeConfig(t, "mkdocs:\n  projectPath: \"/wiki\"\n")
+	if err := InitConfig(path); err != nil {
+		t.Fatal(err)
+	}
+	if got := ObsoleteKeysInUse(); len(got) != 0 {
+		t.Errorf("obsolete keys without any = %v", got)
 	}
 }

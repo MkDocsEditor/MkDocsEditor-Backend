@@ -215,7 +215,7 @@ func (rs *RestService) authMiddleware(next echo.HandlerFunc) echo.HandlerFunc {
 		}
 		authorization := req.Header.Get(echo.HeaderAuthorization)
 		if isForeignBasicAuth(req) {
-			// the Basic auth of another app on the same host, such as a protected MkDocs site
+			// the Basic auth of another app on the same host, such as a protected site
 			// next to /api: the browser may send it along, it is no login of this backend
 			authorization = ""
 		}

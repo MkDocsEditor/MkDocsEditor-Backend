@@ -284,9 +284,8 @@ Each request is authenticated by the first matching method:
 
 If an `Authorization` header is present and invalid, the request fails with 401; the
 cookie is not tried. Exception: `Basic` with a password that is no app token is ignored,
-as if the header were missing. It is the login of another app on the same host (Markus'
-deployment protects the MkDocs site at `/view/` with Basic auth), which browsers may send
-along to `/api`. An expired or revoked session gives 401 `unauthenticated`, and over
+as if the header were missing. It is the login of another app on the same host that is
+protected with Basic auth, which browsers may send along to `/api`. An expired or revoked session gives 401 `unauthenticated`, and over
 the cookie the response also clears the cookie.
 
 Without any method, endpoints that need authentication return 401 `unauthenticated`. No
@@ -317,8 +316,8 @@ With `server.auth.disabled: true` every request is the anonymous admin (developm
 only; the server warns at startup), and the account endpoints return 404.
 
 **Protecting another site with these accounts.** A reverse proxy can let only logged-in
-users reach another site on the host of the web client, such as the MkDocs site at
-`/view/` in Markus' deployment. It asks `GET /auth/forward/` (Traefik `forwardAuth`, nginx
+users reach another site on the host of the web client, such as a photo gallery at
+`/photos/`. It asks `GET /auth/forward/` (Traefik `forwardAuth`, nginx
 `auth_request`) for every request to that site, with the browser's headers:
 
 - A session cookie or an app token (header, also Basic with an app token) of an active
@@ -380,9 +379,8 @@ on another origin cannot log in. List the web client's origin, also for developm
 `edit.wiki.example.com` and `backend.wiki.example.com`, or `localhost:5173`
 and `localhost:7413`. Then the Lax cookie is sent on `fetch` and on the websocket
 upgrade. The cookie is host-only (no `Domain` attribute), so it goes only to the backend
-host. The simplest setup is one host: Markus' deployment serves the web client at `/`,
-the API at `/api` and the MkDocs site at `/view/` of `wiki.markusressel.de`, so the web
-client needs no CORS. The cookie has `Path=/` and also reaches the other paths of that
+host. The simplest setup is one host: Markus' deployment serves the web client at `/` and
+the API at `/api` of `wiki.markusressel.de`, so the web client needs no CORS. The cookie has `Path=/` and also reaches the other paths of that
 host, which ignore it. A web client on an unrelated domain must use bearer tokens instead (not supported
 by the official web client).
 
@@ -853,19 +851,19 @@ provider (from the AAGUID) and absent for unknown authenticators.
 
 ```json
 {"name": "wiki.markusressel.de", "version": "1.4.0", "protocolVersion": 1,
- "backendUrl": "https://wiki.markusressel.de/api", "wikiUrl": "https://wiki.markusressel.de",
+ "backendUrl": "https://wiki.markusressel.de/api",
  "webClientUrl": "https://wiki.markusressel.de", "setupRequired": false, "authDisabled": false,
  "passkeys": {"enabled": true, "rpId": "markusressel.de"},
  "loginMethods": ["password", "passkey", "device-link"], "require2FA": false,
  "features": ["moved-lookup", "join-presence", "instance-presence", "access-requests"]}
 ```
 
-- `name`: `server.instanceName`, else the host of `wikiUrl`, else the host of
-  `webClientUrl`, else the host of the request.
+- `name`: `server.instanceName`, else the host of `webClientUrl`, else the host of the
+  request.
 - `version`: the backend build version (`dev` for local builds); `protocolVersion`: the
   sync protocol version (`sync-protocol.md`).
-- `backendUrl`: as in the connect link payload. `wikiUrl`: `server.wikiUrl`, the
-  published site. `webClientUrl`: `server.auth.clientUrl`. Each is `null` when unknown.
+- `backendUrl`: as in the connect link payload. `webClientUrl`: `server.auth.clientUrl`.
+  Each is `null` when unknown.
 - `loginMethods`: `password` (always, unless `authDisabled`), `passkey` (when passkeys
   are enabled), `device-link` (always, unless `authDisabled`). Empty with `authDisabled`.
 - `features`: optional API features of this server, for clients that also talk to older
@@ -1196,10 +1194,8 @@ New keys (all optional):
 ```yaml
 server:
   # Shown by clients in onboarding screens (GET /server-info/). Default: the host of
-  # wikiUrl, else of auth.clientUrl, else of the request.
+  # auth.clientUrl, else of the request.
   instanceName: "Markus' Wiki"
-  # The published MkDocs site, reported by GET /server-info/.
-  wikiUrl: "https://wiki.markusressel.de"
   # The public base URL of this API including /api, used in connect links and
   # /server-info/. Default: derived from the request (scheme from X-Forwarded-Proto of
   # trusted proxies, Host, /api).

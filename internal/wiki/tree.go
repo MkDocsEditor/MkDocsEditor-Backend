@@ -9,9 +9,7 @@ import (
 	"io/fs"
 	"iter"
 	"log"
-	"net/url"
 	"os"
-	"path"
 	"path/filepath"
 	"slices"
 	"strconv"
@@ -86,7 +84,6 @@ type (
 		RelPath  string    `json:"path"`
 		Filesize int64     `json:"filesize"`
 		ModTime  time.Time `json:"modtime"`
-		SubURL   string    `json:"url"`
 		// Title is the page name as MkDocs shows it, see docs/page-meta.md
 		Title string   `json:"title"`
 		Meta  PageMeta `json:"meta"`
@@ -249,7 +246,6 @@ func (tm *TreeManager) CreateItemTree() {
 	root := tm.createSectionForTree(parent, name, RootSectionID)
 	tm.populateItemTree(root, root.Path, ignore)
 	setSectionIndexes(root)
-	setDocumentURLs(root, readUseDirectoryURLs(tm.mkdocs.ConfigFile))
 	tm.meta.prune(tm.build)
 
 	tm.lock.Lock()
@@ -309,48 +305,6 @@ func setSectionIndexes(s *Section) {
 			section.Index = d.ID
 		}
 	}
-}
-
-// setDocumentURLs sets the url of every document: where MkDocs serves the page, see DocumentURL
-func setDocumentURLs(s *Section, directoryURLs bool) {
-	for section := range s.Walk() {
-		hasIndex := slices.ContainsFunc(section.Documents, func(d *Document) bool { return d.Name == "index" })
-		for _, d := range section.Documents {
-			d.SubURL = DocumentURL(d.RelPath, directoryURLs, hasIndex)
-		}
-	}
-}
-
-// DocumentURL is the path, relative to the site root, at which MkDocs serves the page of a
-// document (its rules in mkdocs/structure/files.py):
-//
-//   - index.md is the page of its folder: "Foo/" ("" for the docs folder), or "Foo/index.html"
-//     without use_directory_urls;
-//   - README.md is the same, unless the folder has an index.md: MkDocs leaves the README out of
-//     the site then, and it keeps the form of an ordinary page;
-//   - any other page is "Foo/bar/", or "Foo/bar.html" without use_directory_urls.
-//
-// Both names are case-sensitive, as in MkDocs. Every segment is escaped; the ".md" of a folder
-// name stays. folderHasIndex says whether the folder of the document has an index.md.
-func DocumentURL(relPath string, directoryURLs bool, folderHasIndex bool) string {
-	dir, file := path.Split(relPath)
-	stem := strings.TrimSuffix(file, MarkdownFileExtension)
-	if stem == "README" && !folderHasIndex {
-		stem = "index"
-	}
-	var b strings.Builder
-	for element := range strings.SplitSeq(strings.TrimSuffix(dir, "/"), "/") {
-		if element != "" {
-			b.WriteString(url.PathEscape(element) + "/")
-		}
-	}
-	switch {
-	case !directoryURLs:
-		b.WriteString(url.PathEscape(stem) + ".html")
-	case stem != "index":
-		b.WriteString(url.PathEscape(stem) + "/")
-	}
-	return b.String()
 }
 
 // relPath returns the path of an item relative to the docs folder, slash separated

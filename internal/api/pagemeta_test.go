@@ -65,7 +65,7 @@ func TestWikiConfig(t *testing.T) {
 	if err := json.Unmarshal(rec.bytes(), &config); err != nil {
 		t.Fatal(err)
 	}
-	if config.SiteName != "Test Wiki" || !config.UseDirectoryURLs || len(config.Plugins) != 1 || config.Plugins[0].Name != "search" ||
+	if config.SiteName != "Test Wiki" || len(config.Plugins) != 1 || config.Plugins[0].Name != "search" ||
 		strings.Join(config.ExtraCSS, ",") != "stylesheets/extra.css" {
 		t.Errorf("config = %+v", config)
 	}

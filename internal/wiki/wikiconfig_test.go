@@ -59,12 +59,12 @@ func TestReadWikiConfig(t *testing.T) {
 	}
 	data, _ := json.Marshal(config)
 	got := string(data)
-	for _, secret := range []string{"GH_TOKEN", "secret", "abc", "git.example.com", "token", "custom_dir", "enabled"} {
+	for _, secret := range []string{"GH_TOKEN", "secret", "abc", "git.example.com", "token", "custom_dir", "enabled", "site_url", "/view/", "Directory"} {
 		if strings.Contains(got, secret) {
 			t.Errorf("%q is in %s", secret, got)
 		}
 	}
-	want := `{"siteName":"Tips \u0026 Tricks","siteUrl":"https://wiki.markusressel.de/view/","useDirectoryUrls":true,` +
+	want := `{"siteName":"Tips \u0026 Tricks",` +
 		`"theme":{"name":"material","features":["content.code.copy"],"palette":[{"accent":"light green","primary":"green","scheme":"slate"}]},` +
 		`"plugins":[{"name":"search","options":{}},{"name":"git-committers","options":{"repository":"markus/wiki"}},{"name":"tags","options":{"tags_file":"tags.md"}}],` +
 		`"markdownExtensions":[{"name":"admonition","options":{}},{"name":"codehilite","options":{"guess_lang":false,"linenums":true}},` +
@@ -74,12 +74,12 @@ func TestReadWikiConfig(t *testing.T) {
 		t.Errorf("got  %s\nwant %s", got, want)
 	}
 
-	// the defaults: search, directory URLs, a theme as a plain name, plugins as a mapping
+	// the defaults: search, a theme as a plain name, plugins as a mapping
 	if err := os.WriteFile(file, []byte("site_name: x\ntheme: readthedocs\nuse_directory_urls: false\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	config, err = ReadWikiConfig(file)
-	if err != nil || config.Theme.Name != "readthedocs" || config.UseDirectoryURLs || len(config.Plugins) != 1 || config.Plugins[0].Name != "search" ||
+	if err != nil || config.Theme.Name != "readthedocs" || len(config.Plugins) != 1 || config.Plugins[0].Name != "search" ||
 		config.MarkdownExtensions == nil || config.Theme.Features == nil {
 		t.Errorf("defaults = %+v, %v", config, err)
 	}

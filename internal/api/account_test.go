@@ -444,7 +444,7 @@ func TestAccountPasswordOverBasicAuthRefused(t *testing.T) {
 	}
 }
 
-// The browser sends the Basic auth of the MkDocs site on the same host along: the session
+// The browser sends the Basic auth of another site on the same host along: the session
 // cookie still counts, and its CSRF checks apply
 func TestForeignBasicAuthIsIgnored(t *testing.T) {
 	e := newAccountEnv(t)
