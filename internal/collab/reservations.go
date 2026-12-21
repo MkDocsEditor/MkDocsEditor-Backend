@@ -1,0 +1,103 @@
+package collab
+
+import (
+	"time"
+
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
+)
+
+// MsgReservationsChanged tells the events connections that GET /reservations/ changed, see
+// docs/offline-resources.md section 5
+const MsgReservationsChanged = "reservations-changed"
+
+// reservationsChangedInterval is the shortest time between two reservations-changed messages
+const reservationsChangedInterval = time.Second
+
+// Reservations are the paths of files that clients registered and are still sending, see
+// docs/offline-resources.md. The sync server reaches internal/reservations only through this
+// interface. Its methods take only the lock of the reservations, never fsLock or a session
+// lock: they are called with those held (lock order s.mu, fsLock, ds.mu, reservations).
+type Reservations interface {
+	// IsReserved reports whether a file is on its way to the path
+	IsReserved(relPath string) bool
+	// Blocks reports whether the path is reserved or a reservation lies below it
+	Blocks(relPath string) bool
+	// ReservedBelow returns the reserved paths at or below dir
+	ReservedBelow(dir string) []string
+	// Move moves the reservations at or below oldRel to newRel. Caller holds s.mu and fsLock.
+	Move(oldRel string, newRel string)
+}
+
+// SetReservations connects the reservations: moves take them along and the late fix leaves
+// links to reserved paths alone. Call it before serving requests.
+func (s *SyncServer) SetReservations(r Reservations) {
+	s.reservations = r
+}
+
+// isReserved reports whether a file is on its way to the path
+func (s *SyncServer) isReserved(relPath string) bool {
+	return s.reservations != nil && s.reservations.IsReserved(relPath)
+}
+
+// ReservationsChanged schedules a reservations-changed message, at most one per second. It
+// never blocks.
+func (s *SyncServer) ReservationsChanged() {
+	select {
+	case s.reservationChanges <- struct{}{}:
+	default:
+	}
+}
+
+// BindActor binds an unbound actor id to an account. It returns ErrForeignActor if the actor
+// belongs to someone else.
+func (s *SyncServer) BindActor(actorID string, accountID string) error {
+	_, err := s.actors.Bind(actorID, accountID)
+	return err
+}
+
+// ActorOwner returns the account (or pseudo user) an actor id is bound to, "" if unbound
+func (s *SyncServer) ActorOwner(actorID string) string {
+	return s.actors.Owner(actorID)
+}
+
+// DocumentPathByUUID returns the current path of the document whose active Automerge state has
+// the uuid. ok is false if the state is unknown or deleted.
+func (s *SyncServer) DocumentPathByUUID(uuid string) (string, bool) {
+	meta := s.store.ByUUID(uuid)
+	if meta == nil || s.treeManager.GetDocument(s.treeManager.IDOfRelPath(meta.Path)) == nil {
+		return "", false
+	}
+	return meta.Path, true
+}
+
+// DocumentPathByID returns the current path of the document a client knows by id and epoch:
+// the document with the id if its state has the epoch, else where the redirect table says that
+// lineage went. ok is false if it was deleted. It takes s.mu, so it must not be called with
+// fsLock held.
+func (s *SyncServer) DocumentPathByID(id string, epoch string) (string, bool) {
+	if d := s.treeManager.GetDocument(id); d != nil && s.documentEpoch(d) == epoch {
+		return d.RelPath, true
+	}
+	if item, _, ok := s.ResolveRedirect(id, epoch); ok && item.Type == wiki.TypeDocument {
+		return item.Path, true
+	}
+	return "", false
+}
+
+// reservationRedirects are the redirect entries of the reservations a move takes along. Caller
+// holds s.mu and fsLock.
+func (s *SyncServer) reservationRedirects(op *moveOp) []RedirectEntry {
+	if s.reservations == nil {
+		return nil
+	}
+	accountID := ""
+	if op.user != nil {
+		accountID = op.user.ID
+	}
+	now := time.Now().UTC()
+	var entries []RedirectEntry
+	for _, p := range s.reservations.ReservedBelow(op.oldRel) {
+		entries = append(entries, RedirectEntry{Time: now, Type: wiki.TypeResource, OldPath: p, NewPath: op.mapPath(p), AccountID: accountID})
+	}
+	return entries
+}

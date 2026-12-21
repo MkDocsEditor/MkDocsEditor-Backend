@@ -261,7 +261,8 @@ func (s *SyncServer) validateMove(lookup *references.TreeLookup, req *MoveReques
 	oldAbs := filepath.Join(tm.RootPath(), filepath.FromSlash(oldRel))
 	if exists, err := wiki.FileExists(newAbs); err != nil {
 		return nil, err
-	} else if exists && !sameFile(oldAbs, newAbs) {
+	} else if exists && !sameFile(oldAbs, newAbs) || s.reservations != nil && s.reservations.Blocks(newRel) {
+		// a reserved path is taken: a file is on its way there, see docs/offline-resources.md
 		return nil, &MoveError{Kind: MoveConflict, Message: newRel + " already exists",
 			Details: map[string]any{"reason": MoveReasonExists, "path": newRel}}
 	}
@@ -521,7 +522,7 @@ func (s *SyncServer) moveOnDisk(op *moveOp, config *moveConfig, moved []MovedIte
 			return err
 		}
 	}
-	if err := s.redirects.Append(s.redirectEntries(op, moved)...); err != nil {
+	if err := s.redirects.Append(append(s.redirectEntries(op, moved), s.reservationRedirects(op)...)...); err != nil {
 		if configChanges {
 			if werr := wiki.WriteFile(config.file, config.before); werr != nil {
 				log.Printf("Unable to restore %s: %v", config.file, werr)
@@ -529,6 +530,10 @@ func (s *SyncServer) moveOnDisk(op *moveOp, config *moveConfig, moved []MovedIte
 		}
 		undoState()
 		return err
+	}
+	if s.reservations != nil {
+		// the files on their way into the moved folder go along, see docs/offline-resources.md
+		s.reservations.Move(op.oldRel, op.newRel)
 	}
 	return nil
 }

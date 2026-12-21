@@ -1,0 +1,321 @@
+package reservations
+
+import (
+	"crypto/sha256"
+	"encoding/hex"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/collab"
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/configuration"
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/references"
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki/wikitest"
+)
+
+// fakeCollab is a sync server without documents and moves
+type fakeCollab struct {
+	mu      sync.Mutex
+	actors  map[string]string
+	changed int
+}
+
+func (f *fakeCollab) BindActor(actorID string, accountID string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if owner, ok := f.actors[actorID]; ok && owner != accountID {
+		return collab.ErrForeignActor
+	}
+	f.actors[actorID] = accountID
+	return nil
+}
+
+func (f *fakeCollab) ActorOwner(actorID string) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.actors[actorID]
+}
+
+func (f *fakeCollab) DocumentPathByUUID(string) (string, bool)       { return "", false }
+func (f *fakeCollab) DocumentPathByID(string, string) (string, bool) { return "", false }
+func (f *fakeCollab) ResolveRedirect(string, string) (*references.ItemRef, collab.RedirectEntry, bool) {
+	return nil, collab.RedirectEntry{}, false
+}
+
+func (f *fakeCollab) ReservationsChanged() {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.changed++
+}
+
+type testEnv struct {
+	t        *testing.T
+	project  string
+	stateDir string
+	tm       *wiki.TreeManager
+	sync     *fakeCollab
+	clock    time.Time
+	m        *Manager
+}
+
+func newTestEnv(t *testing.T) *testEnv {
+	t.Helper()
+	project := wikitest.New(t)
+	e := &testEnv{t: t, project: project, stateDir: filepath.Join(project, ".state"),
+		tm: wiki.NewTreeManager(configuration.CurrentConfig.MkDocs), sync: &fakeCollab{actors: map[string]string{}},
+		clock: time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)}
+	e.open()
+	t.Cleanup(func() { e.m.Close() })
+	return e
+}
+
+func (e *testEnv) open() {
+	e.t.Helper()
+	m, err := open(e.stateDir, e.tm, e.sync, Config{PendingDays: 30}, func() time.Time { return e.clock })
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	e.m = m
+}
+
+func (e *testEnv) reopen() {
+	e.t.Helper()
+	e.m.Close()
+	e.open()
+}
+
+func hashOf(data []byte) string {
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:])
+}
+
+func (e *testEnv) register(account string, id string, p string, data []byte) *Result {
+	e.t.Helper()
+	res, err := e.m.Register(account, &RegisterRequest{Items: []Item{{ReservationID: id, Type: wiki.TypeResource, Path: p, SHA256: hashOf(data), Size: int64(len(data))}}})
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return res[0]
+}
+
+const (
+	id1 = "0b6e0000-0000-4000-8000-000000000001"
+	id2 = "0b6e0000-0000-4000-8000-000000000002"
+	id3 = "0b6e0000-0000-4000-8000-000000000003"
+)
+
+func TestParseContentRange(t *testing.T) {
+	for h, want := range map[string]*Range{
+		"bytes 0-99/100":    {0, 99, 100},
+		"bytes 100-149/150": {100, 149, 150},
+		"bytes 5-4/10":      nil,
+		"bytes 0-10/10":     nil,
+		"bytes */10":        nil,
+		"bytes=0-9/10":      nil,
+		"bytes -1-9/10":     nil,
+		"":                  nil,
+	} {
+		got, err := ParseContentRange(h)
+		if want == nil {
+			if err == nil {
+				t.Errorf("%q: no error", h)
+			}
+			continue
+		}
+		if err != nil || *got != *want {
+			t.Errorf("%q = %+v, %v", h, got, err)
+		}
+	}
+}
+
+func TestValidReservationID(t *testing.T) {
+	for id, want := range map[string]bool{
+		id1:                                    true,
+		"0B6E0000-0000-4000-8000-000000000001": false,
+		"0b6e000000004000800000000000000a":     false,
+		"../../x":                              false,
+		"0b6e0000-0000-4000-8000-00000000001":  false,
+		"":                                     false,
+	} {
+		if got := ValidReservationID(id); got != want {
+			t.Errorf("%q = %v", id, got)
+		}
+	}
+}
+
+func TestSplitNameAndDevice(t *testing.T) {
+	for name, want := range map[string][2]string{
+		"beet.jpg":    {"beet", ".jpg"},
+		"a.tar.gz":    {"a.tar", ".gz"},
+		"README":      {"README", ""},
+		"beet-3fa2.p": {"beet-3fa2", ".p"},
+	} {
+		if stem, ext := splitName(name); stem != want[0] || ext != want[1] {
+			t.Errorf("%q = %q %q", name, stem, ext)
+		}
+	}
+	if got := cleanDevice("  Pixel\n8\x00 "); got != "Pixel 8" {
+		t.Errorf("device = %q", got)
+	}
+	if got := cleanDevice(strings.Repeat("ä", 70)); got != strings.Repeat("ä", 64) {
+		t.Errorf("long device = %q", got)
+	}
+}
+
+// Registrations without activity expire after pendingDays: the bytes go, the path is free, the
+// list shows them for a day; old rows go after the retention
+func TestExpiryAndRetention(t *testing.T) {
+	e := newTestEnv(t)
+	data := []byte("some bytes")
+	e.register("bob", id1, "a.png", data)
+	e.register("bob", id2, "b.png", data)
+	if _, err := e.m.Receive("bob", id1, &Range{First: 0, Last: 3, Total: int64(len(data))}, strings.NewReader("some")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.m.Receive("bob", id2, nil, strings.NewReader(string(data))); err != nil {
+		t.Fatal(err)
+	}
+
+	e.clock = e.clock.Add(29 * 24 * time.Hour)
+	e.m.cleanup()
+	if !e.m.IsReserved("a.png") {
+		t.Fatal("expired too early")
+	}
+	e.clock = e.clock.Add(24 * time.Hour)
+	e.m.cleanup()
+	if e.m.IsReserved("a.png") || e.m.Blocks("a.png") {
+		t.Error("an expired reservation still holds its path")
+	}
+	if _, err := os.Stat(e.m.partFile(id1)); !os.IsNotExist(err) {
+		t.Errorf("the partial file is still there: %v", err)
+	}
+	states := map[string]string{}
+	for _, r := range e.m.List() {
+		states[r.ReservationID] = r.State
+	}
+	if states[id1] != StateExpired || states[id2] != "" {
+		t.Errorf("list = %v", states)
+	}
+	// a late retry registers again with the same id
+	if res := e.register("bob", id1, "a.png", data); res.State != StateRegistered || res.Path != "a.png" {
+		t.Errorf("registration after expiry = %+v", res)
+	}
+	// the done one is answered for 90 days
+	e.clock = e.clock.Add(59 * 24 * time.Hour)
+	e.m.cleanup()
+	if res := e.register("bob", id2, "b.png", data); res.State != StateDone {
+		t.Errorf("done after 89 days = %+v", res)
+	}
+	e.clock = e.clock.Add(2 * 24 * time.Hour)
+	e.m.cleanup()
+	if e.m.get(id2) != nil {
+		t.Error("the done row is kept after the retention")
+	}
+}
+
+// On start, partial files without a registration go and the received bytes match the partial
+// files
+func TestStartupCleanup(t *testing.T) {
+	e := newTestEnv(t)
+	data := []byte("0123456789")
+	e.register("bob", id1, "a.png", data)
+	e.register("bob", id2, "b.png", data)
+	e.register("bob", id3, "c.png", data)
+	for _, id := range []string{id1, id2, id3} {
+		if _, err := e.m.Receive("bob", id, &Range{First: 0, Last: 4, Total: 10}, strings.NewReader("01234")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	stray := filepath.Join(e.stateDir, partsDir, "0b6e0000-0000-4000-8000-0000000000ff.part")
+	if err := os.WriteFile(stray, []byte("x"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// id2 lost its partial file, id3 has more bytes than the table knows
+	if err := os.Remove(e.m.partFile(id2)); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(e.m.partFile(id3), []byte("0123456"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.reopen()
+	if _, err := os.Stat(stray); !os.IsNotExist(err) {
+		t.Error("the stray partial file is still there")
+	}
+	for id, want := range map[string]int64{id1: 5, id2: 0, id3: 5} {
+		if got, _ := e.m.Received(id); got != want {
+			t.Errorf("%s: received %d, want %d", id, got, want)
+		}
+	}
+	if r := e.m.get(id2); r.State != StateRegistered {
+		t.Errorf("state without a partial file = %s", r.State)
+	}
+	if info, err := os.Stat(e.m.partFile(id3)); err != nil || info.Size() != 5 {
+		t.Errorf("partial file of id3: %v %v", info, err)
+	}
+	// the upload resumes where the table says
+	if _, err := e.m.Receive("bob", id3, &Range{First: 5, Last: 9, Total: 10}, strings.NewReader("56789")); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(e.project, "docs", "c.png")); err != nil || string(got) != string(data) {
+		t.Errorf("c.png = %q, %v", got, err)
+	}
+}
+
+// Changed bytes are allowed while nothing was received; foreign actors are refused
+func TestRepeatedRegistrationAndActors(t *testing.T) {
+	e := newTestEnv(t)
+	e.register("bob", id1, "a.png", []byte("first version"))
+	if res := e.register("bob", id1, "a.png", []byte("smaller")); res.State != StateRegistered {
+		t.Fatalf("re-shrunk = %+v", res)
+	}
+	if r := e.m.get(id1); r.Size != 7 {
+		t.Errorf("size = %d", r.Size)
+	}
+	if _, err := e.m.Receive("bob", id1, &Range{First: 0, Last: 2, Total: 7}, strings.NewReader("sma")); err != nil {
+		t.Fatal(err)
+	}
+	_, err := e.m.Register("bob", &RegisterRequest{Items: []Item{{ReservationID: id1, Type: wiki.TypeResource, Path: "a.png", SHA256: hashOf([]byte("x")), Size: 1}}})
+	if re, ok := err.(*Error); !ok || re.Kind != KindConflict || re.Reason != ConflictChanged || re.Received != 3 {
+		t.Errorf("changed after bytes: %v", err)
+	}
+
+	e.sync.actors["aa11"] = "alice"
+	res, err := e.m.Register("bob", &RegisterRequest{Items: []Item{{ReservationID: id2, Type: wiki.TypeResource, Path: "b.png", SHA256: hashOf([]byte("b")), Size: 1,
+		Documents: []DocumentLink{{UUID: "0123456789abcdef0123456789abcdef", ActorID: "aa11"}}}}})
+	if err != nil || res[0].Reason != ReasonForeignActor {
+		t.Errorf("foreign actor: %+v %v", res, err)
+	}
+	// unbound actors are bound to the registering account
+	if _, err = e.m.Register("bob", &RegisterRequest{Items: []Item{{ReservationID: id3, Type: wiki.TypeResource, Path: "c.png", SHA256: hashOf([]byte("c")), Size: 1,
+		Documents: []DocumentLink{{UUID: "0123456789abcdef0123456789abcdef", ActorID: "bb22"}}}}}); err != nil {
+		t.Fatal(err)
+	}
+	if owner := e.sync.ActorOwner("bb22"); owner != "bob" {
+		t.Errorf("owner = %q", owner)
+	}
+}
+
+// Moves take pending reservations along
+func TestMove(t *testing.T) {
+	e := newTestEnv(t)
+	e.register("bob", id1, "garten/bilder/a.png", []byte("a"))
+	e.register("bob", id2, "other/b.png", []byte("b"))
+	if got := e.m.ReservedBelow("garten"); len(got) != 1 || got[0] != "garten/bilder/a.png" {
+		t.Errorf("below = %v", got)
+	}
+	if !e.m.Blocks("garten") || !e.m.Blocks("garten/bilder/a.png") || e.m.Blocks("garten/bilder/b.png") || e.m.Blocks("gart") {
+		t.Error("Blocks")
+	}
+	e.m.Move("garten", "Garten")
+	if !e.m.IsReserved("Garten/bilder/a.png") || e.m.IsReserved("garten/bilder/a.png") || !e.m.IsReserved("other/b.png") {
+		t.Errorf("after the move: %v", e.m.ReservedBelow(""))
+	}
+	e.reopen()
+	if !e.m.IsReserved("Garten/bilder/a.png") {
+		t.Error("the move is not stored")
+	}
+}

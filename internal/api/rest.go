@@ -27,6 +27,7 @@ import (
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/modelrender"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/push"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/references"
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/reservations"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
 	"github.com/labstack/echo/v5"
 	"github.com/labstack/echo/v5/middleware"
@@ -41,6 +42,10 @@ const (
 	jsonIndent       = "  "
 
 	EndpointPathAlive = "/alive/"
+
+	// multipartHeadroom is what POST /resource/ may send beyond server.maxUploadBytes, for
+	// the multipart framing
+	multipartHeadroom = 1 << 20
 
 	// APIPrefix is the path every route is served under, see docs/sync-protocol.md. Route
 	// paths in this package are written without it.
@@ -98,6 +103,9 @@ type RestService struct {
 	models *modelrender.Renderer
 	// uploads are the open one-time upload URLs of agents
 	uploads uploadTickets
+	// reservations are the files clients registered before sending them, see
+	// docs/offline-resources.md
+	reservations *reservations.Manager
 }
 
 func NewRestService(
@@ -105,12 +113,29 @@ func NewRestService(
 	treeManager *wiki.TreeManager,
 	syncServer *collab.SyncServer,
 	authenticator *auth.Service,
-) *RestService {
+) (*RestService, error) {
 	trusted, err := ParseTrustedProxies(server.TrustedProxies)
 	if err != nil {
 		log.Printf("Ignoring server.trustedProxies: %v", err)
 	}
+	maxUpload := server.MaxUploadBytes
+	if maxUpload <= 0 {
+		maxUpload = defaultMaxUploadBytes
+	}
+	res, err := reservations.Open(syncServer.StateDir(), treeManager, syncServer, reservations.Config{
+		MaxUploadBytes:  maxUpload,
+		MaxPendingBytes: server.Reservations.MaxPendingBytes,
+		MaxPending:      server.Reservations.MaxPending,
+		PendingDays:     server.Reservations.PendingDays,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("unable to open the reservations: %w", err)
+	}
+	// creations through the tree manager and moves refuse the paths of files on their way
+	treeManager.SetReservedPaths(res.Blocks)
+	syncServer.SetReservations(res)
 	rs := &RestService{
+		reservations:   res,
 		server:         server,
 		treeManager:    treeManager,
 		sync:           syncServer,
@@ -137,7 +162,7 @@ func NewRestService(
 		// a client that never finishes its headers does not keep a connection forever
 		ReadHeaderTimeout: 30 * time.Second,
 	}
-	return rs
+	return rs, nil
 }
 
 // SetGitCommitter makes tree changes over REST commit to git. Call it before Start.
@@ -247,6 +272,7 @@ func (rs *RestService) createRestService() *echo.Echo {
 	rs.registerAdminRoutes(echoRest)
 	rs.registerKioskRoutes(echoRest)
 	rs.registerContentRoutes(echoRest)
+	rs.registerReservationRoutes(echoRest)
 	rs.registerOAuthRoutes(echoRest)
 	rs.knownRoutes = knownRoutesOf(echoRest)
 
@@ -428,9 +454,9 @@ func corsConfig(conf configuration.CorsConfiguration) middleware.CORSConfig {
 		AllowOrigins: []string{"*"},
 		AllowMethods: conf.AllowedMethods,
 		AllowHeaders: []string{
-			echo.HeaderAuthorization, echo.HeaderContentType, echo.HeaderAccept, "X-Requested-With",
+			echo.HeaderAuthorization, echo.HeaderContentType, echo.HeaderAccept, "X-Requested-With", "Content-Range",
 		},
-		ExposeHeaders: []string{echo.HeaderContentDisposition, "Retry-After", headerETag},
+		ExposeHeaders: []string{echo.HeaderContentDisposition, "Retry-After", headerETag, headerReservationReceived},
 		MaxAge:        3600,
 	}
 	if len(c.AllowMethods) == 0 {
@@ -462,6 +488,13 @@ func (rs *RestService) Shutdown(ctx context.Context) {
 	if err := rs.httpServer.Shutdown(ctx); err != nil {
 		log.Printf("Shutdown: %v", err)
 	}
+	rs.reservations.Close()
+}
+
+// Close releases what the service holds without a running HTTP server (tests)
+func (rs *RestService) Close() {
+	rs.models.Close()
+	rs.reservations.Close()
 }
 
 // returns an empty "ok" answer
@@ -671,8 +704,23 @@ func (rs *RestService) uploadNewResource(c *echo.Context) error {
 	parentID := c.Param(urlParamParentID)
 	name := c.Param(urlParamName)
 
+	// the multipart framing needs a little more than the file
+	limit := rs.maxUploadBytes()
+	req := c.Request()
+	req.Body = http.MaxBytesReader(c.Response(), req.Body, limit+multipartHeadroom)
+	tooLarge := func() error {
+		return apiError(c, http.StatusRequestEntityTooLarge, CodePayloadTooLarge, "the file is too large", map[string]any{"maxBytes": limit})
+	}
+
 	var content io.Reader
-	if fileHeader, ferr := c.FormFile("file"); ferr == nil {
+	fileHeader, ferr := c.FormFile("file")
+	if maxErr := (*http.MaxBytesError)(nil); errors.As(ferr, &maxErr) {
+		return tooLarge()
+	}
+	if ferr == nil && fileHeader.Size > limit {
+		return tooLarge()
+	}
+	if ferr == nil {
 		src, err := fileHeader.Open()
 		if err != nil {
 			return rs.ReturnError(c, err)

@@ -14,9 +14,13 @@ type (
 		// BackendURL is the public base URL of this API, used in connect links (default:
 		// derived from the request)
 		BackendURL string `yaml:"backendUrl"`
-		// MaxUploadBytes is the largest file of an upload URL (MCP tool request_upload), see
-		// docs/mcp.md (default 64 MiB)
+		// MaxUploadBytes is the largest file of an upload: an upload URL (MCP tool
+		// request_upload, docs/mcp.md), POST /resource/ and a file registered at
+		// /reservations/ (default 64 MiB)
 		MaxUploadBytes int64 `yaml:"maxUploadBytes"`
+		// Reservations limits the files that clients register before they send them, see
+		// docs/offline-resources.md
+		Reservations ReservationsConfiguration `yaml:"reservations"`
 		// TrustedProxies are the addresses (CIDRs or IPs) of reverse proxies whose
 		// X-Forwarded-For and X-Forwarded-Proto headers are trusted
 		TrustedProxies []string `yaml:"trustedProxies"`
@@ -29,6 +33,18 @@ type (
 		Push PushConfiguration `yaml:"push"`
 		// Models configures the rendering of 3D models, see docs/models.md
 		Models ModelsConfiguration `yaml:"models"`
+	}
+
+	ReservationsConfiguration struct {
+		// MaxPendingBytes is the sum of the declared sizes of the registered files that an
+		// account may have pending (default 1 GiB)
+		MaxPendingBytes int64 `yaml:"maxPendingBytes"`
+		// MaxPending is the number of registered files that an account may have pending
+		// (default 500)
+		MaxPending int `yaml:"maxPending"`
+		// PendingDays is how long a registration lasts without activity before it expires
+		// (default 30)
+		PendingDays int `yaml:"pendingDays"`
 	}
 
 	ModelsConfiguration struct {

@@ -166,6 +166,11 @@ current text of every document while it holds the locks (see [Moving](#5-moving-
   reference, written in the style of the old one. The backend fixes
   such references itself (see [Late fixes](#late-fixes)); the field shows those it has not
   fixed yet.
+- `pending` and `reservationState` (`broken` only, optional): a client registered a file
+  at the path and is still sending it (`reservationState` is `registered` or `receiving`,
+  see [offline-resources.md](offline-resources.md) section 9). Clients list such references
+  under "Uploading", not as broken. They never get `movedTo`: the link means the file on
+  its way, not an item that moved away from the path.
 
 ### Endpoints
 
@@ -326,7 +331,7 @@ problem:
 | the new path is not blacklisted and not an `extra_css` file | `400` `bad-request`, `details.reason: "blacklisted"` |
 | a section is not moved into itself or a section below it | `400` `bad-request`, `details.reason: "into-itself"` |
 | something changes | `400` `bad-request`, `details.reason: "no-change"` |
-| nothing exists at the new path | `409` `conflict`, `details.reason: "exists"`, `details.path` |
+| nothing exists at the new path, and no file is on its way there or below it ([offline-resources.md](offline-resources.md) section 9) | `409` `conflict`, `details.reason: "exists"`, `details.path` |
 
 All target sections come from the tree, so a target outside the docs folder cannot be
 named.
@@ -429,7 +434,10 @@ to disk (at most two seconds after an edit), it checks its broken references. A 
 reference whose path is the old path of a moved item (from the [redirects](#7-ids-after-a-move-redirects))
 and whose item still exists is rewritten to the current path, as a `:server` change like
 above. Such fixes are committed with the next edit commit of the document. A path that
-exists again (a new item was created there) is not broken and never rewritten.
+exists again (a new item was created there) is not broken and never rewritten. Neither is a
+path that a client registered a file for and is still sending
+([offline-resources.md](offline-resources.md) section 9): Anna's offline link to her new
+`beet.jpg`, at a path that Bob's moved file freed, means Anna's file.
 
 Only documents that have changed through the sync protocol are checked, because only those
 are written by the backend. A file changed on disk by something else (a `git pull`, an
@@ -462,7 +470,11 @@ ever removed):
 ]
 ```
 
-One entry per moved item (for a section: the section and every item inside it). `uuid`
+One entry per moved item (for a section: the section and every item inside it, and every
+file that a client registered inside it and is still sending, see
+[offline-resources.md](offline-resources.md) section 9; such an entry resolves once the
+file is done). The registrations move with the section: new path, new id, and a
+`reservations-changed` event. `uuid`
 and `epoch` identify the Automerge lineage of a document that has saved state (see
 [Storage](sync-protocol.md#9-storage)); documents without state have neither (no client
 can hold an Automerge copy of them).

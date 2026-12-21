@@ -245,8 +245,8 @@ func (s *SyncServer) onlineSnapshot() *OnlineMessage {
 // eventsWorker sends tree changes and the online list to the events connections
 func (s *SyncServer) eventsWorker() {
 	defer close(s.eventsDone)
-	var timer, feedTimer <-chan time.Time
-	var lastFeedChanged time.Time
+	var timer, feedTimer, reservationsTimer <-chan time.Time
+	var lastFeedChanged, lastReservationsChanged time.Time
 	accessRequestCheck := time.NewTicker(accessRequestCheckInterval)
 	defer accessRequestCheck.Stop()
 	for {
@@ -280,6 +280,14 @@ func (s *SyncServer) eventsWorker() {
 			feedTimer = nil
 			lastFeedChanged = time.Now()
 			s.broadcastEvent(&MessageBase{Type: MsgFeedChanged})
+		case <-s.reservationChanges:
+			if reservationsTimer == nil {
+				reservationsTimer = time.After(time.Until(lastReservationsChanged.Add(reservationsChangedInterval)))
+			}
+		case <-reservationsTimer:
+			reservationsTimer = nil
+			lastReservationsChanged = time.Now()
+			s.broadcastEvent(&MessageBase{Type: MsgReservationsChanged})
 		}
 	}
 }

@@ -73,6 +73,10 @@ type SyncServer struct {
 	// eventLog receives the sync events, nil if they are not logged. See SetEventLog.
 	eventLog *log.Logger
 
+	// reservations are the paths of files on their way to the server, nil without them. See
+	// SetReservations.
+	reservations Reservations
+
 	mu sync.Mutex
 	// loaded documents by path relative to the docs folder
 	sessions map[string]*docSession
@@ -95,7 +99,9 @@ type SyncServer struct {
 	onlineChanges chan struct{}
 	// feedChanges wakes the events worker when the feed changed
 	feedChanges chan struct{}
-	eventsDone  chan struct{}
+	// reservationChanges wakes the events worker when the reservations changed
+	reservationChanges chan struct{}
+	eventsDone         chan struct{}
 
 	// authorshipMu guards the running authorship jobs by document uuid. It is taken while
 	// holding a session lock, never the other way round.
@@ -160,6 +166,7 @@ func NewSyncServer(treeManager *wiki.TreeManager, authenticator *auth.Service, s
 		lastPending:           -1,
 		onlineChanges:         make(chan struct{}, 1),
 		feedChanges:           make(chan struct{}, 1),
+		reservationChanges:    make(chan struct{}, 1),
 		eventsDone:            make(chan struct{}),
 	}
 	treeManager.AddTreeChangeListener(func(_, _ *wiki.Section) {

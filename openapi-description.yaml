@@ -54,6 +54,8 @@ tags:
     description: "Markdown files"
   - name: Resources
     description: "Other files (images, attachments)"
+  - name: Reservations
+    description: "Files clients register before they send them, so people can add files offline, see docs/offline-resources.md"
   - name: History
     description: "Revision history of documents from git (requires git.enabled)"
   - name: References
@@ -3476,6 +3478,197 @@ paths:
           $ref: "#/components/responses/NotFound"
         "409":
           $ref: "#/components/responses/Conflict"
+        "413":
+          description: "The file is larger than `server.maxUploadBytes` (code `payload-too-large`, `details.maxBytes`)"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+
+  /reservations/:
+    get:
+      summary: "File registrations that are pending or finished in the last 24 hours"
+      description: |
+        Every registration of a file that is not finished (`registered`, `receiving`, `rejected`)
+        and those that finished in the last 24 hours (`done`, `expired`, `cancelled`). Clients
+        show a placeholder ("Waiting for upload from Anna") for links to pending paths. Any role
+        may read the list. The events websocket sends `reservations-changed` when it changes.
+      operationId: getReservations
+      tags: [ Reservations ]
+      responses:
+        "200":
+          description: "The registrations, oldest first"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReservationList"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+    post:
+      summary: "Register files before sending their bytes"
+      description: |
+        Up to 100 items. The server decides each final path under the tree lock (the folder
+        mapped through the redirect table, missing folders created, a taken name replaced by
+        `-2`, `-3`, ...) and reserves it: nothing else can be created there until the file is
+        done, cancelled or expired. The same file (same sha256) at the requested path is `done`
+        at once. Registering again with the same `reservationId` answers the current state and
+        never reserves a second path; `sha256` and `size` may change while nothing was received.
+        Only files (`type: resource`, `mode: create`) can be registered yet; pages, folders and
+        replacing a file answer `400`. Needs the role editor or admin (app tokens: `write`).
+      operationId: postReservations
+      tags: [ Reservations ]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: "#/components/schemas/ReservationRequest"
+      responses:
+        "200":
+          description: "One result per item, in the order of the items"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/ReservationResults"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "409":
+          description: |
+            An item does not fit its existing registration, nothing was changed: `details.reason`
+            is `foreign-reservation` (the reservationId belongs to another account) or `changed`
+            (other bytes after the server received some, `details.received`)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          $ref: "#/components/responses/PayloadTooLarge"
+
+  /reservations/{reservationId}/:
+    parameters:
+      - $ref: "#/components/parameters/reservationId"
+    head:
+      summary: "How many bytes of a registered file the server has"
+      operationId: headReservation
+      tags: [ Reservations ]
+      responses:
+        "200":
+          description: "The header `Reservation-Received` has the number of bytes"
+          headers:
+            Reservation-Received:
+              schema:
+                type: integer
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          description: "Unknown reservation"
+    delete:
+      summary: "Give up a registered file"
+      description: |
+        The uploader (or an admin) drops the registration and the received bytes. Links to the
+        path stay in the pages. Also `204` when the registration is unknown or finished.
+      operationId: deleteReservation
+      tags: [ Reservations ]
+      responses:
+        "204":
+          description: "Cancelled, or nothing to cancel"
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+
+  /reservations/{reservationId}/content/:
+    parameters:
+      - $ref: "#/components/parameters/reservationId"
+    put:
+      summary: "Send the bytes of a registered file"
+      description: |
+        The whole file, or a chunk with `Content-Range: bytes <first>-<last>/<size>`. At most
+        8 MiB per request. The size in `Content-Range` must be the registered size and a chunk
+        must start where the server is (`Reservation-Received`, also from
+        `HEAD /reservations/{reservationId}/`); a request without `Content-Range` starts the
+        file again from the first byte. The bytes of a request that breaks off are kept. Every
+        answer has the header `Reservation-Received`. Only the account that registered the file
+        may send it.
+      operationId: putReservationContent
+      tags: [ Reservations ]
+      parameters:
+        - name: Content-Range
+          in: header
+          required: false
+          schema:
+            type: string
+            example: "bytes 0-4194303/9437184"
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema:
+              type: string
+              format: binary
+      responses:
+        "200":
+          description: "The file was done before"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Resource"
+        "201":
+          description: "The last chunk: the file was checked, written, committed and is in the tree"
+          headers:
+            Reservation-Received:
+              schema:
+                type: integer
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Resource"
+        "204":
+          description: "The chunk was stored"
+          headers:
+            Reservation-Received:
+              schema:
+                type: integer
+        "400":
+          $ref: "#/components/responses/BadRequest"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+        "403":
+          $ref: "#/components/responses/Forbidden"
+        "404":
+          $ref: "#/components/responses/NotFound"
+        "409":
+          description: |
+            `details.reason`: `offset` (the chunk does not start at `details.received`), `size`
+            (another total in `Content-Range`), `state` (the registration was rejected, expired or
+            cancelled: register again), `changed` (the registration changed meanwhile),
+            `parent-is-file` (a folder of the path became a file: the registration is rejected)
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "413":
+          description: "The request body is larger than 8 MiB (code `payload-too-large`)"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
+        "422":
+          description: |
+            The file does not have the registered sha256 (code and `details.reason`
+            `hash-mismatch`). The received bytes were dropped; send the file again from the start.
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
   /document/{documentId}/references/:
     parameters:
@@ -4301,6 +4494,14 @@ components:
       description: "Username and app token; account passwords are not accepted"
 
   parameters:
+    reservationId:
+      name: reservationId
+      in: path
+      required: true
+      description: "The id the client made for the item: a UUID in canonical lowercase form (8-4-4-4-12 hex digits)"
+      schema:
+        type: string
+        pattern: "^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$"
     sectionId:
       name: sectionId
       in: path
@@ -4494,6 +4695,170 @@ components:
             $ref: "#/components/schemas/Error"
 
   schemas:
+    ReservationDocument:
+      type: object
+      required: [ actorId ]
+      description: "A page the client inserted a link to the file into: by the uuid of its Automerge state, or by id and epoch"
+      properties:
+        uuid:
+          type: string
+        id:
+          type: string
+        epoch:
+          type: string
+        actorId:
+          type: string
+          description: "The client's actor in the page. It is bound to the registering account; an actor of another account rejects the item (`foreign-actor`)"
+        path:
+          type: string
+          description: "The path of the page as the client knows it"
+        destination:
+          type: string
+          description: "The link destination the client wrote"
+    ReservationItem:
+      type: object
+      required: [ reservationId, type, path, sha256, size ]
+      properties:
+        reservationId:
+          type: string
+          description: "UUID in canonical lowercase form, made by the client; the idempotency key"
+        type:
+          type: string
+          enum: [ resource, document, section ]
+          description: "Only `resource` yet"
+        path:
+          type: string
+          description: "The intended path relative to the docs folder"
+          example: "garten/bilder/beet-3fa2.jpg"
+        sha256:
+          type: string
+          description: "Of the bytes as they will be sent, lowercase hex"
+        size:
+          type: integer
+          format: int64
+          minimum: 1
+        mimeType:
+          type: string
+        mode:
+          type: string
+          enum: [ create, replace ]
+          description: "Only `create` yet"
+        documents:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/ReservationDocument"
+    ReservationRequest:
+      type: object
+      required: [ items ]
+      properties:
+        device:
+          type: string
+          description: "Plain text shown to others, cut to 64 characters"
+          example: "Pixel 8"
+        items:
+          type: array
+          maxItems: 100
+          items:
+            $ref: "#/components/schemas/ReservationItem"
+    ReservationResult:
+      type: object
+      required: [ reservationId, state, renamed ]
+      properties:
+        reservationId:
+          type: string
+        state:
+          type: string
+          enum: [ registered, done, rejected ]
+        path:
+          type: string
+          description: "The final path, until a move changes it"
+        id:
+          type: string
+          description: "The id of the final path. `GET /resource/{id}/...` answers 404 until the file is done"
+        renamed:
+          type: boolean
+          description: "The final path differs from the requested one (a taken name, a moved folder)"
+        received:
+          type: integer
+          format: int64
+          description: "Only for `registered`: the bytes the server has, to resume"
+        resource:
+          $ref: "#/components/schemas/Resource"
+        reason:
+          type: string
+          enum: [ too-large, quota, invalid-name, blocked, page-deleted, parent-is-file, foreign-actor ]
+          description: "Only for `rejected`"
+        message:
+          type: string
+    ReservationResults:
+      type: object
+      required: [ results ]
+      properties:
+        results:
+          type: array
+          items:
+            $ref: "#/components/schemas/ReservationResult"
+    Reservation:
+      type: object
+      required: [ reservationId, type, path, id, state, size, received, mimeType, uploader, device, createdAt, updatedAt ]
+      properties:
+        reservationId:
+          type: string
+        type:
+          type: string
+          enum: [ resource ]
+        path:
+          type: string
+        id:
+          type: string
+        state:
+          type: string
+          enum: [ registered, receiving, done, rejected, expired, cancelled ]
+        size:
+          type: integer
+          format: int64
+        received:
+          type: integer
+          format: int64
+        mimeType:
+          type: string
+        uploader:
+          type: object
+          required: [ accountId, displayName, color ]
+          properties:
+            accountId:
+              type: string
+            displayName:
+              type: string
+            color:
+              type: string
+        device:
+          type: string
+          description: "Plain text; show it escaped"
+        createdAt:
+          type: string
+          format: date-time
+        updatedAt:
+          type: string
+          format: date-time
+        expiresAt:
+          type: string
+          format: date-time
+          description: "When a pending or rejected registration expires without activity"
+        reason:
+          type: string
+          description: "Only for `rejected`"
+        message:
+          type: string
+    ReservationList:
+      type: object
+      required: [ reservations ]
+      properties:
+        reservations:
+          type: array
+          items:
+            $ref: "#/components/schemas/Reservation"
     Section:
       type: object
       required: [ type, id, name, subsections, documents, resources ]
@@ -4834,6 +5199,13 @@ components:
           type: string
           description: "Only with `movedTo`: the destination that points to the moved item, in the style of the old one"
           example: "../Handbuch/setup.md#install"
+        pending:
+          type: boolean
+          description: "Only for broken references: a registered file is on its way to the path (see docs/offline-resources.md); such references get no `movedTo`"
+        reservationState:
+          type: string
+          enum: [ registered, receiving ]
+          description: "Only with `pending`: the state of the registration"
 
     DocumentReferences:
       type: object

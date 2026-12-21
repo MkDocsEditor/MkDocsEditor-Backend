@@ -1,6 +1,7 @@
 # Offline files and pages (design draft)
 
-Status: draft for review, nothing implemented. Written by the backend session together with the
+Status: agreed design. Implemented: B1 (file reservations in the backend, section 23); the
+exact API is in `openapi-description.yaml`. Written by the backend session together with the
 Android and web sessions. Companion design: [pdf.md](pdf.md).
 
 MkDocsEditor must be usable offline: that is why documents are Automerge documents. Text already
