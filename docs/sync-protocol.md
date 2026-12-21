@@ -359,7 +359,7 @@ clients returns `409 Conflict` unless the request has `?force=true`. The same ap
 a section that contains such a document.
 
 **`error`**: `{"type":"error","code":"…","message":"…"}`. Codes: `bad-request`,
-`unauthorized`, `foreign-actor`, `read-only`, `internal`. A fatal error is followed by a
+`unauthorized`, `foreign-actor`, `read-only`, `too-large` and `rate-limited` (see "Limits" below), `internal`. A fatal error is followed by a
 close frame.
 
 ### Sync
@@ -375,6 +375,42 @@ each side**. Sync states are never persisted.
   how edits reach the other users) and schedules the disk write.
 - Clients should batch keystrokes, for example by generating at most one sync message
   every 50 to 100 ms while the user types.
+
+**Limits.** The server checks every incoming sync message before Automerge decodes and
+applies it: a change of a few kilobytes can hold millions of operations (insert a million
+characters and delete them again), and applying it takes as long as loading a document of that
+many. Per message, summed over its changes: at most 1 000 000 operations, 100 000 changes, 64
+actors (the authors of the changes and the other actors they name) and 16 MiB of deflated
+columns; at most one `have`, whose bloom filter has at most 10 bits per entry and 10 probes and
+exactly the bits its entries need (Automerge writes 10 and 7).
+
+Changes whose dependencies the server does not have yet wait in the document until they arrive
+(normally only for a moment). They count for the connection that sent them: one connection may
+have at most 1 000 waiting changes (100 000 operations, 4 MiB, summed over the messages that
+brought them); a message that goes above that is applied, then the connection is closed with
+`too-large` and `1009`, and only that one. When the waiting changes of all connections of a
+document reach 10 000 (1 000 000 operations, 16 MiB), the server drops them and starts the sync
+of every editor again; the clients send the changes they still have. A document that is loaded
+drops the changes that were saved while waiting, too.
+
+Per user, messages above 10 000 operations share a rate of 200 000 operations per second after
+a burst of 4 000 000. A message that would wait more than 10 seconds for its share is not
+applied: the server sends `error` with code `rate-limited` and closes with `1013`. That limit is
+temporary: the client reconnects with backoff (at least 10 seconds) and sends the message again.
+
+A message above a per-message limit is not applied: the server sends `error` with code `too-large` and
+closes with `1009` (a malformed bloom filter is `bad-request`, `4400`). Its changes stay in the
+client's copy. The client must not reconnect in a loop: it would send them again. It tells the
+user that the page has changes the server does not take, and keeps them locally (the text can
+be copied out). Normal editing stays far below the limits; a client hits them with one paste
+or offline edit of more than about a million characters (inserted plus deleted, each character
+is an operation), or with an offline history of more than 100 000 changes or from more than 64
+actors in one message. Those changes stay refused
+with `1009`; a client can still save the text by applying it as a text diff to the server's
+`documentState`, as after a new epoch ("Epochs and offline edits"): the diff holds only what
+changed in the end, not every character typed and deleted. A message above 10 000 operations also waits for one of two
+server-wide slots before it is decoded and applied, so a few large messages at once cannot use
+all the memory.
 
 ### Readers
 
@@ -399,6 +435,8 @@ reconnect after 15 seconds without a message from the server.
 | 1001 | server shutting down | reconnect with backoff |
 | 4001 | not authenticated (missing or invalid credentials or ticket, `hello` timeout) | log in again, get a new ticket |
 | 4003 | forbidden (actor id of another user, foreign changes) | generate a new actor id only if the server refused the binding; report the bug |
+| 1009 | sync message too large (`too-large`, see "Sync") | do not reconnect automatically: keep the local changes, tell the user |
+| 1013 | too many large sync messages, try again later (`rate-limited`, see "Sync") | reconnect with backoff, at least 10 seconds |
 | 4004 | document not found or deleted | close the editor |
 | 4008 | heartbeat timeout | reconnect |
 | 4009 | document renamed | reconnect to `newDocumentId` |
@@ -861,6 +899,14 @@ stages files after such a write, so it never contains less than the merged docum
 The Automerge history only grows, and the server never truncates it. Wiki pages are
 small: a page with years of edits is a few hundred kilobytes. Automerge stores the full
 history compactly, and `save()` compresses it.
+
+Heavy Automerge work is bounded in how much of it runs at the same time: documents load under
+the lock of the sync server, one at a time (opening a page, the server's own edits of a page
+nobody has open, moves, the recovery of a page created offline); page states that clients
+create offline and sync messages above 10 000 operations take one of two slots that are shared
+between them, without holding the lock of the sync server; authorship replays have two slots of
+their own. Session loads do not take a slot: waiting for one while holding the lock would stop
+all editing behind work that holds no lock.
 
 If compaction is ever needed, it must not lose offline edits. The server would keep
 every old-epoch document, so it can load changes made against it. When such a change

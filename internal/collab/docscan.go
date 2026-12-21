@@ -72,7 +72,7 @@ func scanDocument(data []byte, lim docLimits) (*docCounts, error) {
 	s := &docScan{lim: lim}
 	for chunks := 0; len(data) > 0; chunks++ {
 		if chunks == maxScanChunks {
-			return &s.counts, fmt.Errorf("more than %d chunks", maxScanChunks)
+			return &s.counts, fmt.Errorf("more than %d chunks: %w", maxScanChunks, errScanLimit)
 		}
 		rest, err := s.chunk(data)
 		if err != nil {
@@ -89,6 +89,8 @@ type docScan struct {
 	// inflater is reused for every deflated column
 	inflater io.ReadCloser
 	deflated int
+	// authors are the actors of the change chunks, at most lim.actors
+	authors map[string]struct{}
 }
 
 // chunk scans the chunk at the start of data and returns the bytes after it
@@ -139,14 +141,14 @@ func (s *docScan) document(b []byte) error {
 		return err
 	}
 	if s.counts.changes += changes; s.counts.changes > s.lim.changes {
-		return fmt.Errorf("more than %d changes", s.lim.changes)
+		return fmt.Errorf("more than %d changes: %w", s.lim.changes, errScanLimit)
 	}
 	ops, err := s.columnRows(r, opColumns)
 	if err != nil {
 		return err
 	}
 	if s.counts.ops += ops; s.counts.ops > s.lim.ops {
-		return fmt.Errorf("more than %d operations", s.lim.ops)
+		return fmt.Errorf("more than %d operations: %w", s.lim.ops, errScanLimit)
 	}
 	return nil
 }
@@ -154,8 +156,19 @@ func (s *docScan) document(b []byte) error {
 // change scans the contents of a change chunk
 func (s *docScan) change(b []byte) error {
 	r := &reader{b: b}
-	r.skipHashes()      // dependencies
-	r.bytes(r.length()) // actor
+	r.skipHashes() // dependencies
+	author := r.bytes(r.length())
+	if r.err == nil {
+		if s.authors == nil {
+			s.authors = map[string]struct{}{}
+		}
+		if _, ok := s.authors[string(author)]; !ok {
+			if int64(len(s.authors)) == s.lim.actors {
+				return fmt.Errorf("changes of more than %d actors: %w", s.lim.actors, errScanLimit)
+			}
+			s.authors[string(author)] = struct{}{}
+		}
+	}
 	r.uleb()            // seq
 	r.uleb()            // start op
 	r.sleb()            // time
@@ -168,14 +181,14 @@ func (s *docScan) change(b []byte) error {
 		return r.err
 	}
 	if s.counts.changes++; s.counts.changes > s.lim.changes {
-		return fmt.Errorf("more than %d changes", s.lim.changes)
+		return fmt.Errorf("more than %d changes: %w", s.lim.changes, errScanLimit)
 	}
 	ops, err := s.columnRows(r, opColumns)
 	if err != nil {
 		return err
 	}
 	if s.counts.ops += ops; s.counts.ops > s.lim.ops {
-		return fmt.Errorf("more than %d operations", s.lim.ops)
+		return fmt.Errorf("more than %d operations: %w", s.lim.ops, errScanLimit)
 	}
 	return nil
 }
@@ -187,7 +200,7 @@ func (s *docScan) actors(r *reader) error {
 		return r.err
 	}
 	if int64(n) > s.lim.actors {
-		return fmt.Errorf("more than %d actors", s.lim.actors)
+		return fmt.Errorf("more than %d actors: %w", s.lim.actors, errScanLimit)
 	}
 	for range n {
 		r.bytes(r.length())
@@ -228,7 +241,7 @@ func (s *docScan) columnRows(r *reader, columns []column) (int64, error) {
 // inflate inflates deflated bytes within what is left of lim.inflated
 func (s *docScan) inflate(data []byte) ([]byte, error) {
 	if s.deflated++; s.deflated > maxScanDeflatedColumns {
-		return nil, fmt.Errorf("more than %d deflated parts", maxScanDeflatedColumns)
+		return nil, fmt.Errorf("more than %d deflated parts: %w", maxScanDeflatedColumns, errScanLimit)
 	}
 	if s.inflater == nil {
 		s.inflater = flate.NewReader(bytes.NewReader(data))
@@ -241,7 +254,7 @@ func (s *docScan) inflate(data []byte) ([]byte, error) {
 		return nil, fmt.Errorf("a deflated column cannot be read: %w", err)
 	}
 	if s.counts.inflated += int64(len(out)); s.counts.inflated > s.lim.inflated {
-		return nil, fmt.Errorf("more than %d bytes inflated", s.lim.inflated)
+		return nil, fmt.Errorf("more than %d bytes inflated: %w", s.lim.inflated, errScanLimit)
 	}
 	return out, nil
 }
@@ -449,7 +462,7 @@ func (r *reader) columns() []column {
 		return nil
 	}
 	if n > maxScanColumns {
-		r.err = fmt.Errorf("more than %d columns", maxScanColumns)
+		r.err = fmt.Errorf("more than %d columns: %w", maxScanColumns, errScanLimit)
 		return nil
 	}
 	out := make([]column, 0, n)

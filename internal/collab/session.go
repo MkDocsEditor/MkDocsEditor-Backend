@@ -69,6 +69,10 @@ type docSession struct {
 
 	// authorship replay state, advanced on request
 	authorship *authorshipState
+
+	// waiting counts the changes that wait for missing dependencies, of all connections.
+	// Guarded by mu.
+	waiting depQueue
 	// authorshipPending counts the changes since the last authorship job started
 	authorshipPending int
 
@@ -98,6 +102,9 @@ func (s *SyncServer) newDocument(text string) (*automerge.Doc, error) {
 }
 
 // loadSession loads a document into memory and records how that went. The caller holds s.mu.
+// Loads of sessions do not take a slot of loadSlots: s.mu runs them one at a time already, and
+// waiting for a slot while holding s.mu would stop the whole sync server behind client documents
+// and sync messages that are worked on without any lock.
 func (s *SyncServer) loadSession(relPath string, absPath string, docID string) (*docSession, error) {
 	start := time.Now()
 	session, err := s.openSession(relPath, absPath, docID)
@@ -140,6 +147,10 @@ func (s *SyncServer) openSession(relPath string, absPath string, docID string) (
 	meta, saved, err := s.store.Load(relPath)
 	if err == nil && meta != nil {
 		session.doc, err = automerge.Load(saved)
+		if err == nil {
+			// changes saved while they waited for their dependencies: the clients send them again
+			session.doc = dropWaiting(relPath, session.doc)
+		}
 		if err == nil {
 			session.meta = meta
 			session.diskBaseHeads, err = parseHeads(meta.DiskBaseHeads)

@@ -49,7 +49,7 @@ are exposed too.
 | `sync_bytes_total` | `direction` | Bytes of sync messages, before base64 |
 | `sync_changes_total` | `user` | Automerge changes in messages that changed a document |
 | `sync_apply_duration_seconds` | | Time to apply a sync message of a client |
-| `sync_rejected_total` | `reason` | Messages not applied: `invalid-message`, `apply-failed`, `foreign-actor`, `read-only` |
+| `sync_rejected_total` | `reason` | Messages not applied: `invalid-message`, `apply-failed`, `foreign-actor`, `read-only`, `too-large`, `rate-limited` |
 | `presence_messages_total` | | Cursor and selection messages from clients |
 | `external_changes_total` | `result` | File changes on disk merged into a document |
 | `document_loads_total` | `result` | Documents loaded into memory |
