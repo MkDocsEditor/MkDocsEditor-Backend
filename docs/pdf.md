@@ -186,9 +186,11 @@ prepareForPrint(root: HTMLElement, options: {
 - **Image size:** printing full-size photos costs the same as in the server measurement of
   section 9 (1.6 GB peak and a 73 MB PDF for ten 12 MP photos in the same engine). So
   `resolveImage` prefers `GET /resource/{id}/thumbnail/?size=1024` (the largest thumbnail size;
-  about 150 dpi across the A4 text width) for images larger than 1 MB, and the original
-  otherwise. Offline it takes what the client has (the original, or the prefetched 1024
-  thumbnail).
+  about 150 dpi across the A4 text width) for photos larger than 1 MB: resources with
+  `thumbnail: true` that are not PNG. PNG, GIF and SVG print as originals, because they are
+  mostly line art (floor plans, screenshots) that becomes illegible at 1024 px, and resources
+  without a thumbnail have no smaller version. Offline it takes what the client has (the
+  original, or the prefetched 1024 thumbnail).
 - Web: `resolveImage` goes tree → `resourceObjectUrl`: the original if the in-memory cache
   already has it (no extra download, better quality), else the size rule; or the staged Blob of
   an own upload. `modelStill` uses `thumbnail/`. (A still from an open `ModelPreview`
@@ -312,8 +314,8 @@ Phase 2. One print job with all pages of a section, in the tree order the client
   section get the published URL (with `wikiUrl`) or stay text.
 - Subsections are included recursively. A confirmation shows the number of pages and images
   first. Above 100 pages, or about 300 images, it warns and offers only the first level. On
-  Android phones the limits are lower (50 pages, 150 images), and images always print as
-  1024 thumbnails, because the whole job lives in one WebView.
+  Android phones the limits are lower (50 pages, 150 images), and photos (the rule above, at any
+  size) always print as 1024 thumbnails, because the whole job lives in one WebView.
 
 Both clients already have every page text locally: Android in `DocumentContentEntity`, web in
 the pages store of `mkdocseditor-wiki`. When online, the web client refetches pages whose tree
