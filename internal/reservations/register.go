@@ -603,13 +603,16 @@ func (m *Manager) mkdirAll(rel string) error {
 // so this only guards against a mistake in that validation.
 func within(root string, rel string) (string, error) {
 	root = filepath.Clean(root)
-	joined := filepath.Join(root, rel)
-	inside, err := filepath.Rel(root, joined)
-	if err != nil || filepath.IsAbs(inside) || inside == ".." ||
-		strings.HasPrefix(inside, ".."+string(filepath.Separator)) {
+	// Join cleans the result: no .. is left in it
+	p := filepath.Join(root, rel)
+	if !strings.HasPrefix(p, root) {
 		return "", fmt.Errorf("the path %s is outside of %s", rel, root)
 	}
-	return filepath.Join(root, inside), nil
+	// a sibling with the same beginning (docs-other next to docs) is outside too
+	if p != root && !strings.HasPrefix(p, strings.TrimSuffix(root, string(filepath.Separator))+string(filepath.Separator)) {
+		return "", fmt.Errorf("the path %s is outside of %s", rel, root)
+	}
+	return p, nil
 }
 
 // fileHash returns the sha256 of a file in hex, "" if it cannot be read
