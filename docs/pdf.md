@@ -186,8 +186,11 @@ prepareForPrint(root: HTMLElement, options: {
 - It resolves once all images have loaded or failed **and** `document.fonts.ready` has
   resolved, with the alt texts (or file names) of the images that failed (`null` from
   `resolveImage`, or a load error).
-A failed image keeps the existing `.preview-image-missing` state, which `print.css` styles as a
-box with the alt text and "Image not available offline".
+CSS cannot put text on a failed `<img>` (a replaced element shows no `::before`/`::after`).
+So for each failed image, `prepareForPrint` puts a `<span class="print-image-missing">` with the
+alt text (or file name) and "Image not available offline" in its place, and `print.css` styles
+that span as a box, the same approach as the model holder in `MarkdownPreview.vue`. On screen,
+`.preview-image-missing` stays as it is.
 
 ## 5. Android
 
@@ -229,7 +232,7 @@ Written with the Android session.
    file from the save location.
 
 An image that could not load (offline and never downloaded) prints as the
-`.preview-image-missing` box of section 4, not as a broken-image icon. When `missingImages` is
+`.print-image-missing` box of section 4, not as a broken-image icon. When `missingImages` is
 not empty, the app first shows a snackbar "3 images are not available offline. Print anyway?".
 
 **Considered and rejected**
@@ -299,7 +302,7 @@ Both clients already have every page text locally: Android in `DocumentContentEn
 the pages store of `mkdocseditor-wiki`. When online, the web client refetches pages whose tree
 modtime differs. A page with unsynced local edits prints its local text (the Automerge copy),
 not the server text, on both clients. Images load through the usual loaders. Offline, images
-that were never downloaded show the `.preview-image-missing` box of section 4. Desktop memory is
+that were never downloaded show the `.print-image-missing` box of section 4. Desktop memory is
 fine for these limits.
 
 ## 8. Backend

@@ -593,9 +593,12 @@ later.
 - **Store:** a database of its own, `mkdocseditor-uploads`, **not** `mkdocseditor-wiki`:
   sign-out (`stores/signOut.ts`) clears the wiki copy, which is only a copy of server data,
   while staged files are user data. Two stores: `blobs`, keyed by sha256 (content-addressed),
-  and `queue`, keyed by `uploadId`, with the fields of section 4 and an owner account like
-  `sync/localCopies.ts`. Sign-out keeps both and warns (section 4); the runner only sends
-  records of the signed-in account. `sync/idb.ts` gets support for two stores per database
+  and `queue`, keyed by `uploadId`, with the fields of section 4 and an owner
+  `{ server: the API base URL, account: accountKey() }`. `accountKey()` (`sync/account.ts`) is
+  only the user id (or the username as a fallback), and one origin can point to different
+  servers through `config.json` (`backendUrl`), so the owner names both. Sign-out keeps both
+  stores and warns (section 4); the runner registers and sends only records whose owner
+  matches the current server and account. `sync/idb.ts` gets support for two stores per database
   (today one store, version 1); a new database avoids a migration of the existing ones.
 - **Storage:** `navigator.storage.persist()` is called when the first file is staged, so the
   browser does not evict the data under pressure. If IndexedDB refuses the Blob (quota),
