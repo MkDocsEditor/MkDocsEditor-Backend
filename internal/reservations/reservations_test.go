@@ -208,7 +208,7 @@ func TestExpiryAndRetention(t *testing.T) {
 	if e.m.IsReserved("a.png") || e.m.Blocks("a.png") {
 		t.Error("an expired reservation still holds its path")
 	}
-	if _, err := os.Stat(e.m.partFile(id1)); !os.IsNotExist(err) {
+	if _, err := os.Stat(partPath(t, e.m, id1)); !os.IsNotExist(err) {
 		t.Errorf("the partial file is still there: %v", err)
 	}
 	states := map[string]string{}
@@ -253,10 +253,10 @@ func TestStartupCleanup(t *testing.T) {
 		t.Fatal(err)
 	}
 	// id2 lost its partial file, id3 has more bytes than the table knows
-	if err := os.Remove(e.m.partFile(id2)); err != nil {
+	if err := os.Remove(partPath(t, e.m, id2)); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(e.m.partFile(id3), []byte("0123456"), 0o600); err != nil {
+	if err := os.WriteFile(partPath(t, e.m, id3), []byte("0123456"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	e.reopen()
@@ -271,7 +271,7 @@ func TestStartupCleanup(t *testing.T) {
 	if r := e.m.get(id2); r.State != StateRegistered {
 		t.Errorf("state without a partial file = %s", r.State)
 	}
-	if info, err := os.Stat(e.m.partFile(id3)); err != nil || info.Size() != 5 {
+	if info, err := os.Stat(partPath(t, e.m, id3)); err != nil || info.Size() != 5 {
 		t.Errorf("partial file of id3: %v %v", info, err)
 	}
 	// the upload resumes where the table says
@@ -401,6 +401,35 @@ func TestNextNameOf(t *testing.T) {
 		name, first := nextNameOf(c.requested, c.registered)
 		if name != c.name || first != c.first {
 			t.Errorf("nextNameOf(%q, %q) = %q, %d; want %q, %d", c.requested, c.registered, name, first, c.name, c.first)
+		}
+	}
+}
+
+// partPath is the partial file of a reservation
+func partPath(t *testing.T, m *Manager, id string) string {
+	t.Helper()
+	p, err := m.partFile(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestWithin(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "docs")
+	for _, rel := range []string{"a.png", "Garten/beet.png", ".", "", "a/../b.png", "x..y.png"} {
+		p, err := within(root, filepath.FromSlash(rel))
+		if err != nil {
+			t.Errorf("%q: %v", rel, err)
+			continue
+		}
+		if want := filepath.Join(root, filepath.FromSlash(rel)); p != want {
+			t.Errorf("%q: %s, want %s", rel, p, want)
+		}
+	}
+	for _, rel := range []string{"..", "../x.png", "a/../../x.png", "../docs-other/x.png"} {
+		if p, err := within(root, filepath.FromSlash(rel)); err == nil {
+			t.Errorf("%q: %s, want an error", rel, p)
 		}
 	}
 }

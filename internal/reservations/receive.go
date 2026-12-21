@@ -129,7 +129,11 @@ func (m *Manager) Receive(accountID string, id string, rng *Range, body io.Reade
 // writeChunk writes up to want bytes of body at offset first of the partial file. Bytes after
 // first that the file had are dropped. tooLong is true when the body has more than want bytes.
 func (m *Manager) writeChunk(id string, first int64, want int64, body io.Reader) (n int64, tooLong bool, err error) {
-	f, err := os.OpenFile(m.partFile(id), os.O_WRONLY|os.O_CREATE, 0o600)
+	part, err := m.partFile(id)
+	if err != nil {
+		return 0, false, err
+	}
+	f, err := os.OpenFile(part, os.O_WRONLY|os.O_CREATE, 0o600)
 	if err != nil {
 		return 0, false, err
 	}
@@ -180,7 +184,11 @@ func (m *Manager) setReceived(r *Reservation, received int64) (*Reservation, err
 // complete checks the sha256 of a received file and writes it into the wiki, under the tree
 // lock: at its path, or at the next free name when something appeared there outside the server
 func (m *Manager) complete(r *Reservation) (*Upload, error) {
-	if fileHash(m.partFile(r.ReservationID)) != r.SHA256 {
+	part, err := m.partFile(r.ReservationID)
+	if err != nil {
+		return nil, err
+	}
+	if fileHash(part) != r.SHA256 {
 		m.removePart(r.ReservationID)
 		if _, err := m.setReceived(r, 0); err != nil {
 			return nil, err
@@ -228,7 +236,7 @@ func (m *Manager) complete(r *Reservation) (*Upload, error) {
 	m.tm.CreateItemTree()
 	cur.Path, cur.State, cur.Received, cur.Renamed, cur.UpdatedAt = target, StateDone, cur.Size, target != cur.RequestedPath, m.now().UTC()
 	m.mu.Lock()
-	err := m.saveLocked(cur)
+	err = m.saveLocked(cur)
 	res := m.result(cur)
 	m.mu.Unlock()
 	res.Resource = m.tm.GetResource(res.ID)
@@ -259,18 +267,22 @@ func (m *Manager) completionPath(r *Reservation) (target string, done bool, crea
 		return "", false, false, rej
 	}
 	if missing {
-		if err := os.MkdirAll(m.abs(dir), 0o755); err != nil {
+		if err := m.mkdirAll(dir); err != nil {
 			log.Printf("Unable to create the folder %s: %v", dir, err)
 			return "", false, false, reject(ReasonParentIsFile, "the folder %s cannot be created", dir)
 		}
 		return r.Path, false, true, nil
 	}
-	info, err := os.Lstat(m.abs(r.Path))
+	abs, err := m.abs(r.Path)
+	if err != nil {
+		return "", false, false, reject(ReasonInvalidName, "%v", err)
+	}
+	info, err := os.Lstat(abs)
 	if errors.Is(err, fs.ErrNotExist) {
 		return r.Path, false, false, nil
 	}
 	// only a file of the same size is hashed: this runs under fsLock
-	if err == nil && info.Mode().IsRegular() && info.Size() == r.Size && fileHash(m.abs(r.Path)) == r.SHA256 {
+	if err == nil && info.Mode().IsRegular() && info.Size() == r.Size && fileHash(abs) == r.SHA256 {
 		return r.Path, true, false, nil
 	}
 	// a file appeared outside the server (an edit on disk, git pull): the next free name,
@@ -303,10 +315,18 @@ func nextNameOf(requested string, registered string) (string, int) {
 
 // writeFile copies the received bytes to their path in the docs folder, atomically
 func (m *Manager) writeFile(id string, target string) error {
-	src, err := os.Open(m.partFile(id))
+	part, err := m.partFile(id)
+	if err != nil {
+		return err
+	}
+	dst, err := m.abs(target)
+	if err != nil {
+		return err
+	}
+	src, err := os.Open(part)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = src.Close() }()
-	return wiki.WriteFileFrom(m.abs(target), src)
+	return wiki.WriteFileFrom(dst, src)
 }

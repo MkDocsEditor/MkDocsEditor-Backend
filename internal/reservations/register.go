@@ -491,10 +491,14 @@ func (m *Manager) decidePath(requested string, sha string, size int64, except st
 			continue
 		}
 		if !missing {
-			info, err := os.Lstat(m.abs(p))
+			abs, err := m.abs(p)
+			if err != nil {
+				return pathDecision{}, reject(ReasonInvalidName, "%v", err)
+			}
+			info, err := os.Lstat(abs)
 			if err == nil {
 				// only a file of the same size is hashed: this runs under fsLock
-				if i == 1 && info.Mode().IsRegular() && sha != "" && info.Size() == size && fileHash(m.abs(p)) == sha {
+				if i == 1 && info.Mode().IsRegular() && sha != "" && info.Size() == size && fileHash(abs) == sha {
 					return pathDecision{path: p, done: true}, nil
 				}
 				continue
@@ -508,7 +512,7 @@ func (m *Manager) decidePath(requested string, sha string, size int64, except st
 		break
 	}
 	if missing {
-		if err := os.MkdirAll(m.abs(dir), 0o755); err != nil {
+		if err := m.mkdirAll(dir); err != nil {
 			log.Printf("Unable to create the folder %s: %v", dir, err)
 			return pathDecision{}, reject(ReasonInvalidName, "the folder %s cannot be created", dir)
 		}
@@ -532,7 +536,11 @@ func (m *Manager) checkParents(dir string, except string) (missing bool, rej *re
 		if missing {
 			continue
 		}
-		info, err := os.Lstat(m.abs(p))
+		abs, err := m.abs(p)
+		if err != nil {
+			return false, reject(ReasonInvalidName, "%v", err)
+		}
+		info, err := os.Lstat(abs)
 		switch {
 		case errors.Is(err, fs.ErrNotExist):
 			missing = true
@@ -553,7 +561,12 @@ func (m *Manager) checkParents(dir string, except string) (missing bool, rej *re
 func (m *Manager) mapMovedFolder(rel string) string {
 	dir := path.Dir(rel)
 	for dir != "." && dir != "" {
-		if info, err := os.Stat(m.abs(dir)); err == nil && info.IsDir() {
+		abs, err := m.abs(dir)
+		if err != nil {
+			log.Printf("Unable to map %s: %v", rel, err)
+			return rel
+		}
+		if info, err := os.Stat(abs); err == nil && info.IsDir() {
 			return rel
 		}
 		if item, _, ok := m.sync.ResolveRedirect(m.tm.IDOfRelPath(dir), ""); ok && item.Type == wiki.TypeSection {
@@ -572,8 +585,31 @@ func isBlocked(blocked []string, p string) bool {
 }
 
 // abs is the absolute path of a path relative to the docs folder
-func (m *Manager) abs(rel string) string {
-	return filepath.Join(m.tm.RootPath(), filepath.FromSlash(rel))
+func (m *Manager) abs(rel string) (string, error) {
+	return within(m.tm.RootPath(), filepath.FromSlash(rel))
+}
+
+// mkdirAll creates a folder relative to the docs folder, with its parents
+func (m *Manager) mkdirAll(rel string) error {
+	abs, err := m.abs(rel)
+	if err != nil {
+		return err
+	}
+	return os.MkdirAll(abs, 0o755)
+}
+
+// within joins rel onto root and fails when the result is not inside root (or root itself).
+// Paths are validated before they get here (canonical uuids, valid names, no symbolic links),
+// so this only guards against a mistake in that validation.
+func within(root string, rel string) (string, error) {
+	root = filepath.Clean(root)
+	joined := filepath.Join(root, rel)
+	inside, err := filepath.Rel(root, joined)
+	if err != nil || filepath.IsAbs(inside) || inside == ".." ||
+		strings.HasPrefix(inside, ".."+string(filepath.Separator)) {
+		return "", fmt.Errorf("the path %s is outside of %s", rel, root)
+	}
+	return filepath.Join(root, inside), nil
 }
 
 // fileHash returns the sha256 of a file in hex, "" if it cannot be read

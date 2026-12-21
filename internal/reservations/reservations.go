@@ -461,13 +461,18 @@ func (m *Manager) get(id string) *Reservation {
 }
 
 // partFile is the file of the bytes received so far
-func (m *Manager) partFile(id string) string {
-	return filepath.Join(m.dir, id+".part")
+func (m *Manager) partFile(id string) (string, error) {
+	return within(m.dir, id+".part")
 }
 
 // removePart deletes the received bytes of a reservation
 func (m *Manager) removePart(id string) {
-	if err := os.Remove(m.partFile(id)); err != nil && !errors.Is(err, os.ErrNotExist) {
+	part, err := m.partFile(id)
+	if err != nil {
+		log.Printf("Unable to delete the partial file of reservation %s: %v", id, err)
+		return
+	}
+	if err := os.Remove(part); err != nil && !errors.Is(err, os.ErrNotExist) {
 		log.Printf("Unable to delete the partial file of reservation %s: %v", id, err)
 	}
 }
@@ -744,14 +749,19 @@ func (m *Manager) cleanupParts() {
 			continue
 		}
 		var size int64
-		if info, err := os.Stat(m.partFile(id)); err == nil {
-			size = info.Size()
-		} else if !errors.Is(err, os.ErrNotExist) {
+		part, err := m.partFile(id)
+		if err == nil {
+			var info os.FileInfo
+			if info, err = os.Stat(part); err == nil {
+				size = info.Size()
+			}
+		}
+		if err != nil && !errors.Is(err, os.ErrNotExist) {
 			log.Printf("Unable to read the partial file of reservation %s: %v", id, err)
 		}
 		received := min(size, r.Received)
 		if size > received {
-			if err := os.Truncate(m.partFile(id), received); err != nil {
+			if err := os.Truncate(part, received); err != nil {
 				log.Printf("Unable to truncate the partial file of reservation %s: %v", id, err)
 				received = 0
 				m.removePart(id)
