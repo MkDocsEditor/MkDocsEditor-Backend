@@ -83,6 +83,8 @@ func runServer(cmd *cobra.Command, _ []string) error {
 	}
 	defer func() { _ = authenticator.Close() }()
 
+	// the first tree, before anything reads it
+	treeManager.CreateItemTree()
 	syncServer, err := collab.NewSyncServer(treeManager, authenticator, conf.MkDocs.StateDir, conf.Server.CORS.AllowedOrigins)
 	if err != nil {
 		return fmt.Errorf("unable to open the state directory: %w", err)

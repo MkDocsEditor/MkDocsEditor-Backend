@@ -16,6 +16,7 @@ import (
 func TestTreeStructure(t *testing.T) {
 	project := wikitest.New(t)
 	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs)
+	tm.CreateItemTree()
 	root := tm.Root()
 
 	if root.ID != wiki.RootSectionID || root.Type != wiki.TypeSection {
@@ -89,6 +90,7 @@ func TestCreateDelete(t *testing.T) {
 	project := wikitest.New(t)
 	docs := filepath.Join(project, "docs")
 	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs)
+	tm.CreateItemTree()
 
 	section, err := tm.CreateSection(wiki.RootSectionID, "new")
 	if err != nil || section == nil {
@@ -141,9 +143,53 @@ func TestCreateDelete(t *testing.T) {
 	}
 }
 
+func TestTreeLookups(t *testing.T) {
+	wikitest.New(t)
+	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs)
+	if tm.Root() != nil || tm.GetSection(wiki.RootSectionID) != nil || tm.SectionAt("") != nil {
+		t.Fatal("the tree manager has a tree before the first build")
+	}
+	tm.CreateItemTree()
+
+	root := tm.Root()
+	if tm.SectionAt("") != root || tm.GetSection(wiki.RootSectionID) != root {
+		t.Error("the root is not found by path and id")
+	}
+	guide := wikitest.FindSection(root, "guide")
+	if tm.SectionAt("guide") != guide || tm.GetSection(guide.ID) != guide {
+		t.Error("guide is not found by path and id")
+	}
+	setup := wikitest.FindDocument(root, "setup")
+	if tm.DocumentAt("guide/setup.md") != setup || tm.GetDocument(setup.ID) != setup {
+		t.Error("setup is not found by path and id")
+	}
+	image := wikitest.FindResource(root, "image.png")
+	if tm.ResourceAt("guide/image.png") != image || tm.GetResource(image.ID) != image {
+		t.Error("image.png is not found by path and id")
+	}
+	// the type is part of the lookup
+	if tm.DocumentAt("guide/image.png") != nil || tm.ResourceAt("guide/setup.md") != nil || tm.SectionAt("guide/setup.md") != nil ||
+		tm.GetDocument(image.ID) != nil || tm.GetSection(setup.ID) != nil {
+		t.Error("an item is found as another type")
+	}
+	if tm.DocumentAt("guide/missing.md") != nil || tm.DocumentAt("blacklisted/secret.md") != nil {
+		t.Error("a path without an item is found")
+	}
+
+	// the lookups follow the new snapshot
+	d, err := tm.CreateDocument(guide.ID, "new")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tm.DocumentAt("guide/new.md") != d || tm.GetDocument(d.ID) != d {
+		t.Error("the new document is not found")
+	}
+}
+
 func TestTreeChangeListener(t *testing.T) {
 	wikitest.New(t)
 	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs)
+	tm.CreateItemTree()
 	var calls int
 	tm.AddTreeChangeListener(func(oldTree, newTree *wiki.Section) {
 		calls++
@@ -163,6 +209,7 @@ func TestTreeChangeListener(t *testing.T) {
 func TestTreeConcurrentAccess(t *testing.T) {
 	wikitest.New(t)
 	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs)
+	tm.CreateItemTree()
 	var wg sync.WaitGroup
 	for i := range 4 {
 		wg.Add(2)
@@ -200,6 +247,7 @@ func TestExtraCSSIsIgnoredWithAPlainTheme(t *testing.T) {
 		t.Fatal(err)
 	}
 	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs)
+	tm.CreateItemTree()
 	if r := wikitest.FindResource(tm.Root(), "extra.css"); r != nil {
 		t.Fatalf("extra.css is in the tree: %+v", r)
 	}
@@ -210,6 +258,7 @@ func TestExtraCSSIsIgnoredWithAPlainTheme(t *testing.T) {
 func TestCreateDocumentFrontMatter(t *testing.T) {
 	wikitest.New(t)
 	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs)
+	tm.CreateItemTree()
 	section, err := tm.CreateSection(wiki.RootSectionID, "guide-to_x")
 	if err != nil {
 		t.Fatal(err)
@@ -243,6 +292,7 @@ func TestCreateDocumentFrontMatter(t *testing.T) {
 func TestCreateRefusesReservedPaths(t *testing.T) {
 	wikitest.New(t)
 	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs)
+	tm.CreateItemTree()
 	reserved := map[string]bool{"guide/pic.png": true, "guide/sub": true, "guide/page.md": true}
 	// guide/needed is the folder of a reserved file
 	above := map[string]bool{"guide/needed": true}

@@ -27,7 +27,6 @@ import (
 	"time"
 
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/collab"
-	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/references"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
 
 	// pure Go SQLite driver, registers "sqlite"
@@ -179,8 +178,8 @@ type Collab interface {
 	// DocumentByID returns the current path and the state uuid of the page with the id and
 	// epoch. It takes the lock of the sync server, so it is never called with fsLock held.
 	DocumentByID(id string, epoch string) (string, string, bool)
-	// ResolveRedirect returns where the item with an old id is now
-	ResolveRedirect(id string, epoch string) (*references.ItemRef, collab.RedirectEntry, bool)
+	// PathHistory says where the items that moved away from a path are now
+	collab.PathHistory
 	// ReservationsChanged sends reservations-changed (debounced)
 	ReservationsChanged()
 	// ScheduleRenames asks the rename worker to apply the rename records of a page

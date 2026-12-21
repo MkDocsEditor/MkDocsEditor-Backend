@@ -92,7 +92,7 @@ func (s *SyncServer) ActorOwner(actorID string) string {
 // the uuid. ok is false if the state is unknown or deleted. It does not take s.mu or fsLock.
 func (s *SyncServer) DocumentPathByUUID(uuid string) (string, bool) {
 	meta := s.store.ByUUID(uuid)
-	if meta == nil || s.treeManager.GetDocument(s.treeManager.IDOfRelPath(meta.Path)) == nil {
+	if meta == nil || s.treeManager.DocumentAt(meta.Path) == nil {
 		return "", false
 	}
 	return meta.Path, true

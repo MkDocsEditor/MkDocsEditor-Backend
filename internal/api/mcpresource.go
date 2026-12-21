@@ -62,7 +62,7 @@ func (t *mcpTools) resource(ref, document string) (*wiki.Resource, error) {
 	}
 	dest, ok := references.ParseDestination(from, ref)
 	if ok && !dest.Outside && dest.Path != "" {
-		if r := tm.GetResource(tm.IDOfRelPath(dest.Path)); r != nil {
+		if r := tm.ResourceAt(dest.Path); r != nil {
 			return r, nil
 		}
 	}

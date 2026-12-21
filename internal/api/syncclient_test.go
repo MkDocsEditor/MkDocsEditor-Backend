@@ -77,6 +77,7 @@ func newSyncEnv(t *testing.T, configure ...func(*configuration.Configuration)) *
 func (e *syncEnv) start() {
 	e.t.Helper()
 	e.tm = wiki.NewTreeManager(configuration.CurrentConfig.MkDocs)
+	e.tm.CreateItemTree()
 	ss, err := collab.NewSyncServer(e.tm, e.authn, e.stateDir, nil)
 	if err != nil {
 		e.t.Fatal(err)

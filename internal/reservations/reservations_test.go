@@ -69,8 +69,8 @@ func (f *fakeCollab) ScheduleRenames(pageUUID string) {
 	defer f.mu.Unlock()
 	f.scheduled = append(f.scheduled, pageUUID)
 }
-func (f *fakeCollab) ResolveRedirect(string, string) (*references.ItemRef, collab.RedirectEntry, bool) {
-	return nil, collab.RedirectEntry{}, false
+func (f *fakeCollab) MovedFrom(string) (*references.ItemRef, bool) {
+	return nil, false
 }
 
 func (f *fakeCollab) LockSync() func()           { return func() {} }
@@ -109,8 +109,10 @@ type testEnv struct {
 func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 	project := wikitest.New(t)
+	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs)
+	tm.CreateItemTree()
 	e := &testEnv{t: t, project: project, stateDir: filepath.Join(project, ".state"),
-		tm: wiki.NewTreeManager(configuration.CurrentConfig.MkDocs), sync: &fakeCollab{actors: map[string]string{}},
+		tm: tm, sync: &fakeCollab{actors: map[string]string{}},
 		clock: time.Date(2026, 12, 1, 12, 0, 0, 0, time.UTC)}
 	e.open()
 	t.Cleanup(func() { e.m.Close() })
@@ -684,6 +686,7 @@ func TestMigrationFromV3(t *testing.T) {
 		t.Fatal(err)
 	}
 	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs)
+	tm.CreateItemTree()
 	m, err := open(stateDir, tm, &fakeCollab{actors: map[string]string{}}, Config{PendingDays: 30}, time.Now)
 	if err != nil {
 		t.Fatal(err)

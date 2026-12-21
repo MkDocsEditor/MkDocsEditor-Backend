@@ -263,7 +263,7 @@ func (s *SyncServer) runRenames(pageUUID string, records []RenameRecord) (rename
 		// deleted: the records stay without effect until they end
 		return renameDone, nil
 	}
-	d := s.treeManager.GetDocument(s.treeManager.IDOfRelPath(meta.Path))
+	d := s.treeManager.DocumentAt(meta.Path)
 	if d == nil {
 		log.Printf("The page %s with links to renamed uploads is not in the tree, trying again later", meta.Path)
 		return renameFailed, nil

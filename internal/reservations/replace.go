@@ -184,7 +184,7 @@ func (m *Manager) replaceCandidates(requested string) []replaceCandidate {
 	if c, ok := m.resourceFile(requested); ok {
 		out = append(out, c)
 	}
-	if item, _, ok := m.sync.ResolveRedirect(m.ID(requested), ""); ok && item.Type == wiki.TypeResource && item.Path != requested {
+	if item, ok := m.sync.MovedFrom(requested); ok && item.Type == wiki.TypeResource {
 		if c, ok := m.resourceFile(item.Path); ok {
 			out = append(out, c)
 		}
@@ -194,7 +194,7 @@ func (m *Manager) replaceCandidates(requested string) []replaceCandidate {
 
 // resourceFile returns the file of a resource of the tree
 func (m *Manager) resourceFile(rel string) (replaceCandidate, bool) {
-	if m.tm.GetResource(m.ID(rel)) == nil {
+	if m.tm.ResourceAt(rel) == nil {
 		return replaceCandidate{}, false
 	}
 	abs, err := m.abs(rel)

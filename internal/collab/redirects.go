@@ -39,11 +39,13 @@ type RedirectStore struct {
 	entries []RedirectEntry
 	// byOldID maps an old id to the indexes of its entries, oldest first
 	byOldID map[string][]int
+	// byOldPath maps an old path to the indexes of its entries, oldest first
+	byOldPath map[string][]int
 }
 
 // NewRedirectStore loads the redirect table of the state directory
 func NewRedirectStore(stateDir string, idOf func(relPath string) string) (*RedirectStore, error) {
-	rs := &RedirectStore{file: filepath.Join(stateDir, redirectsFile), idOf: idOf, byOldID: map[string][]int{}}
+	rs := &RedirectStore{file: filepath.Join(stateDir, redirectsFile), idOf: idOf, byOldID: map[string][]int{}, byOldPath: map[string][]int{}}
 	data, err := os.ReadFile(rs.file)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -60,8 +62,7 @@ func NewRedirectStore(stateDir string, idOf func(relPath string) string) (*Redir
 		}
 	}
 	for i, e := range rs.entries {
-		id := idOf(e.OldPath)
-		rs.byOldID[id] = append(rs.byOldID[id], i)
+		rs.index(i, e)
 	}
 	return rs, nil
 }
@@ -79,11 +80,17 @@ func (rs *RedirectStore) Append(entries ...RedirectEntry) error {
 		return err
 	}
 	for i := len(rs.entries); i < len(all); i++ {
-		id := rs.idOf(all[i].OldPath)
-		rs.byOldID[id] = append(rs.byOldID[id], i)
+		rs.index(i, all[i])
 	}
 	rs.entries = all
 	return nil
+}
+
+// index adds the entry with index i to the lookups. Caller holds mu or owns rs.
+func (rs *RedirectStore) index(i int, e RedirectEntry) {
+	id := rs.idOf(e.OldPath)
+	rs.byOldID[id] = append(rs.byOldID[id], i)
+	rs.byOldPath[e.OldPath] = append(rs.byOldPath[e.OldPath], i)
 }
 
 // hasEntries reports whether anything was ever moved
@@ -114,7 +121,19 @@ type resolved struct {
 func (rs *RedirectStore) Resolve(id string, epoch string, r redirectResolver) (resolved, bool) {
 	rs.mu.Lock()
 	defer rs.mu.Unlock()
-	indexes := rs.byOldID[id]
+	return rs.resolveLocked(rs.byOldID[id], epoch, r)
+}
+
+// ResolvePath returns where the item that moved away from an old path is now, trying the newest
+// entries first
+func (rs *RedirectStore) ResolvePath(oldPath string, r redirectResolver) (resolved, bool) {
+	rs.mu.Lock()
+	defer rs.mu.Unlock()
+	return rs.resolveLocked(rs.byOldPath[oldPath], "", r)
+}
+
+// resolveLocked resolves the entries with the indexes. Caller holds mu.
+func (rs *RedirectStore) resolveLocked(indexes []int, epoch string, r redirectResolver) (resolved, bool) {
 	for _, i := range slices.Backward(indexes) {
 
 		e := rs.entries[i]
@@ -149,7 +168,35 @@ func (s *SyncServer) ResolveRedirect(id string, epoch string) (*references.ItemR
 
 // ResolveRedirectIn is resolveRedirect on an existing lookup of the tree
 func (s *SyncServer) ResolveRedirectIn(lookup *references.TreeLookup, id string, epoch string) (*references.ItemRef, RedirectEntry, bool) {
-	itemAt := func(itemType string, p string) *references.ItemRef {
+	itemAt := lookupItemAt(lookup)
+	res, ok := s.redirects.Resolve(id, epoch, s.redirectResolver(itemAt))
+	if !ok {
+		return nil, RedirectEntry{}, false
+	}
+	item := itemAt(res.Entry.Type, res.Path)
+	if item == nil || item.ID == id {
+		return nil, RedirectEntry{}, false
+	}
+	return item, res.Entry, true
+}
+
+// redirectResolver resolves redirect entries against the active Automerge states and a tree
+func (s *SyncServer) redirectResolver(itemAt func(itemType string, p string) *references.ItemRef) redirectResolver {
+	return redirectResolver{
+		stateByUUID: func(uuid string) (string, string, bool) {
+			meta := s.store.ByUUID(uuid)
+			if meta == nil {
+				return "", "", false
+			}
+			return meta.Path, meta.Epoch, true
+		},
+		exists: func(itemType string, p string) bool { return itemAt(itemType, p) != nil },
+	}
+}
+
+// lookupItemAt returns a function that gives the item of a type at a path of the lookup, or nil
+func lookupItemAt(lookup *references.TreeLookup) func(itemType string, p string) *references.ItemRef {
+	return func(itemType string, p string) *references.ItemRef {
 		switch itemType {
 		case wiki.TypeDocument:
 			if d := lookup.Documents[p]; d != nil {
@@ -166,24 +213,6 @@ func (s *SyncServer) ResolveRedirectIn(lookup *references.TreeLookup, id string,
 		}
 		return nil
 	}
-	res, ok := s.redirects.Resolve(id, epoch, redirectResolver{
-		stateByUUID: func(uuid string) (string, string, bool) {
-			meta := s.store.ByUUID(uuid)
-			if meta == nil {
-				return "", "", false
-			}
-			return meta.Path, meta.Epoch, true
-		},
-		exists: func(itemType string, p string) bool { return itemAt(itemType, p) != nil },
-	})
-	if !ok {
-		return nil, RedirectEntry{}, false
-	}
-	item := itemAt(res.Entry.Type, res.Path)
-	if item == nil || item.ID == id {
-		return nil, RedirectEntry{}, false
-	}
-	return item, res.Entry, true
 }
 
 // documentRedirect decides whether a websocket client that sent hello for documentID with
