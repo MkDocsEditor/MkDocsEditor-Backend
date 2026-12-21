@@ -251,7 +251,7 @@ func (s *SyncServer) RecoverAdoptionLocked(uuid string, accountID string) (*Adop
 			return nil, false, err
 		}
 		if !exists {
-			if info, err := os.Stat(filepath.Dir(abs)); err != nil || !info.IsDir() || !sameHeadStrings(meta.DiskBaseHeads, meta.AdoptedHeads) {
+			if info, err := os.Lstat(filepath.Dir(abs)); err != nil || !info.IsDir() || !sameHeadStrings(meta.DiskBaseHeads, meta.AdoptedHeads) {
 				a.Deleted = true
 				return a, true, nil
 			}

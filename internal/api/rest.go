@@ -370,6 +370,7 @@ func (rs *RestService) registerContentRoutes(echoRest *echo.Echo) {
 	echoRest.GET(EndpointPathAlive, rs.isAlive)
 	echoRest.GET("/references/broken/", rs.getBrokenReferences)
 	echoRest.GET("/references/unused-resources/", rs.getUnusedResources)
+	echoRest.GET("/references/resources/", rs.getLinkedResources)
 	echoRest.GET("/link/", rs.getLink)
 	echoRest.POST("/move/", rs.postMove)
 	echoRest.GET("/moved/", rs.getMovedList)
@@ -455,7 +456,7 @@ func corsConfig(conf configuration.CorsConfiguration) middleware.CORSConfig {
 		AllowOrigins: []string{"*"},
 		AllowMethods: conf.AllowedMethods,
 		AllowHeaders: []string{
-			echo.HeaderAuthorization, echo.HeaderContentType, echo.HeaderAccept, "X-Requested-With", "Content-Range",
+			echo.HeaderAuthorization, echo.HeaderContentType, echo.HeaderAccept, "X-Requested-With", "Content-Range", headerIfMatch,
 		},
 		ExposeHeaders: []string{echo.HeaderContentDisposition, "Retry-After", headerETag, headerReservationReceived},
 		MaxAge:        3600,
@@ -624,7 +625,22 @@ func (rs *RestService) renameItem(itemType string) echo.HandlerFunc {
 func (rs *RestService) deleteItem(itemType string) echo.HandlerFunc {
 	return func(c *echo.Context) error {
 		id := c.Param(urlParamID)
-		_, err := rs.deleteItemAs(UserFromContext(c), id, itemType, c.QueryParam("force") == "true")
+		want, err := parseIfMatch(c.Request().Header.Get(headerIfMatch))
+		if err != nil {
+			return apiError(c, http.StatusBadRequest, CodeBadRequest, err.Error(), nil)
+		}
+		var check func(string) error
+		if want != "" {
+			if itemType != wiki.TypeResource {
+				return apiError(c, http.StatusBadRequest, CodeBadRequest, "If-Match is only supported for files", nil)
+			}
+			check = rs.resourceVersionCheck(id, want)
+		}
+		_, err = rs.deleteItemAs(UserFromContext(c), id, itemType, c.QueryParam("force") == "true", check)
+		var changed *versionChangedError
+		if errors.As(err, &changed) {
+			return apiError(c, http.StatusPreconditionFailed, CodePreconditionFailed, changed.Error(), map[string]any{"sha256": changed.current})
+		}
 		if errors.Is(err, collab.ErrDocumentInUse) {
 			return apiError(c, http.StatusConflict, CodeConflict, err.Error()+" (use ?force=true to delete anyway)", nil)
 		}
@@ -639,8 +655,9 @@ func (rs *RestService) deleteItem(itemType string) echo.HandlerFunc {
 }
 
 // deleteItemAs deletes an item of a user, commits it and adds it to the feed. It returns the
-// path of the deleted item; wiki.ErrNotFound if there is no such item.
-func (rs *RestService) deleteItemAs(user *auth.User, id string, itemType string, force bool) (string, error) {
+// path of the deleted item; wiki.ErrNotFound if there is no such item. check (nil for none) is
+// the condition of DeleteItemIf.
+func (rs *RestService) deleteItemAs(user *auth.User, id string, itemType string, force bool, check func(string) error) (string, error) {
 	rs.sectionTreeMu.Lock()
 	defer rs.sectionTreeMu.Unlock()
 	path := rs.treeManager.ItemPath(id, itemType)
@@ -649,7 +666,7 @@ func (rs *RestService) deleteItemAs(user *auth.User, id string, itemType string,
 	}
 	var success bool
 	err := rs.sync.DeleteItem(path, force, func() (err error) {
-		success, err = rs.treeManager.DeleteItem(id, itemType)
+		success, err = rs.treeManager.DeleteItemIf(id, itemType, check)
 		return err
 	})
 	if err != nil {

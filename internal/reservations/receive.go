@@ -56,6 +56,8 @@ type Upload struct {
 	Written bool
 	// RequestedPath is the path the client asked for, for the commit message
 	RequestedPath string
+	// Replaced is true when the file was overwritten with its new version (a replace)
+	Replaced bool
 }
 
 // Receive stores the bytes of a registered file: the whole file (rng nil) or the chunk at the
@@ -188,7 +190,11 @@ func (m *Manager) complete(r *Reservation) (*Upload, error) {
 	if err != nil {
 		return nil, err
 	}
-	if fileHash(part) != r.SHA256 {
+	sha, err := wiki.FileSHA256(part)
+	if err != nil {
+		return nil, fmt.Errorf("unable to check the received file: %w", err)
+	}
+	if sha != r.SHA256 {
 		m.removePart(r.ReservationID)
 		if _, err := m.setReceived(r, 0); err != nil {
 			return nil, err
@@ -197,13 +203,34 @@ func (m *Manager) complete(r *Reservation) (*Upload, error) {
 		return nil, &Error{Kind: KindHashMismatch, Reason: ReasonHashMismatch, Message: "the file does not have the registered sha256: send it again from the start"}
 	}
 
+	// the file a replace overwrites is hashed before the lock
+	hashes := fileHashes{}
+	if r.Mode == ModeReplace && r.Outcome == OutcomeReplace {
+		if abs, err := m.abs(r.Path); err == nil {
+			hashes.add(abs)
+		}
+	}
 	m.tm.LockFS()
 	cur := m.get(r.ReservationID)
 	if cur == nil || !cur.pending() {
 		m.tm.UnlockFS()
 		return nil, &Error{Kind: KindConflict, Reason: ConflictState, Message: "the registration ended during the upload"}
 	}
-	target, done, created, rej := m.completionPath(cur)
+	var target string
+	var done, created bool
+	var rej *rejection
+	replace := cur.Mode == ModeReplace && cur.Outcome == OutcomeReplace
+	if replace {
+		target, done, created, rej, err = m.replacePath(cur, hashes)
+		if err != nil {
+			// the bytes stay: a retry of the last chunk completes it
+			m.tm.UnlockFS()
+			return nil, err
+		}
+		replace = cur.Outcome == OutcomeReplace
+	} else {
+		target, done, created, rej = m.completionPath(cur)
+	}
 	if rej != nil {
 		cur.State, cur.Reason, cur.Message, cur.Received, cur.UpdatedAt = StateRejected, rej.reason, rej.message, 0, m.now().UTC()
 		m.mu.Lock()
@@ -258,7 +285,7 @@ func (m *Manager) complete(r *Reservation) (*Upload, error) {
 	if movedAtCompletion {
 		metrics.ReservationRenames.WithLabelValues("completion").Inc()
 	}
-	return &Upload{Result: *res, Completed: true, Written: !done, RequestedPath: cur.RequestedPath}, nil
+	return &Upload{Result: *res, Completed: true, Written: !done, RequestedPath: cur.RequestedPath, Replaced: replace}, nil
 }
 
 // completionPath checks the path of a reservation again at completion, see
@@ -289,7 +316,7 @@ func (m *Manager) completionPath(r *Reservation) (target string, done bool, crea
 		return r.Path, false, false, nil
 	}
 	// only a file of the same size is hashed: this runs under fsLock
-	if err == nil && info.Mode().IsRegular() && info.Size() == r.Size && fileHash(abs) == r.SHA256 {
+	if err == nil && info.Mode().IsRegular() && info.Size() == r.Size && hasSHA256(abs, r.SHA256) {
 		return r.Path, true, false, nil
 	}
 	// a file appeared outside the server (an edit on disk, git pull): the next free name,
@@ -335,5 +362,5 @@ func (m *Manager) writeFile(id string, target string) error {
 		return err
 	}
 	defer func() { _ = src.Close() }()
-	return wiki.WriteFileFrom(dst, src)
+	return wiki.WriteFileDurable(dst, src)
 }

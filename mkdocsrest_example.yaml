@@ -31,7 +31,7 @@ server:
   #  # Number of pending files of an account. Default: 500
   #  maxPending: 500
   #  # Number of pages and folders an account registered offline that the server keeps a record
-  #  # of (created ones for 90 days, rejected ones pendingDays longer). Default: 1000
+  #  # of (created ones for 30 days, rejected ones pendingDays longer). Default: 1000
   #  maxPages: 1000
   #  # Days without activity after which a registration expires. Default: 30
   #  pendingDays: 30

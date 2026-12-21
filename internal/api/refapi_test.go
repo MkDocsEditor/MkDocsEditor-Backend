@@ -5,7 +5,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
+	"time"
 
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/configuration"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/references"
@@ -176,6 +178,42 @@ func TestBrokenReferencesAndUnusedResources(t *testing.T) {
 	// favicon.png is used by mkdocs.yml, Strand (2).png by an HTML tag
 	if len(paths) != 2 || paths[0] != "img/unbenutzt.pdf" || paths[1] != "reference/beispiel.zip" {
 		t.Errorf("unused: %v", paths)
+	}
+}
+
+// GET /references/resources/ lists the linked resources with their number of pages, those of
+// the most recently changed pages first
+func TestLinkedResources(t *testing.T) {
+	e := newRestTestEnv(t, withReferenceWiki(t))
+	base := time.Date(2026, 5, 1, 12, 0, 0, 0, time.UTC)
+	for i, rel := range []string{"index.md", "guide/setup.md", "rezepte/Käsekuchen.md"} {
+		mod := base.Add(time.Duration(i) * time.Hour)
+		if err := os.Chtimes(filepath.Join(e.tm.RootPath(), filepath.FromSlash(rel)), mod, mod); err != nil {
+			t.Fatal(err)
+		}
+	}
+	e.tm.CreateItemTree()
+	var result LinkedResources
+	e.getJSON("/references/resources/", &result)
+	type entry struct {
+		path  string
+		pages int
+		last  time.Time
+	}
+	var got []entry
+	for _, r := range result.Resources {
+		got = append(got, entry{r.RelPath, r.Pages, r.LastPageModTime.UTC()})
+		if r.ID == "" || r.Kind == "" || r.Filesize == 0 {
+			t.Errorf("%s: missing fields %+v", r.RelPath, r.Resource)
+		}
+	}
+	want := []entry{
+		{"img/logo.png", 2, base.Add(2 * time.Hour)},
+		{"guide/image.png", 1, base.Add(time.Hour)},
+		{"img/Strand (2).png", 1, base.Add(time.Hour)},
+	}
+	if !slices.Equal(got, want) {
+		t.Errorf("got %v, want %v", got, want)
 	}
 }
 

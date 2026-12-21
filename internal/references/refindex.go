@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
 	"github.com/OneOfOne/xxhash"
@@ -309,5 +310,58 @@ func (s *indexSnapshot) UnusedResources() []*wiki.Resource {
 		}
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].RelPath < out[j].RelPath })
+	return out
+}
+
+// LinkedResource is a resource that at least one page links to
+type LinkedResource struct {
+	*wiki.Resource
+	// Pages is the number of pages that link to it
+	Pages int `json:"pages"`
+	// LastPageModTime is the newest modification time of these pages
+	LastPageModTime time.Time `json:"lastPageModtime"`
+}
+
+// LinkedResources returns the resources that pages link to, those of the most recently changed
+// pages first (then by path), for clients that keep them offline (docs/offline-resources.md
+// section 18). Values of mkdocs.yml do not count.
+func (s *indexSnapshot) LinkedResources() []*LinkedResource {
+	byPath := map[string]*LinkedResource{}
+	counted := map[[2]string]bool{}
+	for _, d := range s.lookup.DocumentList {
+		for _, r := range s.Refs[d.RelPath] {
+			if r.Target == nil || r.Target.Type != wiki.TypeResource {
+				continue
+			}
+			res := s.lookup.Resources[r.Target.Path]
+			if res == nil {
+				continue
+			}
+			key := [2]string{r.Target.Path, d.RelPath}
+			if counted[key] {
+				continue
+			}
+			counted[key] = true
+			lr := byPath[r.Target.Path]
+			if lr == nil {
+				lr = &LinkedResource{Resource: res}
+				byPath[r.Target.Path] = lr
+			}
+			lr.Pages++
+			if d.ModTime.After(lr.LastPageModTime) {
+				lr.LastPageModTime = d.ModTime
+			}
+		}
+	}
+	out := make([]*LinkedResource, 0, len(byPath))
+	for _, lr := range byPath {
+		out = append(out, lr)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		if !out[i].LastPageModTime.Equal(out[j].LastPageModTime) {
+			return out[i].LastPageModTime.After(out[j].LastPageModTime)
+		}
+		return out[i].RelPath < out[j].RelPath
+	})
 	return out
 }

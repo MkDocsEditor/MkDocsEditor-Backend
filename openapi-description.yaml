@@ -3404,17 +3404,42 @@ paths:
           $ref: "#/components/responses/Exists"
     delete:
       summary: "Delete a resource"
+      description: |
+        With `If-Match: "sha256:<hex>"` the file is deleted only if it still has this sha256,
+        checked under the tree lock (docs/offline-resources.md section 14). The old id of a moved
+        file answers `404` with `details.movedTo`; the client repeats the delete against the new
+        id.
       operationId: deleteResource
       tags: [ Resources ]
+      parameters:
+        - name: If-Match
+          in: header
+          required: false
+          description: "`\"sha256:<64 lowercase hex digits>\"`, the version the client saw"
+          schema:
+            type: string
+            pattern: '^"sha256:[0-9a-f]{64}"$'
       responses:
         "200":
           description: "Deleted"
+        "400":
+          description: "Malformed If-Match"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
           $ref: "#/components/responses/Forbidden"
         "404":
           $ref: "#/components/responses/NotFound"
+        "412":
+          description: "The file has another version now; `details.sha256` is its hash (code `precondition-failed`)"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
 
   /resource/{resourceId}/content/:
     parameters:
@@ -3591,8 +3616,20 @@ paths:
       description: |
         The uploader (or an admin) drops the registration and the received bytes. Links to the
         path stay in the pages. Also `204` when the registration is unknown or finished.
+
+        Another editor may cancel a `registered` or `receiving` file with `sha256`, the hash of
+        the file: a device that discards the staged files of another account
+        (docs/offline-resources.md section 16). A wrong or missing hash answers `403`.
       operationId: deleteReservation
       tags: [ Reservations ]
+      parameters:
+        - name: sha256
+          in: query
+          required: false
+          description: "The sha256 of the file, 64 lowercase hex digits; lets another editor cancel it"
+          schema:
+            type: string
+            pattern: "^[0-9a-f]{64}$"
       responses:
         "204":
           description: "Cancelled, or nothing to cancel"
@@ -3652,7 +3689,9 @@ paths:
           description: |
             The last chunk: the file was checked, written, committed and is in the tree. The
             resource, or the reservation's result in the rare case that the file left the tree
-            right away
+            right away. A replace may end elsewhere than registered (the file changed or was
+            deleted during the upload): the resource's path tells, and a repeated registration
+            answers `done` with `keptBoth` or `recreated`.
           headers:
             Reservation-Received:
               schema:
@@ -3975,6 +4014,26 @@ paths:
             application/json:
               schema:
                 $ref: "#/components/schemas/UnusedResources"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
+  /references/resources/:
+    get:
+      summary: "Resources that pages link to"
+      description: |
+        Every resource at least one page links to, from the reference index, with the number of
+        linking pages and the newest modification time among them. Sorted by that time, newest
+        first, then by path: clients that keep files offline download them in this order
+        (docs/offline-resources.md section 18). Values of `mkdocs.yml` do not count.
+      operationId: getLinkedResources
+      tags: [ References ]
+      responses:
+        "200":
+          description: "The linked resources"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LinkedResources"
         "401":
           $ref: "#/components/responses/Unauthorized"
 
@@ -4801,7 +4860,22 @@ components:
         mode:
           type: string
           enum: [ create, replace ]
-          description: "Files: only `create` yet"
+          description: |
+            Files: `create` (the default) or `replace`, a new version of the file the client
+            knew at `path`, which needs `base` and takes no `documents`
+            (docs/offline-resources.md section 14). The server checks the base version at
+            registration and again at the last chunk: still there, the file is overwritten at
+            its path (also after a move, `path` is then where it is now) and keeps its id;
+            another version, the new one is kept next to it (`keptBoth`, a `-2` path); the file
+            is gone, the new version brings it back at its old path (`recreated`).
+        base:
+          type: object
+          required: [ sha256 ]
+          description: "Files with mode `replace` (required): the version the client replaced"
+          properties:
+            sha256:
+              type: string
+              pattern: "^[0-9a-f]{64}$"
         documentState:
           type: string
           format: byte
@@ -4818,6 +4892,30 @@ components:
           description: "Files and pages: the pages the client inserted links to this item into, for the rewrite when the item gets another path. Not for folders"
           items:
             $ref: "#/components/schemas/ReservationDocument"
+    KeptBothVersion:
+      type: object
+      required: [ id, path, sha256, size, modtime ]
+      description: |
+        A replace whose file had another version than its `base`: that version stays, the new
+        one goes to the result's `path` next to it, and the links stay on the other version.
+        The version as it was when the server decided, for the notice.
+      properties:
+        id:
+          type: string
+        path:
+          type: string
+        sha256:
+          type: string
+        size:
+          type: integer
+          format: int64
+        modtime:
+          type: string
+          format: date-time
+        changedBy:
+          description: "The author of its last commit; absent without git"
+          allOf:
+            - $ref: "#/components/schemas/HistoryAuthor"
     ReservationRequest:
       type: object
       required: [ items ]
@@ -4863,6 +4961,11 @@ components:
           items:
             type: string
           description: "Pages, `done`: the heads the server adopted, those of the bytes of the first registration (also in the answer to a repeated one). The client writes them as its server heads"
+        keptBoth:
+          $ref: "#/components/schemas/KeptBothVersion"
+        recreated:
+          type: boolean
+          description: "A replace whose file had been deleted: the new version brings it back at its old path"
         reason:
           type: string
           enum: [ too-large, quota, invalid-name, blocked, page-deleted, parent-is-file, foreign-actor, foreign-reservation, changed, invalid-document, page-rejected, uuid-exists, internal ]
@@ -5370,6 +5473,30 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/Resource"
+
+    LinkedResources:
+      type: object
+      required: [ resources ]
+      properties:
+        resources:
+          type: array
+          items:
+            $ref: "#/components/schemas/LinkedResource"
+
+    LinkedResource:
+      description: "A resource with the pages that link to it"
+      allOf:
+        - $ref: "#/components/schemas/Resource"
+        - type: object
+          required: [ pages, lastPageModtime ]
+          properties:
+            pages:
+              type: integer
+              description: "Number of pages that link to the resource"
+            lastPageModtime:
+              type: string
+              format: date-time
+              description: "The newest modification time of these pages"
 
     LinkResult:
       type: object

@@ -1,7 +1,8 @@
 # Offline files and pages (design draft)
 
 Status: agreed design. Implemented: B1 (file reservations in the backend), B2 (rename records
-and the link rewrite worker) and B3 (pages and folders created offline), section 23; the exact API is in `openapi-description.yaml`. Written by the backend session together with the
+and the link rewrite worker), B3 (pages and folders created offline) and B4 (replace, conditional
+delete, the list of linked files), section 23; the exact API is in `openapi-description.yaml`. Written by the backend session together with the
 Android and web sessions. Companion design: [pdf.md](pdf.md).
 
 MkDocsEditor must be usable offline: that is why documents are Automerge documents. Text already
@@ -321,6 +322,13 @@ second) when this list changes, also when a move changed a reservation's path an
 The uploader (or an admin) gives up a file: the reservation and the received bytes are dropped,
 `204`, also when it is already gone. Links stay in the text.
 
+Another editor may cancel a `registered` or `receiving` file with `?sha256=<hex>`, the hash of
+the file. Only a device that has the bytes knows it: `GET /reservations/` and the registration
+answers never show it. This is for a device that discards the staged files of another account
+(section 16). The server compares the hashes in constant time; a wrong or missing hash answers
+`403`, a malformed one `400`. Readers get `403`, and rejected registrations stay with their
+uploader.
+
 ### Limits
 
 - `server.maxUploadBytes` (default 64 MiB) for each file: registrations above it are rejected
@@ -335,9 +343,16 @@ The uploader (or an admin) gives up a file: the reservation and the received byt
 - Pages and folders are created at registration and hold nothing, so they never count towards
   the file limits. Each one is a row, though: `server.reservations.maxPages` (1000) limits the
   rows of pages and folders an account has in the table, created, rejected and expired ones,
-  until they leave it (created ones after 90 days, rejected ones `pendingDays` later). One above
-  it is answered `quota` and stores nothing; a repeated registration of a stored one is no new
-  row.
+  until they leave it: created ones 30 days after their registration, rejected ones 30 days
+  after they expire (`pendingDays`). So an account can create about 1000 pages and folders
+  offline in 30 days; one above the limit is answered `quota` and stores nothing, and a repeated
+  registration of a stored one is no new row. 30 days is as long as their rename records are
+  active (section 8); a later retry of a page still finds it by its state (section 7), and one
+  of a folder merges with the folder that is there. The one case this loses: a folder the
+  server renamed (`neu` became `neu-2`, another `neu` was there) whose answer the client never
+  got. Retried after more than 30 days, it merges into the other `neu`, and the client's later
+  items under `neu/` go there; its files that waited for the first answer have expired by then
+  (`pendingDays`).
 
 ### Existing routes
 
@@ -763,21 +778,45 @@ and **Try again**. Others see the failed state until the uploader acts or it exp
 ## 14. Replacing and deleting files offline
 
 **Replace** (a new version of an existing file, same path and id): `mode: "replace"` with
-`base: {"sha256": "…"}`, the hash of the version the client replaced. Clients that do not hold
-the old bytes download them first. The server hashes the current file on demand and compares at
-registration and again under the tree lock at the last chunk:
+`base: {"sha256": "…"}`, the hash of the version the client replaced, and `path` the path at
+which the client knew the file. Clients that do not hold the old bytes download them first. A
+replace takes no `documents`: the links stay as they are. The path of a replace is not mapped
+through the account's renamed folders (section 6): it names a file that exists, not one the
+client created. The server finds the file at `path` and where the redirect table says it moved:
+when the file at `path` has neither the base nor the new version but the one it moved to has,
+that one is the target. It hashes the files before the tree lock and checks under the lock that
+they did not change since (same file, size and modification time; else it hashes again), at
+registration and again at the last chunk. A file it cannot read answers `rejected` with
+`internal` and stores nothing (register again); at the last chunk the answer is `500` and the
+bytes stay (send the last chunk again):
 
-- base matches → `registered`; on completion the file is replaced atomically
-  (`ReplaceResource`), links and id stay;
-- base differs, the file moved or was deleted → section 12. For keep-both the server answers
-  `registered` with `renamed: true` and the `-2` path, and `details.keptBoth` with the current
-  version (size, modtime, uploader of the last change) for the notice.
+- the new version is there already → `done` at once;
+- base matches → `registered` with the file's current `path` and `id` (`renamed: true` if it
+  moved). Such a registration holds no path: the file is there, nothing else can be created at
+  it, and a move of the file takes the registration along. On completion the file is replaced
+  atomically at its path, links and id stay, the commit is "Replace <path>";
+- base differs → keep both (section 12): `registered` with `renamed: true`, the next free name
+  next to the file (`beet-2.jpg`, also next to where the file moved to) and `keptBoth` with
+  the version that is there (`id`, `path`, `sha256`, `size`, `modtime`, and `changedBy`, the
+  author of its last commit) for the notice. This registration is a new file at the `-2` path:
+  it holds that path, and the links stay on the other version;
+- the file is gone (deleted, and no redirect leads to a file) → `registered` with
+  `recreated: true` at the old path (the next free name if something else is there now, or
+  another registration holds the path), a new file like any other.
+
+At the last chunk the same check runs once more. A file that changed during the upload is kept
+both then, one that was deleted is brought back (at the next free name if another registration
+holds the path by now: a replace holds none until then); the answer of the `PUT` is the resource at its
+path, and a repeated registration answers `done` with `keptBoth` or `recreated`. The commit
+message of these two says why the file is not at the replaced path.
 
 **Delete:** the client queues the delete with the hash the user saw and the backlinks it showed.
 On reconnect it fetches the backlinks again (section 12 if they grew), then sends
 `DELETE /resource/{id}/` with `If-Match: "sha256:<hex>"`: `200` deleted; `412` changed meanwhile
-(section 12); `404` with `movedTo` (repeated against the new id if the hash still matches); `404`
-without (already gone). Modification times are not used as conditions: they have nanosecond
+(section 12; code `precondition-failed`, `details.sha256` is the hash of the version there now);
+`404` with `movedTo` (repeated against the new id if the hash still matches); `404` without
+(already gone). The server checks the hash under the tree lock, so no write slips in between;
+`If-Match` on a page or folder answers `400`. Modification times are not used as conditions: they have nanosecond
 precision on the server but second precision in HTTP dates, and a `git checkout` changes them
 without changing the file.
 
@@ -810,13 +849,15 @@ them.
 - **Another account** signed in on the same device or browser sees only a count ("2 files of
   another account are waiting"), never registers or sends them, and can discard them only behind
   a strong warning ("They are not uploaded and will be lost for Anna").
-  Discarding them deletes only the local copies: the device cannot `DELETE` Anna's reservations
-  without her session. The files she registered already stay `registered` on the server until they expire
-  after `pendingDays` (section 17), or until Anna (from another device) or an admin cancels them.
-  Until then they hold their paths: creates, renames and moves there answer `409` with
-  `details.reserved` (section 9), and every client shows the placeholder "Waiting for upload from
-  Anna" (section 11). Her pages and folders are not affected: they are created at registration,
-  so unregistered ones exist only on the device.
+  Discarding them also cancels the files Anna registered already: the signed-in account sends
+  `DELETE /reservations/{id}/?sha256=<hex>` for each, which the device can because it has the
+  bytes (section 5). Readers cannot; on a device without a signed-in editor, and when the device
+  is offline, Anna's registrations stay `registered` until they expire after `pendingDays`
+  (section 17), or until Anna (from another device) or an admin cancels them. Until then they
+  hold their paths: creates, renames and moves there answer `409` with `details.reserved`
+  (section 9), and every client shows the placeholder "Waiting for upload from Anna"
+  (section 11). Her pages and folders are not affected: they are created at registration, so
+  unregistered ones exist only on the device.
 - An expired or revoked session never deletes anything either.
 - **Removing a server** on Android still deletes its data, behind the warning dialog that counts
   unsynced pages and staged items (section 19).
@@ -830,7 +871,8 @@ them.
 - `done` and `cancelled` registrations leave the list after 24 hours. `rejected` ones stay in the
   list (files count towards `maxPending`, not the bytes; pages and folders towards `maxPages`) until the uploader cancels or registers them again, or they
   expire after `pendingDays` like pending ones (sections 5 and 13). The table keeps
-  `reservationId` → final path, id and sha256 for 90 days, so late retries are answered `done`.
+  `reservationId` → final path, id and sha256 for 90 days (pages and folders 30 days, see section
+  5), so late retries are answered `done`.
 - On start, the server deletes partial files without a registration and resets registrations
   without their partial file to `received: 0`.
 - Rename records stay active until 30 days after the item is done. The records of a cancelled,
@@ -841,8 +883,10 @@ them.
 ## 18. Offline reading: prefetch
 
 **Backend:** `GET /references/resources/` lists every resource linked from at least one page, with
-`id`, `path`, `filesize`, `modtime`, `kind`, `thumbnail`, `model` and the number of linking pages,
-from the reference index ([references.md](references.md) section 4).
+`id`, `path`, `filesize`, `modtime`, `kind`, `thumbnail`, `model` (all fields of a resource) and the
+number of linking pages (`pages`), from the reference index ([references.md](references.md)
+section 4). `lastPageModtime` is the newest modification time of those pages; the list is sorted
+by it, newest first, then by path, so a client downloads the files of the newest pages first.
 
 **Android:**
 

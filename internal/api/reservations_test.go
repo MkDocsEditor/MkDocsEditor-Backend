@@ -50,7 +50,7 @@ func fileItem(id string, path string, data []byte, documents ...reservations.Doc
 }
 
 // register sends POST /reservations/ and returns the results; the status must be 200
-func (e *syncEnv) register(user string, items ...reservations.Item) []*reservations.Result {
+func (e *syncEnv) register(user string, items ...reservations.Item) []*ReservationResult {
 	e.t.Helper()
 	rec := e.registerRaw(user, reservations.RegisterRequest{Device: "Pixel 8", Items: items})
 	if rec.Code != http.StatusOK {
@@ -525,6 +525,52 @@ func TestReservationQuotaPages(t *testing.T) {
 	// another account has its own limit
 	if res := e.register("alice", folderItem(newReservationID(t), "fuenf"))[0]; res.State != reservations.StateDone {
 		t.Errorf("alice: %+v", res)
+	}
+}
+
+// Another editor cancels a pending file with its sha256: a device that discards the staged
+// files of another account (docs/offline-resources.md section 16)
+func TestReservationCancelWithFile(t *testing.T) {
+	e := newSyncEnv(t)
+	data := []byte("alice's staged file")
+	id := newReservationID(t)
+	e.register("alice", fileItem(id, "guide/staged.png", data))
+	cancel := func(user string, query string) int {
+		return e.doBody(http.MethodDelete, "/reservations/"+id+"/"+query, user, "").Code
+	}
+	if code := cancel("bob", ""); code != http.StatusForbidden {
+		t.Errorf("without sha256 = %d", code)
+	}
+	if code := cancel("bob", "?sha256="+sha256Hex([]byte("other"))); code != http.StatusForbidden {
+		t.Errorf("another sha256 = %d", code)
+	}
+	if code := cancel("bob", "?sha256=ABC"); code != http.StatusBadRequest {
+		t.Errorf("malformed sha256 = %d", code)
+	}
+	if code := cancel("carol", "?sha256="+sha256Hex(data)); code != http.StatusForbidden {
+		t.Errorf("a reader = %d", code)
+	}
+	if r := e.reservation("alice", id); r == nil || r.State != reservations.StateRegistered {
+		t.Fatalf("before: %+v", r)
+	}
+	if code := cancel("bob", "?sha256="+sha256Hex(data)); code != http.StatusNoContent {
+		t.Errorf("with the sha256 = %d", code)
+	}
+	if r := e.reservation("alice", id); r == nil || r.State != reservations.StateCancelled {
+		t.Errorf("after: %+v", r)
+	}
+	if e.doBody(http.MethodPost, "/section/", "bob", `{"parent":"`+e.docID("guide")+`","name":"staged.png"}`).Code != http.StatusOK {
+		t.Error("the path is still reserved")
+	}
+
+	// only pending files: a rejected registration stays for its uploader
+	rejected := newReservationID(t)
+	if r := e.register("alice", fileItem(rejected, "guide/x.md", data))[0]; r.State != reservations.StateRejected {
+		t.Fatalf("register: %+v", r)
+	}
+	id = rejected
+	if code := cancel("bob", "?sha256="+sha256Hex(data)); code != http.StatusForbidden {
+		t.Errorf("a rejected registration = %d", code)
 	}
 }
 

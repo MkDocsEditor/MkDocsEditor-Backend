@@ -184,6 +184,7 @@ All of them are `GET`, so readers may call them.
 | `/resource/{id}/backlinks/` | References to the resource |
 | `/references/broken/` | All broken references of the wiki |
 | `/references/unused-resources/` | Resources that no document and `mkdocs.yml` use |
+| `/references/resources/` | Resources that at least one document links to, with `pages` (how many) and `lastPageModtime` (the newest of them), newest first ([offline-resources.md](offline-resources.md) section 18) |
 
 **Backlinks** answer
 

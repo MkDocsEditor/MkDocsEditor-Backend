@@ -1,12 +1,9 @@
 package reservations
 
 import (
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"log"
 	"os"
@@ -66,10 +63,15 @@ type (
 		Received      *int64         `json:"received,omitempty"`
 		Resource      *wiki.Resource `json:"resource,omitempty"`
 		// Epoch and Heads are those of an adopted page: the client re-keys its copy with them
-		Epoch   string   `json:"epoch,omitempty"`
-		Heads   []string `json:"heads,omitempty"`
-		Reason  string   `json:"reason,omitempty"`
-		Message string   `json:"message,omitempty"`
+		Epoch string   `json:"epoch,omitempty"`
+		Heads []string `json:"heads,omitempty"`
+		// KeptBoth is set for a replace whose file had changed: the new version goes to Path
+		// next to it, and the links stay on that version. Recreated is set for a replace whose
+		// file had been deleted: the new version goes to its old path.
+		KeptBoth  *KeptBoth `json:"keptBoth,omitempty"`
+		Recreated bool      `json:"recreated,omitempty"`
+		Reason    string    `json:"reason,omitempty"`
+		Message   string    `json:"message,omitempty"`
 
 		// Type and RequestedPath are those of the item; Created is true when this call created
 		// the page or folder (for the commit and the feed); Recovered is true for a page adopted
@@ -94,6 +96,8 @@ type (
 		rejected  *rejection
 		// client is the checked state of a page
 		client *collab.ClientDocument
+		// hashes are those of the files a replace may target
+		hashes fileHashes
 	}
 )
 
@@ -220,8 +224,19 @@ func (m *Manager) validate(items []Item) error {
 		}
 		switch it.Mode {
 		case ModeCreate, "":
+			if it.Base != nil {
+				return invalid("item %d: base is only for mode replace", i)
+			}
 		case ModeReplace:
-			return invalid("item %d: replacing a file cannot be registered yet", i)
+			if it.Type != wiki.TypeResource {
+				return invalid("item %d: only files can be replaced", i)
+			}
+			if it.Base == nil || !sha256Pattern.MatchString(it.Base.SHA256) {
+				return invalid("item %d: a replace needs base.sha256, 64 lowercase hex digits", i)
+			}
+			if len(it.Documents) > 0 {
+				return invalid("item %d: a replace names no pages: the links stay as they are", i)
+			}
 		default:
 			return invalid("item %d: mode must be create or replace", i)
 		}
@@ -309,6 +324,12 @@ func (m *Manager) prepare(accountID string, it *Item, callPages map[string]bool)
 		if strings.HasSuffix(strings.ToLower(it.Path), wiki.MarkdownFileExtension) {
 			p.rejected = reject(ReasonInvalidName, "a file cannot be a page (.md)")
 			return p
+		}
+		if mode, _ := itemMode(it); mode == ModeReplace {
+			// a repeated registration of a pending or done replace decides nothing again
+			if cur := m.get(it.ReservationID); cur == nil || !cur.pending() && cur.State != StateDone {
+				p.hashes = m.hashReplace(it.Path)
+			}
 		}
 	}
 	for _, d := range it.Documents {
@@ -449,7 +470,10 @@ func (m *Manager) place(accountID string, device string, it *Item, p *prepared) 
 		return &Result{ReservationID: it.ReservationID, State: StateRejected, Reason: ReasonForeignReservation,
 			Message: "the reservation id belongs to another account"}, false
 	}
-	changed := existing != nil && (existing.SHA256 != it.SHA256 || existing.Size != it.Size)
+	mode, base := itemMode(it)
+	otherFile := existing != nil && (existing.SHA256 != it.SHA256 || existing.Size != it.Size)
+	otherBase := existing != nil && (existingMode(existing) != mode || existing.Base != base)
+	changed := otherFile || otherBase
 	if changed && (existing.State == StateDone || existing.pending() && existing.Received > 0) {
 		received := existing.Received
 		return &Result{ReservationID: it.ReservationID, State: StateRejected, Reason: ReasonChanged, Received: &received,
@@ -471,6 +495,8 @@ func (m *Manager) place(accountID string, device string, it *Item, p *prepared) 
 		MimeType:      it.MimeType,
 		Device:        device,
 		Documents:     p.documents,
+		Mode:          mode,
+		Base:          base,
 		CreatedAt:     now,
 		UpdatedAt:     now,
 	}
@@ -486,9 +512,10 @@ func (m *Manager) place(accountID string, device string, it *Item, p *prepared) 
 	if rej != nil {
 		return m.storeRejection(r, current, rej), false
 	}
-	if existing != nil && existing.pending() {
+	if existing != nil && existing.pending() && !otherBase {
 		// a repeated registration: the reservation stays, with the newest metadata
 		r.Path, r.State, r.Received, r.Renamed = existing.Path, existing.State, existing.Received, existing.Renamed
+		r.Outcome, r.KeptBoth = existing.Outcome, existing.KeptBoth
 		if existing.Received > 0 {
 			r.SHA256, r.Size = existing.SHA256, existing.Size
 		}
@@ -496,6 +523,9 @@ func (m *Manager) place(accountID string, device string, it *Item, p *prepared) 
 	}
 
 	// a new reservation, or a new try of a rejected, expired or cancelled one
+	if mode == ModeReplace {
+		return m.placeReplace(r, current, it, p.hashes)
+	}
 	decision, rej := m.decidePath(m.mapAccountFolders(accountID, it.Path), it.SHA256, it.Size, r.ReservationID, 1, nil)
 	if rej != nil {
 		return m.storeRejection(r, current, rej), decision.created
@@ -569,6 +599,13 @@ func (m *Manager) result(r *Reservation) *Result {
 		res.Received = &received
 	case StateRejected:
 		return res
+	}
+	if r.Mode == ModeReplace {
+		if r.Outcome == OutcomeKeptBoth && r.KeptBoth != nil {
+			kb := *r.KeptBoth
+			res.KeptBoth = &kb
+		}
+		res.Recreated = r.Outcome == OutcomeRecreated
 	}
 	if r.Type == wiki.TypeDocument {
 		// the page may have moved alone since, or have been deleted: then no id is given, which
@@ -695,7 +732,7 @@ func (m *Manager) decidePath(requested string, sha string, size int64, except st
 			info, err := os.Lstat(abs)
 			if err == nil {
 				// only a file of the same size is hashed: this runs under fsLock
-				if i == 1 && info.Mode().IsRegular() && sha != "" && info.Size() == size && fileHash(abs) == sha {
+				if i == 1 && info.Mode().IsRegular() && sha != "" && info.Size() == size && hasSHA256(abs, sha) {
 					return pathDecision{path: p, done: true}, nil
 				}
 				continue
@@ -795,20 +832,14 @@ func (m *Manager) mkdirAll(rel string) error {
 	return os.MkdirAll(abs, 0o755)
 }
 
-// fileHash returns the sha256 of a file in hex, "" if it cannot be read
-func fileHash(p string) string {
-	f, err := os.Open(p)
+// hasSHA256 reports whether the file at p has the sha256; a file that cannot be read has not
+func hasSHA256(p string, sha string) bool {
+	got, err := wiki.FileSHA256(p)
 	if err != nil {
 		log.Printf("Unable to hash %s: %v", p, err)
-		return ""
+		return false
 	}
-	defer func() { _ = f.Close() }()
-	h := sha256.New()
-	if _, err = io.Copy(h, f); err != nil {
-		log.Printf("Unable to hash %s: %v", p, err)
-		return ""
-	}
-	return hex.EncodeToString(h.Sum(nil))
+	return got == sha
 }
 
 // cleanDevice makes a device name plain text of at most 64 characters

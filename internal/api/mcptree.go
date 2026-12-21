@@ -393,7 +393,7 @@ func (t *mcpTools) deleteItem(id, itemType string, force bool, broken *Backlinks
 	if err := t.allowWrite(); err != nil {
 		return nil, nil, err
 	}
-	p, err := t.rs.deleteItemAs(t.caller.user, id, itemType, force)
+	p, err := t.rs.deleteItemAs(t.caller.user, id, itemType, force, nil)
 	if errors.Is(err, collab.ErrDocumentInUse) {
 		return nil, nil, errors.New("people have the page open: pass force to delete it anyway")
 	}
