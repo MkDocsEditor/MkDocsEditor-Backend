@@ -82,6 +82,7 @@ func (e *syncEnv) start() {
 		e.t.Fatal(err)
 	}
 	ss.FlushDelay = 50 * time.Millisecond
+	ss.SetRenameDelay(20 * time.Millisecond)
 	e.ss = ss
 	e.rs, err = NewRestService(configuration.CurrentConfig.Server, e.tm, ss, e.authn)
 	if err != nil {

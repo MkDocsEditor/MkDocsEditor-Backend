@@ -239,7 +239,7 @@ func (m *Manager) complete(r *Reservation) (*Upload, error) {
 	m.mu.Lock()
 	err = m.saveLocked(cur)
 	var pages []string
-	if err == nil && cur.Renamed {
+	if err == nil {
 		// links to the requested path and to the path of the registration get the final path
 		pages = m.recordRenamesLocked(cur, previous)
 	}

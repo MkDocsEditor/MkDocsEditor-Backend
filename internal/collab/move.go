@@ -548,6 +548,15 @@ func (s *SyncServer) moveOnDisk(op *moveOp, config *moveConfig, moved []MovedIte
 	if s.reservations != nil {
 		// the files on their way into the moved folder go along, see docs/offline-resources.md
 		s.reservations.Move(op.oldRel, op.newRel)
+		// rename records read links of a moved page from its old path only if they are older
+		for _, m := range moved {
+			if m.Type != wiki.TypeDocument {
+				continue
+			}
+			if meta := s.store.Meta(m.NewPath); meta != nil {
+				s.reservations.PageMoved(meta.UUID)
+			}
+		}
 	}
 	return nil
 }

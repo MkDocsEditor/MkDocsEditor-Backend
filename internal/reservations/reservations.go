@@ -264,7 +264,7 @@ type Manager struct {
 	mu    sync.Mutex
 	items map[string]*Reservation
 	// renames are the rename records, see renames.go
-	renames map[renameKey]*collab.RenameRecord
+	renames map[string]map[renameKey]*collab.RenameRecord
 	// reserved maps the paths of pending reservations to their ids
 	reserved map[string]string
 
@@ -303,15 +303,17 @@ CREATE TABLE reservations (
 	// 2: the rename records
 	`
 CREATE TABLE rename_records (
-	page_uuid      TEXT NOT NULL,
-	reservation_id TEXT NOT NULL,
-	actor_id       TEXT NOT NULL,
-	page_path      TEXT NOT NULL DEFAULT '',
-	from_paths     TEXT NOT NULL DEFAULT '[]',
-	earlier_paths  TEXT NOT NULL DEFAULT '[]',
-	final_path     TEXT NOT NULL,
-	heads          TEXT NOT NULL DEFAULT '[]',
-	ranges         TEXT NOT NULL DEFAULT '[]',
+	page_uuid       TEXT NOT NULL,
+	reservation_id  TEXT NOT NULL,
+	actor_id        TEXT NOT NULL,
+	page_path       TEXT NOT NULL DEFAULT '',
+	page_moved      INTEGER NOT NULL DEFAULT 0,
+	page_path_heads TEXT NOT NULL DEFAULT '[]',
+	from_paths      TEXT NOT NULL DEFAULT '[]',
+	earlier_paths   TEXT NOT NULL DEFAULT '[]',
+	final_path      TEXT NOT NULL,
+	heads           TEXT NOT NULL DEFAULT '[]',
+	ranges          TEXT NOT NULL DEFAULT '[]',
 	PRIMARY KEY (page_uuid, reservation_id, actor_id)
 );
 `,
@@ -356,7 +358,7 @@ func open(stateDir string, tm *wiki.TreeManager, sync Collab, cfg Config, now fu
 		now:      now,
 		items:    map[string]*Reservation{},
 		reserved: map[string]string{},
-		renames:  map[renameKey]*collab.RenameRecord{},
+		renames:  map[string]map[renameKey]*collab.RenameRecord{},
 		stop:     make(chan struct{}),
 		done:     make(chan struct{}),
 	}

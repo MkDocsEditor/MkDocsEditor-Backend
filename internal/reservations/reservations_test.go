@@ -511,16 +511,60 @@ func TestRenameRecords(t *testing.T) {
 		t.Errorf("after a restart: %+v, want %+v", got, records)
 	}
 
-	// cancelled: the records are inactive and the cleanup drops them
+	// a page move: links are read from the old page path only if they are older
+	e.m.PageMoved(page)
+	if got := e.m.RenameRecords(page); !got[0].PageMoved || got[0].PagePathHeads != nil {
+		t.Errorf("after the page move: %+v", got[0])
+	}
+	if pages := e.m.RenamePages(); !slices.Equal(pages, []string{page}) {
+		t.Errorf("RenamePages = %v", pages)
+	}
+
+	// cancelled: the records are inactive, but stay with the registration
 	if err = e.m.Cancel("bob", false, id1); err != nil {
 		t.Fatal(err)
 	}
-	if got := e.m.RenameRecords(page); len(got) != 0 || e.m.RenamedFrom(page, "guide/image.png") {
+	if got := e.m.RenameRecords(page); len(got) != 0 || e.m.RenamedFrom(page, "guide/image.png") || len(e.m.RenamePages()) != 0 {
 		t.Errorf("after the cancel: %+v", got)
 	}
 	e.m.cleanup()
+	if len(e.m.renames[page]) != 2 {
+		t.Fatalf("the cleanup dropped the records of a cancelled registration: %+v", e.m.renames)
+	}
+	// a new try of the same reservationId continues them: the earlier final path stays covered,
+	// also when the file now gets the requested path itself
+	if err := os.Remove(filepath.Join(e.project, "docs", "guide", "image.png")); err != nil {
+		t.Fatal(err)
+	}
+	e.tm.CreateItemTree()
+	e.sync.scheduled = nil
+	item.Path = "Handbuch/image.png"
+	res, err = e.m.Register("bob", &RegisterRequest{Items: []Item{item}})
+	if err != nil || res[0].Path != "Handbuch/image.png" || res[0].Renamed {
+		t.Fatalf("new try = %+v %v", res, err)
+	}
+	// both records, also the one of the actor the new try does not name
+	records = e.m.RenameRecords(page)
+	for _, r := range records {
+		if r.Final != "Handbuch/image.png" || slices.Contains(r.From, "Handbuch/image.png") || !slices.Contains(r.Earlier, "Handbuch/image-2.png") {
+			t.Errorf("after the new try: %+v", r)
+		}
+	}
+	if len(records) != 2 {
+		t.Errorf("records after the new try: %+v", records)
+	}
+	if !slices.Contains(e.sync.scheduled, page) {
+		t.Errorf("the page was not scheduled after the new try: %v", e.sync.scheduled)
+	}
+
+	// the records go with the registration
+	if err = e.m.Cancel("bob", false, id1); err != nil {
+		t.Fatal(err)
+	}
+	e.clock = e.clock.Add(Retention + time.Hour)
+	e.m.cleanup()
 	if len(e.m.renames) != 0 {
-		t.Errorf("left after the cleanup: %+v", e.m.renames)
+		t.Errorf("left after the registration went: %+v", e.m.renames)
 	}
 }
 

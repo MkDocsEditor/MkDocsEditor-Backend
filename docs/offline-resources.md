@@ -501,12 +501,21 @@ legitimate item, with links to it that are correct. So the rewrite is scoped tig
 - only in the pages listed in `documents` (by state uuid, so moves of the page do not matter);
 - only links whose destination resolves to the requested path (or where a move took it,
   section 9);
-- only links whose destination characters were all inserted by the listed `actorId` of that
-  page (the actor of the session that inserted the link; on web every tab has its own) or by
-  actors of the server's pseudo-user (a server rewrite in between, such as a folder
-  move, leaves server characters in the destination). A link to the same path typed on the same
-  account's laptop has another actor id and stays, and so does everything under
-  `server.auth.disabled`.
+- only links with at least one destination character inserted by the listed `actorId` of that
+  page (the actor of the session that inserted the link; on web every tab has its own), and all
+  others by that actor or by actors of the server's pseudo-user (a server rewrite in between,
+  such as a folder move or an earlier run, leaves server characters in the destination). The
+  text a page had when the server first loaded it, and text replaced over the API, are written
+  by server actors too: a link without a character of the actor, like one that was in the file
+  before, is never the actor's. A link to the same path typed on the same account's laptop has
+  another actor id and stays, and so does everything under `server.auth.disabled`.
+
+**Known limit:** the first run looks at every link of the actor in the page, also one the same
+actor wrote earlier, online, to the legitimate file at the requested path. That needs the same
+session (web: the same tab; Android: the same page on the same device) to have linked the other
+file at exactly that path before going offline and adding its own file there; offline names
+carry four random hex digits, so this is rare. Narrowing it would need the heads of the page at
+the moment the client staged the file, which clients do not send.
 
 **What it writes:** the destination that points from the page's current path to the final path,
 built like the late fix (`references.RewriteDestination` + `EscapeReplacement`), keeping the
@@ -518,23 +527,35 @@ used for this: it skips links that are broken, which these are until the item ex
 - A **rename record** is stored per (page uuid, `reservationId`, `actorId`), in the
   reservations database: the requested path (and where folder moves took it), earlier final
   paths, the final path, and the page's path as the client knew it (its relative links are
-  written from there; a link is also matched from the page's current path). Records are created
-  at registration and at completion when a path changes; a repeated registration with a new
-  actor (after an epoch rebase) adds that actor's record. A rename at completion adds the old
-  final path to the earlier ones, so links the worker wrote before are rewritten again.
+  written from there). Records are created at registration and at completion when a path
+  changes; a repeated registration with a new actor (after an epoch rebase) adds that actor's
+  record. A rename at completion, or a new try of the same `reservationId` at another path,
+  moves the old final path to the earlier ones in every record of the reservation, so links the
+  worker wrote before are rewritten again.
+- **Which path a link is read from:** the page's current path, and the path the client knew
+  the page by (when they differ) only for a link that does not mean an existing or reserved
+  item from the current path. After the page moves (after the registration), the old path only
+  holds for links that were in the page before the move: the worker notes the heads of the page
+  when it sees the move, and a link the actor types later is read from the new path only.
 - A background worker in `collab` applies the records of a page: at registration (it loads the
   page if nobody has it open), after the page receives changes from that actor, at completion,
-  and after a folder move changed a record. It takes the session lock, computes the authorship
-  of the current text (inline for up to 100 new changes, otherwise it waits for the authorship
-  snapshot job and runs again), finds the matching links, applies them as one server change
-  ("update links to uploads the server renamed"), and stores the rewritten ranges and the heads
-  in the record.
+  after a move changed a record or the page, and for every page with active records at startup
+  (a link that arrived before a restart is not lost). A page runs about a second after it was
+  scheduled, so a burst of sync messages leads to one run. The worker locks an open session
+  without the lock of the sync server. It computes the authorship of the current text (inline
+  for up to 100 new changes; otherwise a goroutine waits for the authorship snapshot job and
+  schedules the page again, so other pages do not wait), finds the matching links, applies them
+  as one server change ("update links to uploads the server renamed"), and stores the rewritten
+  ranges and the heads in the record.
 - **No re-checks.** A rewritten link points to the final path and never matches again. Later runs
   only look at links inserted after the stored heads, which covers a link the user pasted again.
-  If authorship is not available, the worker keeps the page dirty and retries; it never rewrites
-  unscoped.
-- A rename record stays active while its file is pending and until 30 days after it is done;
-  cancelled, rejected and expired registrations end it, and the cleanup removes it.
+  If authorship is not available or the page cannot be read or changed, the worker tries the
+  page again after 5 seconds, doubling the wait after each failure in a row up to 30 minutes;
+  it never rewrites unscoped.
+- A rename record stays active while its file is pending and until 30 days after it is done.
+  The records of a cancelled, rejected or expired registration are inactive but stay with it,
+  so a new try of the same `reservationId` continues them; the cleanup removes them with the
+  registration, or 30 days after the file is done.
 
 The worker does not run inside `flushLocked`: the late fix there stays as it is (section 9).
 
@@ -755,7 +776,8 @@ them.
   `reservationId` → final path, id and sha256 for 90 days, so late retries are answered `done`.
 - On start, the server deletes partial files without a registration and resets registrations
   without their partial file to `received: 0`.
-- Rename records stay active until 30 days after the item is done.
+- Rename records stay active until 30 days after the item is done. The records of a cancelled,
+  rejected or expired registration stay inactive with it (section 8).
 - Clients drop staged items only after `done` (section 4). A rejected item stays until the user
   acts, listed in the uploads screen.
 

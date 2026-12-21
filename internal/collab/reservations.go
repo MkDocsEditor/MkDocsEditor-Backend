@@ -36,12 +36,17 @@ type Reservations interface {
 	RenamedFrom(pageUUID string, relPath string) bool
 	// HasRenameActor reports whether the page has an active rename record of one of the actors
 	HasRenameActor(pageUUID string, actors []string) bool
+	// RenamePages returns the pages with active rename records
+	RenamePages() []string
+	// PageMoved notes that a page moved, for its rename records. Caller holds s.mu and fsLock.
+	PageMoved(pageUUID string)
 }
 
 // SetReservations connects the reservations: moves take them along and the late fix leaves
 // links to reserved paths alone. Call it before serving requests.
 func (s *SyncServer) SetReservations(r Reservations) {
 	s.reservations = r
+	s.scheduleAllRenames()
 }
 
 // isReserved reports whether a file is on its way to the path

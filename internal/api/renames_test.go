@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/collab"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/reservations"
@@ -228,4 +229,85 @@ func TestRenameRecordSurvivesRestart(t *testing.T) {
 	b.appendText("![Beet](guide/beet.png)\n")
 	b.connect(e.docID("index.md"))
 	b.waitFor("the rewrite", func() bool { return b.textLocked() == "# Home\n![Beet](guide/beet-2.png)\n" })
+}
+
+// A link that was in the file before the server first loaded the page is written by the
+// server's import, not by the uploader: it stays, also at a rename at completion (a full scan)
+func TestRenameLeavesImportedLinksAlone(t *testing.T) {
+	e := newSyncEnv(t)
+	e.putOnDisk("guide/beet.png", "Anna's beet")
+	e.writeFile("index.md", "# Home\nAnna's: ![Beet](guide/beet.png)\n")
+	e.tm.CreateItemTree()
+	b := newTestClient(t, e, "bob")
+	b.connect(e.docID("index.md"))
+	b.appendText("Bob's: ![Beet](guide/beet.png)\n")
+	data := []byte("bob's beet")
+	id := newReservationID(t)
+	e.register("bob", fileItem(id, "guide/beet.png", data, pageLink(e, b, "guide/beet.png")))
+	want := "# Home\nAnna's: ![Beet](guide/beet.png)\nBob's: ![Beet](guide/beet-2.png)\n"
+	b.waitFor("the rewrite", func() bool { return b.textLocked() == want })
+
+	e.putOnDisk("guide/beet-2.png", "from git pull")
+	e.upload("bob", id, data)
+	want = "# Home\nAnna's: ![Beet](guide/beet.png)\nBob's: ![Beet](guide/beet-3.png)\n"
+	b.waitFor("the rewrite at completion", func() bool { return b.textLocked() == want })
+	b.settle()
+	if got := b.text(); got != want {
+		t.Errorf("text = %q, want %q", got, want)
+	}
+}
+
+// A link that reached the server before a restart, and was not rewritten yet, is rewritten after
+// it: the worker looks at every page with active records at startup
+func TestRenameAfterRestart(t *testing.T) {
+	e := newSyncEnv(t)
+	e.putOnDisk("guide/beet.png", "someone else's beet")
+	// the worker does not get to the page before the restart
+	e.ss.SetRenameDelay(time.Hour)
+	b := newTestClient(t, e, "bob")
+	b.connect(e.docID("index.md"))
+	b.disconnect()
+	data := []byte("bob's beet")
+	id := newReservationID(t)
+	e.register("bob", fileItem(id, "guide/beet.png", data, pageLink(e, b, "guide/beet.png")))
+	b.appendText("![Beet](guide/beet.png)\n")
+	b.connect(e.docID("index.md"))
+	eventually(t, "the link in the file", func() bool { return e.readFile("index.md") == "# Home\n![Beet](guide/beet.png)\n" })
+	e.upload("bob", id, data)
+	b.disconnect()
+
+	e.restart()
+	eventually(t, "the rewrite after the restart", func() bool { return e.readFile("index.md") == "# Home\n![Beet](guide/beet-2.png)\n" })
+}
+
+// After the page moved, a new link of the same actor is read from the page's new path only: one
+// that would mean the requested path from the old path stays
+func TestRenameNewLinkAfterPageMove(t *testing.T) {
+	e := newSyncEnv(t)
+	e.putOnDisk("garten/bilder/x.png", "someone else's")
+	e.writeFile("garten/beete.md", "# Beete\n")
+	if err := os.MkdirAll(filepath.Join(e.project, "docs", "haus"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e.tm.CreateItemTree()
+	b := newTestClient(t, e, "bob")
+	b.connect(e.docID("garten/beete.md"))
+	b.appendText("![X](bilder/x.png)\n")
+	link := reservations.DocumentLink{ID: e.docID("garten/beete.md"), Epoch: b.epoch, ActorID: b.actorID, Path: "garten/beete.md", Destination: "bilder/x.png"}
+	e.register("bob", fileItem(newReservationID(t), "garten/bilder/x.png", []byte("bob's"), link))
+	b.waitFor("the rewrite", func() bool { return b.textLocked() == "# Beete\n![X](bilder/x-2.png)\n" })
+
+	e.postMove("alice", collab.MoveRequest{Type: wiki.TypeDocument, ID: e.docID("garten/beete.md"), Parent: e.docID("haus")})
+	newID := waitRenamed(t, b)
+	// the worker notes the heads of the move
+	b.settle()
+	b.connect(newID)
+	b.waitFor("the moved link", func() bool { return b.textLocked() == "# Beete\n![X](../garten/bilder/x-2.png)\n" })
+	b.appendText("![Neu](bilder/x.png)\n")
+	want := "# Beete\n![X](../garten/bilder/x-2.png)\n![Neu](bilder/x.png)\n"
+	eventually(t, "the file", func() bool { return e.readFile("haus/beete.md") == want })
+	b.settle()
+	if got := b.text(); got != want {
+		t.Errorf("text = %q, want %q", got, want)
+	}
 }

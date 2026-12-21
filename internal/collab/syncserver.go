@@ -171,7 +171,7 @@ func NewSyncServer(treeManager *wiki.TreeManager, authenticator *auth.Service, s
 		onlineChanges:         make(chan struct{}, 1),
 		feedChanges:           make(chan struct{}, 1),
 		reservationChanges:    make(chan struct{}, 1),
-		renames:               renameQueue{pages: map[string]struct{}{}, wake: make(chan struct{}, 1)},
+		renames:               newRenameQueue(),
 		renamesDone:           make(chan struct{}),
 		eventsDone:            make(chan struct{}),
 	}

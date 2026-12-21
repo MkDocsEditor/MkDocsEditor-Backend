@@ -373,8 +373,9 @@ func (m *Manager) store(r *Reservation, current *Reservation) *Result {
 		return &Result{ReservationID: r.ReservationID, State: StateRejected, Reason: "internal", Message: "the server cannot store the registration"}
 	}
 	var pages []string
-	if r.Renamed && r.State != StateRejected {
-		// the client's links to the requested path get the final path, see section 8
+	if r.State != StateRejected {
+		// the client's links to the requested path get the final path, see section 8; a new
+		// try of an earlier registration updates its records
 		pages = m.recordRenamesLocked(r, "")
 	}
 	res := m.result(r)
