@@ -411,8 +411,9 @@ the text and lose the adopted history):
    happen), it logs the error, connects without a valid epoch and receives `initial-content`.
    Because its `serverHeads` are not usable, the rebase takes the server's text as the base
    (`base = loaded.content`), so the result is exactly the client's local text. The normal
-   rebase would not do: with `serverHeads = []` it takes the local text as the base, finds no
-   unsynced edits and drops every edit made after the adopted bytes. Changes others made to the
+   rebase would be wrong: with `serverHeads = []` it loses or duplicates the edits, depending on
+   the client (web takes the local text as the base and finds nothing unsynced; Android reads
+   `""` at the empty heads and inserts the whole text again). Changes others made to the
    new page in that moment would be overwritten, which is accepted for a case that should not
    happen. Both clients add this branch to their rebase with a flag "serverHeads unusable",
    never through the empty-heads shortcut;
@@ -991,7 +992,8 @@ every connect, its timeout and stay-open rule; resume; re-keying after a rename 
 a reservation; a staged file is not dropped on a path match without `done`; a page created offline,
 re-keyed with epoch and heads from the answer, syncs later edits without a rebase; a failed
 heads check falls back to the epoch rebase and the local text survives, including edits made
-after the adopted bytes (a unit test on both clients); a stored answer is applied by
+after the adopted bytes, and the empty heads never reach the text lookup (a unit test on both
+clients); a stored answer is applied by
 the next tab or app start that opens the copy; `local:` routes redirect after registration;
 discard after a lost answer finds the page on the server; tree refreshes keep the search entries
 of local pages; a local page open in a second tab is read-only (web); a lost
