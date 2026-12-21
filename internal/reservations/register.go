@@ -222,10 +222,13 @@ func (m *Manager) prepare(accountID string, it *Item) *prepared {
 			}
 			log.Printf("Unable to bind actor %s: %v", d.ActorID, err)
 		}
+		d.CurrentPath, d.PageUUID = "", ""
 		if d.UUID != "" {
-			d.CurrentPath, _ = m.sync.DocumentPathByUUID(d.UUID)
+			if p, ok := m.sync.DocumentPathByUUID(d.UUID); ok {
+				d.CurrentPath, d.PageUUID = p, d.UUID
+			}
 		} else {
-			d.CurrentPath, _ = m.sync.DocumentPathByID(d.ID, d.Epoch)
+			d.CurrentPath, d.PageUUID, _ = m.sync.DocumentByID(d.ID, d.Epoch)
 		}
 		if d.CurrentPath != "" {
 			found++
@@ -239,8 +242,8 @@ func (m *Manager) prepare(accountID string, it *Item) *prepared {
 }
 
 // recheckDocuments checks again, under fsLock, that the pages the item names are still there: one
-// deleted since prepare no longer counts. It returns page-deleted when none is left. Caller holds
-// fsLock.
+// that moved since prepare is found again by the uuid of its state, one deleted since no longer
+// counts. It returns page-deleted when none is left. Caller holds fsLock.
 func (m *Manager) recheckDocuments(p *prepared) *rejection {
 	if len(p.documents) == 0 {
 		return nil
@@ -248,8 +251,14 @@ func (m *Manager) recheckDocuments(p *prepared) *rejection {
 	found := 0
 	for i := range p.documents {
 		d := &p.documents[i]
-		if d.CurrentPath != "" && m.tm.GetDocument(m.tm.IDOfRelPath(d.CurrentPath)) == nil {
+		if d.CurrentPath != "" && !m.inTree(d.CurrentPath) {
 			d.CurrentPath = ""
+			if d.PageUUID != "" {
+				// the state store and the tree only: no lock of the sync server under fsLock
+				if p, ok := m.sync.DocumentPathByUUID(d.PageUUID); ok && m.inTree(p) {
+					d.CurrentPath = p
+				}
+			}
 		}
 		if d.CurrentPath != "" {
 			found++
@@ -259,6 +268,11 @@ func (m *Manager) recheckDocuments(p *prepared) *rejection {
 		return reject(ReasonPageDeleted, "every page that links to the file was deleted")
 	}
 	return nil
+}
+
+// inTree reports whether a page is in the tree
+func (m *Manager) inTree(relPath string) bool {
+	return m.tm.GetDocument(m.tm.IDOfRelPath(relPath)) != nil
 }
 
 // place decides the state of an item: the current state of a repeated registration, or a new

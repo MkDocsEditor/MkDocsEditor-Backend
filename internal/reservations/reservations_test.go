@@ -25,6 +25,8 @@ type fakeCollab struct {
 	changed int
 	// pages maps state uuids to paths
 	pages map[string]string
+	// moving maps state uuids to the paths of successive lookups: a page that moves meanwhile
+	moving map[string][]string
 }
 
 func (f *fakeCollab) BindActor(actorID string, accountID string) error {
@@ -46,11 +48,17 @@ func (f *fakeCollab) ActorOwner(actorID string) string {
 func (f *fakeCollab) DocumentPathByUUID(uuid string) (string, bool) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if paths := f.moving[uuid]; len(paths) > 0 {
+		if len(paths) > 1 {
+			f.moving[uuid] = paths[1:]
+		}
+		return paths[0], true
+	}
 	p, ok := f.pages[uuid]
 	return p, ok
 }
 
-func (f *fakeCollab) DocumentPathByID(string, string) (string, bool) { return "", false }
+func (f *fakeCollab) DocumentByID(string, string) (string, string, bool) { return "", "", false }
 func (f *fakeCollab) ResolveRedirect(string, string) (*references.ItemRef, collab.RedirectEntry, bool) {
 	return nil, collab.RedirectEntry{}, false
 }
@@ -367,6 +375,14 @@ func TestRegistrationChecksPagesUnderTheTreeLock(t *testing.T) {
 		SHA256: hashOf([]byte("a")), Size: 1, Documents: []DocumentLink{gone, there}}}})
 	if err != nil || res[0].State != StateRegistered {
 		t.Errorf("one page is there: %+v %v", res, err)
+	}
+	// a page that moved meanwhile is found again by its uuid
+	const moved = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	e.sync.moving = map[string][]string{moved: {"old/place.md", "index.md"}}
+	res, err = e.m.Register("bob", &RegisterRequest{Items: []Item{{ReservationID: id3, Type: wiki.TypeResource, Path: "c.png",
+		SHA256: hashOf([]byte("c")), Size: 1, Documents: []DocumentLink{{UUID: moved, ActorID: "bb22"}}}}})
+	if err != nil || res[0].State != StateRegistered {
+		t.Errorf("a page that moved: %+v %v", res, err)
 	}
 }
 

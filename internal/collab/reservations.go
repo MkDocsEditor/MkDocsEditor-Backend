@@ -61,7 +61,7 @@ func (s *SyncServer) ActorOwner(actorID string) string {
 }
 
 // DocumentPathByUUID returns the current path of the document whose active Automerge state has
-// the uuid. ok is false if the state is unknown or deleted.
+// the uuid. ok is false if the state is unknown or deleted. It does not take s.mu or fsLock.
 func (s *SyncServer) DocumentPathByUUID(uuid string) (string, bool) {
 	meta := s.store.ByUUID(uuid)
 	if meta == nil || s.treeManager.GetDocument(s.treeManager.IDOfRelPath(meta.Path)) == nil {
@@ -70,18 +70,25 @@ func (s *SyncServer) DocumentPathByUUID(uuid string) (string, bool) {
 	return meta.Path, true
 }
 
-// DocumentPathByID returns the current path of the document a client knows by id and epoch:
-// the document with the id if its state has the epoch, else where the redirect table says that
-// lineage went. ok is false if it was deleted. It takes s.mu, so it must not be called with
-// fsLock held.
-func (s *SyncServer) DocumentPathByID(id string, epoch string) (string, bool) {
+// DocumentByID returns the current path and the state uuid of the document a client knows by
+// id and epoch: the document with the id if its state has the epoch, else where the redirect
+// table says that lineage went. ok is false if it was deleted. It takes s.mu, so it must not be
+// called with fsLock held.
+func (s *SyncServer) DocumentByID(id string, epoch string) (string, string, bool) {
+	p := ""
 	if d := s.treeManager.GetDocument(id); d != nil && s.documentEpoch(d) == epoch {
-		return d.RelPath, true
+		p = d.RelPath
+	} else if item, _, ok := s.ResolveRedirect(id, epoch); ok && item.Type == wiki.TypeDocument {
+		p = item.Path
 	}
-	if item, _, ok := s.ResolveRedirect(id, epoch); ok && item.Type == wiki.TypeDocument {
-		return item.Path, true
+	if p == "" {
+		return "", "", false
 	}
-	return "", false
+	uuid := ""
+	if meta := s.store.Meta(p); meta != nil {
+		uuid = meta.UUID
+	}
+	return p, uuid, true
 }
 
 // reservationRedirects are the redirect entries of the reservations a move takes along. Caller

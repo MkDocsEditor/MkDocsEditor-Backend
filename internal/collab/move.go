@@ -251,10 +251,19 @@ func (s *SyncServer) validateMove(lookup *references.TreeLookup, req *MoveReques
 		return nil, badMove(MoveReasonIntoItself, "a section cannot be moved into itself or a section below it")
 	}
 	blocked := tm.BlockedPaths()
+	reserved := ""
 	for _, moved := range s.movedItems(lookup, &moveOp{itemType: req.Type, oldRel: oldRel, newRel: newRel}) {
 		if slices.Contains(blocked, moved.NewPath) {
 			return nil, badMove(MoveReasonBlacklisted, moved.NewPath+" is on the blacklist or an extra_css file")
 		}
+		if reserved == "" && s.isReserved(moved.NewPath) {
+			reserved = moved.NewPath
+		}
+	}
+	if reserved == "" && req.Type != wiki.TypeSection && s.reservations != nil && s.reservations.Blocks(newRel) {
+		// a file or page may not take the folder a pending file needs; a folder may, like
+		// CreateSection, as long as nothing it holds lands on a reserved path
+		reserved = newRel
 	}
 	if newRel == oldRel {
 		return nil, badMove(MoveReasonNoChange, "the item is already there")
@@ -263,10 +272,13 @@ func (s *SyncServer) validateMove(lookup *references.TreeLookup, req *MoveReques
 	oldAbs := filepath.Join(tm.RootPath(), filepath.FromSlash(oldRel))
 	if exists, err := wiki.FileExists(newAbs); err != nil {
 		return nil, err
-	} else if exists && !sameFile(oldAbs, newAbs) || s.reservations != nil && s.reservations.Blocks(newRel) {
-		// a reserved path is taken: a file is on its way there, see docs/offline-resources.md
+	} else if exists && !sameFile(oldAbs, newAbs) {
 		return nil, &MoveError{Kind: MoveConflict, Message: newRel + " already exists",
 			Details: map[string]any{"reason": MoveReasonExists, "path": newRel}}
+	} else if reserved != "" {
+		// a reserved path is taken: a file is on its way there, see docs/offline-resources.md
+		return nil, &MoveError{Kind: MoveConflict, Message: reserved + " is reserved for a file on its way",
+			Details: map[string]any{"reason": MoveReasonExists, "path": reserved}}
 	}
 
 	return &moveOp{

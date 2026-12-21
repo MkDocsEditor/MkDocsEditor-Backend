@@ -148,11 +148,12 @@ type Collab interface {
 	BindActor(actorID string, accountID string) error
 	// ActorOwner returns the subject of an actor id, "" if unbound
 	ActorOwner(actorID string) string
-	// DocumentPathByUUID returns the current path of the page with the active state uuid
+	// DocumentPathByUUID returns the current path of the page with the active state uuid. It
+	// takes neither the lock of the sync server nor fsLock.
 	DocumentPathByUUID(uuid string) (string, bool)
-	// DocumentPathByID returns the current path of the page with the id and epoch. It takes
-	// the lock of the sync server, so it is never called with fsLock held.
-	DocumentPathByID(id string, epoch string) (string, bool)
+	// DocumentByID returns the current path and the state uuid of the page with the id and
+	// epoch. It takes the lock of the sync server, so it is never called with fsLock held.
+	DocumentByID(id string, epoch string) (string, string, bool)
 	// ResolveRedirect returns where the item with an old id is now
 	ResolveRedirect(id string, epoch string) (*references.ItemRef, collab.RedirectEntry, bool)
 	// ReservationsChanged sends reservations-changed (debounced)
@@ -168,8 +169,10 @@ type DocumentLink struct {
 	ActorID     string `json:"actorId"`
 	Path        string `json:"path"`
 	Destination string `json:"destination"`
-	// CurrentPath is where the page was at the registration, set by the server
+	// CurrentPath is where the page was at the registration and PageUUID the uuid of its
+	// state, set by the server
 	CurrentPath string `json:"currentPath,omitempty"`
+	PageUUID    string `json:"pageUuid,omitempty"`
 }
 
 // Reservation is a registered item

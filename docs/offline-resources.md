@@ -545,8 +545,9 @@ creation through the tree manager refuses a reserved path with `ErrAlreadyExists
 pages also a path above one (where a reserved file needs its folder). A folder there may be
 created: someone may have deleted the empty folder a pending file needs. The hook is called with
 `fsLock` held, and the reservations package answers from memory without taking `fsLock` (Go
-mutexes are not reentrant). Move validation treats reserved paths, and paths above them, as
-taken (`MoveReasonExists`).
+mutexes are not reentrant). Move validation follows the same rule (`MoveReasonExists`): no
+moved item may land on a reserved path, and a file or page may not take the folder a pending
+file needs; a folder may be moved there.
 
 **Links to pending files move** like links to files that are there: the move engine's tree lookup
 (`references.TreeLookup.Pending`) treats reserved paths as existing targets. A page that moves

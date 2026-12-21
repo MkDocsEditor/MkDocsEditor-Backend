@@ -519,6 +519,28 @@ func TestReservationBlocksCreation(t *testing.T) {
 	if rec = e.doBody(http.MethodPost, "/section/", "alice", `{"parent":"`+guide+`","name":"needed"}`); rec.Code != http.StatusOK {
 		t.Errorf("POST /section/ of a needed folder = %d %s", rec.Code, rec.Body.String())
 	}
+
+	// a folder may also be moved there, unless something in it lands on the reserved path; a
+	// file may not
+	e.register("bob", fileItem(newReservationID(t), "neu/image.png", []byte("bytes")))
+	if err := os.Remove(filepath.Join(e.project, "docs", "neu")); err != nil {
+		t.Fatal(err)
+	}
+	e.tm.CreateItemTree()
+	move := func(body string) *httpRecorder { return e.doBody(http.MethodPost, "/move/", "alice", body) }
+	if rec = move(`{"type":"resource","id":"` + e.docID("guide/image.png") + `","parent":"` + wiki.RootSectionID + `","name":"neu"}`); rec.Code != http.StatusConflict {
+		t.Errorf("a file onto a needed folder = %d %s", rec.Code, rec.Body.String())
+	}
+	if rec = move(`{"type":"section","id":"` + guide + `","parent":"` + wiki.RootSectionID + `","name":"neu"}`); rec.Code != http.StatusConflict ||
+		errorReason(t, rec) != collab.MoveReasonExists || !strings.Contains(rec.Body.String(), "neu/image.png") {
+		t.Errorf("a folder whose image lands on the reserved path = %d %s", rec.Code, rec.Body.String())
+	}
+	if rec = e.doBody(http.MethodPost, "/section/", "alice", `{"parent":"`+wiki.RootSectionID+`","name":"empty"}`); rec.Code != http.StatusOK {
+		t.Fatalf("POST /section/: %d", rec.Code)
+	}
+	if rec = move(`{"type":"section","id":"` + e.docID("empty") + `","parent":"` + wiki.RootSectionID + `","name":"neu"}`); rec.Code != http.StatusOK {
+		t.Errorf("a folder onto a needed folder = %d %s", rec.Code, rec.Body.String())
+	}
 }
 
 // A folder move takes the reservations along: new path and id, a redirect, an event
