@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -27,6 +28,8 @@ type fakeCollab struct {
 	pages map[string]string
 	// moving maps state uuids to the paths of successive lookups: a page that moves meanwhile
 	moving map[string][]string
+	// scheduled are the pages the rename worker was asked to look at
+	scheduled []string
 }
 
 func (f *fakeCollab) BindActor(actorID string, accountID string) error {
@@ -59,6 +62,11 @@ func (f *fakeCollab) DocumentPathByUUID(uuid string) (string, bool) {
 }
 
 func (f *fakeCollab) DocumentByID(string, string) (string, string, bool) { return "", "", false }
+func (f *fakeCollab) ScheduleRenames(pageUUID string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.scheduled = append(f.scheduled, pageUUID)
+}
 func (f *fakeCollab) ResolveRedirect(string, string) (*references.ItemRef, collab.RedirectEntry, bool) {
 	return nil, collab.RedirectEntry{}, false
 }
@@ -431,5 +439,171 @@ func TestWithin(t *testing.T) {
 		if p, err := within(root, filepath.FromSlash(rel)); err == nil {
 			t.Errorf("%q: %s, want an error", rel, p)
 		}
+	}
+}
+
+// Rename records: one per page and actor of a renamed registration, mapped by folder moves,
+// kept across restarts, active while the file is pending and 30 days after it is done
+func TestRenameRecords(t *testing.T) {
+	e := newTestEnv(t)
+	const page = "0123456789abcdef0123456789abcdef"
+	e.sync.pages = map[string]string{page: "index.md"}
+	link := func(actor string) []DocumentLink {
+		return []DocumentLink{{UUID: page, ActorID: actor, Path: "index.md", Destination: "guide/image.png"}}
+	}
+	item := Item{ReservationID: id1, Type: wiki.TypeResource, Path: "guide/image.png", SHA256: hashOf([]byte("mine")), Size: 4, Documents: link("aa01")}
+	res, err := e.m.Register("bob", &RegisterRequest{Items: []Item{item}})
+	if err != nil || res[0].Path != "guide/image-2.png" || !res[0].Renamed {
+		t.Fatalf("registration = %+v %v", res, err)
+	}
+	records := e.m.RenameRecords(page)
+	if len(records) != 1 || records[0].ActorID != "aa01" || records[0].Final != "guide/image-2.png" ||
+		!slices.Equal(records[0].From, []string{"guide/image.png"}) || records[0].PagePath != "index.md" || records[0].Heads != nil {
+		t.Fatalf("records = %+v", records)
+	}
+	if !slices.Contains(e.sync.scheduled, page) {
+		t.Errorf("the page was not scheduled: %v", e.sync.scheduled)
+	}
+	// a repeated registration with the actor of a rebased page adds its record
+	item.Documents = link("aa02")
+	if _, err = e.m.Register("bob", &RegisterRequest{Items: []Item{item}}); err != nil {
+		t.Fatal(err)
+	}
+	if records = e.m.RenameRecords(page); len(records) != 2 {
+		t.Fatalf("records = %+v", records)
+	}
+	if !e.m.RenamedFrom(page, "guide/image.png") || e.m.RenamedFrom(page, "guide/image-2.png") || e.m.RenamedFrom("other", "guide/image.png") {
+		t.Error("RenamedFrom")
+	}
+	if !e.m.HasRenameActor(page, []string{"zz", "aa02"}) || e.m.HasRenameActor(page, []string{"zz"}) {
+		t.Error("HasRenameActor")
+	}
+
+	// a run of the worker is stored; one for paths that changed meanwhile is not
+	run := records[0]
+	run.Heads, run.Ranges = []string{"h1"}, []collab.TextRange{{Start: 3, End: 9}}
+	e.m.StoreRename(run)
+	stale := records[1]
+	stale.Final, stale.Heads = "guide/old.png", []string{"h1"}
+	e.m.StoreRename(stale)
+	records = e.m.RenameRecords(page)
+	if !slices.Equal(records[0].Heads, []string{"h1"}) || len(records[0].Ranges) != 1 || records[1].Heads != nil {
+		t.Errorf("after the runs: %+v", records)
+	}
+
+	// a folder move maps the paths and looks at every link again
+	e.sync.scheduled = nil
+	e.m.Move("guide", "Handbuch")
+	records = e.m.RenameRecords(page)
+	r := records[0]
+	if r.Final != "Handbuch/image-2.png" || !slices.Equal(r.From, []string{"guide/image.png", "Handbuch/image.png"}) ||
+		!slices.Equal(r.Earlier, []string{"guide/image-2.png"}) || r.Heads != nil || r.Ranges != nil {
+		t.Errorf("after the move: %+v", r)
+	}
+	if !slices.Contains(e.sync.scheduled, page) {
+		t.Errorf("the page was not scheduled after the move: %v", e.sync.scheduled)
+	}
+
+	e.reopen()
+	if got := e.m.RenameRecords(page); !slices.EqualFunc(got, records, func(a, b collab.RenameRecord) bool {
+		return a.Final == b.Final && slices.Equal(a.From, b.From) && slices.Equal(a.Earlier, b.Earlier) && a.ActorID == b.ActorID
+	}) {
+		t.Errorf("after a restart: %+v, want %+v", got, records)
+	}
+
+	// a page move: links are read from the old page path only if they are older
+	e.m.PageMoved(page, []string{"h1"})
+	if got := e.m.RenameRecords(page); !got[0].PageMoved || !slices.Equal(got[0].PagePathHeads, []string{"h1"}) {
+		t.Errorf("after the page move: %+v", got[0])
+	}
+	if pages := e.m.RenamePages(); !slices.Equal(pages, []string{page}) {
+		t.Errorf("RenamePages = %v", pages)
+	}
+
+	// cancelled: the records are inactive, but stay with the registration
+	if err = e.m.Cancel("bob", false, id1); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.m.RenameRecords(page); len(got) != 0 || e.m.RenamedFrom(page, "guide/image.png") || len(e.m.RenamePages()) != 0 {
+		t.Errorf("after the cancel: %+v", got)
+	}
+	e.m.cleanup()
+	if len(e.m.renames[page]) != 2 {
+		t.Fatalf("the cleanup dropped the records of a cancelled registration: %+v", e.m.renames)
+	}
+	// a new try of the same reservationId continues them: the earlier final path stays covered,
+	// also when the file now gets the requested path itself
+	if err := os.Remove(filepath.Join(e.project, "docs", "guide", "image.png")); err != nil {
+		t.Fatal(err)
+	}
+	e.tm.CreateItemTree()
+	e.sync.scheduled = nil
+	item.Path = "Handbuch/image.png"
+	res, err = e.m.Register("bob", &RegisterRequest{Items: []Item{item}})
+	if err != nil || res[0].Path != "Handbuch/image.png" || res[0].Renamed {
+		t.Fatalf("new try = %+v %v", res, err)
+	}
+	// both records, also the one of the actor the new try does not name
+	records = e.m.RenameRecords(page)
+	for _, r := range records {
+		if r.Final != "Handbuch/image.png" || slices.Contains(r.From, "Handbuch/image.png") || !slices.Contains(r.Earlier, "Handbuch/image-2.png") {
+			t.Errorf("after the new try: %+v", r)
+		}
+	}
+	if len(records) != 2 {
+		t.Errorf("records after the new try: %+v", records)
+	}
+	if !slices.Contains(e.sync.scheduled, page) {
+		t.Errorf("the page was not scheduled after the new try: %v", e.sync.scheduled)
+	}
+
+	// the records go with the registration
+	if err = e.m.Cancel("bob", false, id1); err != nil {
+		t.Fatal(err)
+	}
+	e.clock = e.clock.Add(Retention + time.Hour)
+	e.m.cleanup()
+	if len(e.m.renames) != 0 {
+		t.Errorf("left after the registration went: %+v", e.m.renames)
+	}
+}
+
+// A rename at completion adds the registered path to the earlier ones; the records stay active
+// for 30 days after the file is done
+func TestRenameRecordsAtCompletion(t *testing.T) {
+	e := newTestEnv(t)
+	const page = "0123456789abcdef0123456789abcdef"
+	e.sync.pages = map[string]string{page: "index.md"}
+	data := []byte("mine")
+	item := Item{ReservationID: id1, Type: wiki.TypeResource, Path: "guide/late.png", SHA256: hashOf(data), Size: 4,
+		Documents: []DocumentLink{{UUID: page, ActorID: "aa01", Path: "index.md"}}}
+	if res, err := e.m.Register("bob", &RegisterRequest{Items: []Item{item}}); err != nil || res[0].Renamed {
+		t.Fatalf("registration = %+v %v", res, err)
+	}
+	if got := e.m.RenameRecords(page); len(got) != 0 {
+		t.Errorf("records without a rename: %+v", got)
+	}
+	if err := os.WriteFile(filepath.Join(e.project, "docs", "guide", "late.png"), []byte("from git pull"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := e.m.Receive("bob", id1, nil, strings.NewReader(string(data))); err != nil {
+		t.Fatal(err)
+	}
+	records := e.m.RenameRecords(page)
+	if len(records) != 1 || records[0].Final != "guide/late-2.png" || !slices.Equal(records[0].From, []string{"guide/late.png"}) || len(records[0].Earlier) != 0 {
+		t.Fatalf("records = %+v", records)
+	}
+
+	e.clock = e.clock.Add(29 * 24 * time.Hour)
+	if len(e.m.RenameRecords(page)) != 1 {
+		t.Error("inactive before 30 days")
+	}
+	e.clock = e.clock.Add(2 * 24 * time.Hour)
+	if len(e.m.RenameRecords(page)) != 0 {
+		t.Error("active after 30 days")
+	}
+	e.m.cleanup()
+	if len(e.m.renames) != 0 {
+		t.Errorf("left after the cleanup: %+v", e.m.renames)
 	}
 }

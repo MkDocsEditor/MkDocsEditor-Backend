@@ -31,6 +31,9 @@ type (
 		Features        []string      `json:"features"`
 		// Push is set when the server sends Web Push messages
 		Push *PushInfo `json:"push"`
+		// MaxUploadBytes is the largest file the server takes (server.maxUploadBytes or its
+		// default), so clients can refuse a larger one before they stage it
+		MaxUploadBytes int64 `json:"maxUploadBytes"`
 	}
 
 	CreateDeviceLinkRequest struct {
@@ -170,6 +173,7 @@ func (rs *RestService) serverInfo(c *echo.Context) error {
 		Require2FA:      enabled && rs.authenticator.Require2FA(),
 		Features:        features,
 		Push:            rs.pushInfo(),
+		MaxUploadBytes:  rs.maxUploadBytes(),
 	}, jsonIndent)
 }
 

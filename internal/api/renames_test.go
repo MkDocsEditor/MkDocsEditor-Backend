@@ -1,0 +1,320 @@
+package api
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/collab"
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/reservations"
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
+)
+
+// Tests of the rename records and the rewrite worker, docs/offline-resources.md section 8
+
+// pageLink names the page index.md as the client c knows it in a registration
+func pageLink(e *syncEnv, c *testClient, destination string) reservations.DocumentLink {
+	return reservations.DocumentLink{ID: e.docID("index.md"), Epoch: c.epoch, ActorID: c.actorID, Path: "index.md", Destination: destination}
+}
+
+// putOnDisk writes a file into the wiki outside the server
+func (e *syncEnv) putOnDisk(rel string, content string) {
+	e.t.Helper()
+	if err := os.MkdirAll(filepath.Dir(filepath.Join(e.project, "docs", filepath.FromSlash(rel))), 0o755); err != nil {
+		e.t.Fatal(err)
+	}
+	e.writeFile(rel, content)
+	e.tm.CreateItemTree()
+}
+
+// A connected client of the page receives the rewrite of its link; the same account's link from
+// another actor stays
+func TestRenameRewritesLinksOfTheActor(t *testing.T) {
+	e := newSyncEnv(t)
+	e.putOnDisk("guide/beet.png", "someone else's beet")
+	b := newTestClient(t, e, "bob")
+	laptop := newTestClient(t, e, "bob")
+	b.connect(e.docID("index.md"))
+	laptop.connect(e.docID("index.md"))
+	b.appendText("Mine: ![Beet](guide/beet.png)\n")
+	b.waitFor("own edit", func() bool { return strings.Contains(b.textLocked(), "Mine") })
+	laptop.waitFor("bob's edit", func() bool { return strings.Contains(laptop.textLocked(), "Mine") })
+	laptop.appendText("Laptop: [same](guide/beet.png)\n")
+	b.waitFor("the laptop's edit", func() bool { return strings.Contains(b.textLocked(), "Laptop") })
+
+	data := []byte("bob's beet")
+	id := newReservationID(t)
+	res := e.register("bob", fileItem(id, "guide/beet.png", data, pageLink(e, b, "guide/beet.png")))[0]
+	if res.Path != "guide/beet-2.png" || !res.Renamed {
+		t.Fatalf("registration = %+v", res)
+	}
+	want := "# Home\nMine: ![Beet](guide/beet-2.png)\nLaptop: [same](guide/beet.png)\n"
+	b.waitFor("the rewrite", func() bool { return b.textLocked() == want })
+	laptop.waitFor("the rewrite", func() bool { return laptop.textLocked() == want })
+	eventually(t, "the file", func() bool { return e.readFile("index.md") == want })
+
+	e.upload("bob", id, data)
+	b.settle()
+	if got := b.text(); got != want {
+		t.Errorf("after completion: %q", got)
+	}
+}
+
+// A link that reaches the server after the registration is rewritten when it arrives, and so is
+// one pasted again later; a link the rewrite wrote is not touched again
+func TestRenameLinksArrivingLater(t *testing.T) {
+	e := newSyncEnv(t)
+	e.putOnDisk("guide/beet.png", "someone else's beet")
+	b := newTestClient(t, e, "bob")
+	b.connect(e.docID("index.md"))
+	b.disconnect()
+
+	id := newReservationID(t)
+	if res := e.register("bob", fileItem(id, "guide/beet.png", []byte("bob's beet"), pageLink(e, b, "guide/beet.png")))[0]; res.Path != "guide/beet-2.png" {
+		t.Fatalf("registration = %+v", res)
+	}
+	b.appendText("Offline: ![Beet](<guide/beet.png> \"title\"){ width=\"300\" }\n")
+	b.connect(e.docID("index.md"))
+	want := "# Home\nOffline: ![Beet](<guide/beet-2.png> \"title\"){ width=\"300\" }\n"
+	b.waitFor("the rewrite", func() bool { return b.textLocked() == want })
+
+	b.appendText("Again: ![Beet](guide/beet.png)\n")
+	want += "Again: ![Beet](guide/beet-2.png)\n"
+	b.waitFor("the second rewrite", func() bool { return b.textLocked() == want })
+	eventually(t, "the file", func() bool { return e.readFile("index.md") == want })
+}
+
+// With more than 100 changes since the last authorship, the worker waits for the authorship job
+// and rewrites the link then
+func TestRenameWaitsForTheAuthorship(t *testing.T) {
+	e := newSyncEnv(t)
+	e.putOnDisk("guide/beet.png", "someone else's beet")
+	b := newTestClient(t, e, "bob")
+	b.connect(e.docID("index.md"))
+	b.disconnect()
+	id := newReservationID(t)
+	e.register("bob", fileItem(id, "guide/beet.png", []byte("bob's beet"), pageLink(e, b, "guide/beet.png")))
+
+	for i := range 150 {
+		b.appendText(fmt.Sprintf("%d ", i))
+	}
+	b.appendText("\n![Beet](guide/beet.png)\n")
+	b.connect(e.docID("index.md"))
+	b.waitFor("the rewrite", func() bool { return strings.HasSuffix(b.textLocked(), "\n![Beet](guide/beet-2.png)\n") })
+}
+
+// A rename at completion rewrites the links again, also those the registration rewrite wrote
+// (their destination holds characters of the server)
+func TestRenameAtCompletionAfterRegistrationRename(t *testing.T) {
+	e := newSyncEnv(t)
+	e.putOnDisk("guide/beet.png", "someone else's beet")
+	b := newTestClient(t, e, "bob")
+	b.connect(e.docID("index.md"))
+	b.appendText("![Beet](guide/beet.png)\n")
+
+	data := []byte("bob's beet")
+	id := newReservationID(t)
+	e.register("bob", fileItem(id, "guide/beet.png", data, pageLink(e, b, "guide/beet.png")))
+	b.waitFor("the first rewrite", func() bool { return b.textLocked() == "# Home\n![Beet](guide/beet-2.png)\n" })
+
+	e.putOnDisk("guide/beet-2.png", "from git pull")
+	e.upload("bob", id, data)
+	if r := e.reservation("bob", id); r == nil || r.Path != "guide/beet-3.png" {
+		t.Fatalf("reservation = %+v", r)
+	}
+	b.waitFor("the second rewrite", func() bool { return b.textLocked() == "# Home\n![Beet](guide/beet-3.png)\n" })
+}
+
+// A file that appears at the reserved path before completion: the link gets the new name
+func TestRenameAtCompletion(t *testing.T) {
+	e := newSyncEnv(t)
+	b := newTestClient(t, e, "bob")
+	b.connect(e.docID("index.md"))
+	b.disconnect()
+	data := []byte("mine")
+	id := newReservationID(t)
+	if res := e.register("bob", fileItem(id, "guide/late.png", data, pageLink(e, b, "guide/late.png")))[0]; res.Renamed {
+		t.Fatalf("registration = %+v", res)
+	}
+	b.appendText("![Late](guide/late.png)\n")
+	b.connect(e.docID("index.md"))
+	b.settle()
+
+	e.putOnDisk("guide/late.png", "from git pull")
+	e.upload("bob", id, data)
+	b.waitFor("the rewrite", func() bool { return b.textLocked() == "# Home\n![Late](guide/late-2.png)\n" })
+}
+
+// The requested folder was moved before the registration: the file goes into the moved folder
+// and the link follows. The late fix leaves the requested path alone in the page, also for
+// another actor's link, while the rename record is active.
+func TestRenameIntoMovedFolder(t *testing.T) {
+	e := newSyncEnv(t)
+	b := newTestClient(t, e, "bob")
+	laptop := newTestClient(t, e, "bob")
+	b.connect(e.docID("index.md"))
+	b.disconnect()
+	laptop.connect(e.docID("index.md"))
+	laptop.disconnect()
+
+	// Alice moves the folder with guide/image.png; Bob's new image.png was meant for guide/
+	e.postMove("alice", collab.MoveRequest{Type: wiki.TypeSection, ID: e.docID("guide"), Parent: wiki.RootSectionID, Name: "Handbuch"})
+	id := newReservationID(t)
+	res := e.register("bob", fileItem(id, "guide/image.png", []byte("bob's image"), pageLink(e, b, "guide/image.png")))[0]
+	if res.Path != "Handbuch/image-2.png" || !res.Renamed {
+		t.Fatalf("registration = %+v", res)
+	}
+
+	b.appendText("Mine: ![Bild](guide/image.png)\n")
+	b.connect(e.docID("index.md"))
+	b.waitFor("the rewrite", func() bool { return b.textLocked() == "# Home\nMine: ![Bild](Handbuch/image-2.png)\n" })
+	laptop.appendText("Laptop: ![Bild](guide/image.png)\n")
+	laptop.connect(e.docID("index.md"))
+	// both lines were appended concurrently: their order is up to the merge
+	mine, other := "Mine: ![Bild](Handbuch/image-2.png)\n", "Laptop: ![Bild](guide/image.png)\n"
+	both := func(text string) bool {
+		return len(text) == len("# Home\n")+len(mine)+len(other) && strings.Contains(text, mine) && strings.Contains(text, other)
+	}
+	b.waitFor("the laptop's link", func() bool { return both(b.textLocked()) })
+	eventually(t, "the file", func() bool { return both(e.readFile("index.md")) })
+	b.settle()
+	if got := b.text(); !both(got) {
+		t.Errorf("text = %q", got)
+	}
+}
+
+// A folder move after the registration takes the rename record along: the rewritten link and a
+// new link to the requested path get the moved final path
+func TestRenameRecordMovesWithTheFolder(t *testing.T) {
+	e := newSyncEnv(t)
+	e.putOnDisk("guide/pics/new.png", "someone else's")
+	b := newTestClient(t, e, "bob")
+	b.connect(e.docID("index.md"))
+	b.appendText("![New](guide/pics/new.png)\n")
+	data := []byte("bob's")
+	id := newReservationID(t)
+	e.register("bob", fileItem(id, "guide/pics/new.png", data, pageLink(e, b, "guide/pics/new.png")))
+	b.waitFor("the rewrite", func() bool { return b.textLocked() == "# Home\n![New](guide/pics/new-2.png)\n" })
+	b.disconnect()
+
+	e.postMove("alice", collab.MoveRequest{Type: wiki.TypeSection, ID: e.docID("guide"), Parent: wiki.RootSectionID, Name: "Handbuch"})
+	b.appendText("Offline: ![New](guide/pics/new.png)\n")
+	b.connect(e.docID("index.md"))
+	want := "# Home\n![New](Handbuch/pics/new-2.png)\nOffline: ![New](Handbuch/pics/new-2.png)\n"
+	b.waitFor("the rewrites after the move", func() bool { return b.textLocked() == want })
+
+	e.upload("bob", id, data)
+	if e.readFile("Handbuch/pics/new-2.png") != string(data) {
+		t.Error("the file is not at the moved final path")
+	}
+	b.settle()
+	if got := b.text(); got != want {
+		t.Errorf("after completion: %q", got)
+	}
+}
+
+// The rename records survive a restart of the backend
+func TestRenameRecordSurvivesRestart(t *testing.T) {
+	e := newSyncEnv(t)
+	e.putOnDisk("guide/beet.png", "someone else's beet")
+	b := newTestClient(t, e, "bob")
+	b.connect(e.docID("index.md"))
+	b.disconnect()
+	e.register("bob", fileItem(newReservationID(t), "guide/beet.png", []byte("bob's beet"), pageLink(e, b, "guide/beet.png")))
+
+	e.restart()
+	b.appendText("![Beet](guide/beet.png)\n")
+	b.connect(e.docID("index.md"))
+	b.waitFor("the rewrite", func() bool { return b.textLocked() == "# Home\n![Beet](guide/beet-2.png)\n" })
+}
+
+// A link that was in the file before the server first loaded the page is written by the
+// server's import, not by the uploader: it stays, also at a rename at completion (a full scan)
+func TestRenameLeavesImportedLinksAlone(t *testing.T) {
+	e := newSyncEnv(t)
+	e.putOnDisk("guide/beet.png", "Anna's beet")
+	e.writeFile("index.md", "# Home\nAnna's: ![Beet](guide/beet.png)\n")
+	e.tm.CreateItemTree()
+	b := newTestClient(t, e, "bob")
+	b.connect(e.docID("index.md"))
+	b.appendText("Bob's: ![Beet](guide/beet.png)\n")
+	data := []byte("bob's beet")
+	id := newReservationID(t)
+	e.register("bob", fileItem(id, "guide/beet.png", data, pageLink(e, b, "guide/beet.png")))
+	want := "# Home\nAnna's: ![Beet](guide/beet.png)\nBob's: ![Beet](guide/beet-2.png)\n"
+	b.waitFor("the rewrite", func() bool { return b.textLocked() == want })
+
+	e.putOnDisk("guide/beet-2.png", "from git pull")
+	e.upload("bob", id, data)
+	want = "# Home\nAnna's: ![Beet](guide/beet.png)\nBob's: ![Beet](guide/beet-3.png)\n"
+	b.waitFor("the rewrite at completion", func() bool { return b.textLocked() == want })
+	b.settle()
+	if got := b.text(); got != want {
+		t.Errorf("text = %q, want %q", got, want)
+	}
+}
+
+// A link that reached the server before a restart, and was not rewritten yet, is rewritten after
+// it: the worker looks at every page with active records at startup
+func TestRenameAfterRestart(t *testing.T) {
+	e := newSyncEnv(t)
+	e.putOnDisk("guide/beet.png", "someone else's beet")
+	// the worker does not get to the page before the restart
+	e.ss.SetRenameDelay(time.Hour)
+	b := newTestClient(t, e, "bob")
+	b.connect(e.docID("index.md"))
+	b.disconnect()
+	data := []byte("bob's beet")
+	id := newReservationID(t)
+	e.register("bob", fileItem(id, "guide/beet.png", data, pageLink(e, b, "guide/beet.png")))
+	b.appendText("![Beet](guide/beet.png)\n")
+	b.connect(e.docID("index.md"))
+	eventually(t, "the link in the file", func() bool { return e.readFile("index.md") == "# Home\n![Beet](guide/beet.png)\n" })
+	e.upload("bob", id, data)
+	b.disconnect()
+
+	e.restart()
+	eventually(t, "the rewrite after the restart", func() bool { return e.readFile("index.md") == "# Home\n![Beet](guide/beet-2.png)\n" })
+}
+
+// After the page moved, a new link of the same actor is read from the page's new path only: one
+// that would mean the requested path from the old path stays
+func TestRenameNewLinkAfterPageMove(t *testing.T) {
+	e := newSyncEnv(t)
+	e.putOnDisk("garten/bilder/x.png", "someone else's")
+	e.writeFile("garten/beete.md", "# Beete\n")
+	if err := os.MkdirAll(filepath.Join(e.project, "docs", "haus"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e.tm.CreateItemTree()
+	b := newTestClient(t, e, "bob")
+	b.connect(e.docID("garten/beete.md"))
+	b.appendText("![X](bilder/x.png)\n")
+	link := reservations.DocumentLink{ID: e.docID("garten/beete.md"), Epoch: b.epoch, ActorID: b.actorID, Path: "garten/beete.md", Destination: "bilder/x.png"}
+	e.register("bob", fileItem(newReservationID(t), "garten/bilder/x.png", []byte("bob's"), link))
+	b.waitFor("the rewrite", func() bool { return b.textLocked() == "# Beete\n![X](bilder/x-2.png)\n" })
+
+	// the move notes the heads of the page itself: the worker does not run before the new link
+	e.ss.SetRenameDelay(time.Hour)
+	e.postMove("alice", collab.MoveRequest{Type: wiki.TypeDocument, ID: e.docID("garten/beete.md"), Parent: e.docID("haus")})
+	newID := waitRenamed(t, b)
+	b.connect(newID)
+	b.waitFor("the moved link", func() bool { return b.textLocked() == "# Beete\n![X](../garten/bilder/x-2.png)\n" })
+	b.appendText("![Neu](bilder/x.png)\n")
+	want := "# Beete\n![X](../garten/bilder/x-2.png)\n![Neu](bilder/x.png)\n"
+	eventually(t, "the new link on the server", func() bool { return strings.HasSuffix(e.serverText("haus/beete.md"), "![Neu](bilder/x.png)\n") })
+	_, uuid, ok := e.ss.DocumentByID(newID, b.epoch)
+	if !ok {
+		t.Fatal("the moved page is not found")
+	}
+	e.ss.SetRenameDelay(20 * time.Millisecond)
+	e.ss.ScheduleRenames(uuid)
+	eventually(t, "the file", func() bool { return e.readFile("haus/beete.md") == want })
+	b.settle()
+	if got := b.text(); got != want {
+		t.Errorf("text = %q, want %q", got, want)
+	}
+}

@@ -234,11 +234,18 @@ func (m *Manager) complete(r *Reservation) (*Upload, error) {
 	// the file is in the tree before the path is released: a late fix in between must not take
 	// a link to the path for the item that moved away from there
 	m.tm.CreateItemTree()
+	previous := cur.Path
 	cur.Path, cur.State, cur.Received, cur.Renamed, cur.UpdatedAt = target, StateDone, cur.Size, target != cur.RequestedPath, m.now().UTC()
 	m.mu.Lock()
 	err = m.saveLocked(cur)
+	var pages []string
+	if err == nil {
+		// links to the requested path and to the path of the registration get the final path
+		pages = m.recordRenamesLocked(cur, previous)
+	}
 	res := m.result(cur)
 	m.mu.Unlock()
+	m.schedule(pages)
 	res.Resource = m.tm.GetResource(res.ID)
 	m.tm.UnlockFS()
 	if err != nil {

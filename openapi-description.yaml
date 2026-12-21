@@ -6006,6 +6006,11 @@ components:
             vapidPublicKey:
               type: string
               description: "VAPID public key: the uncompressed P-256 point, base64url without padding"
+        maxUploadBytes:
+          type: integer
+          format: int64
+          minimum: 1
+          description: "The largest file the server takes, in bytes: server.maxUploadBytes, default 64 MiB. It applies to POST /resource/, upload URLs and files registered at /reservations/. Clients can refuse a larger file before they stage it. Older servers do not send it."
 
     DeviceLink:
       type: object

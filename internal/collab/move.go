@@ -256,14 +256,13 @@ func (s *SyncServer) validateMove(lookup *references.TreeLookup, req *MoveReques
 		if slices.Contains(blocked, moved.NewPath) {
 			return nil, badMove(MoveReasonBlacklisted, moved.NewPath+" is on the blacklist or an extra_css file")
 		}
-		if reserved == "" && s.isReserved(moved.NewPath) {
+		// a file or page may not take the folder a pending file needs, also inside a moved
+		// folder; a folder may, like CreateSection, as long as nothing it holds lands on a
+		// reserved path
+		if reserved == "" && (s.isReserved(moved.NewPath) ||
+			moved.Type != wiki.TypeSection && s.reservations != nil && s.reservations.Blocks(moved.NewPath)) {
 			reserved = moved.NewPath
 		}
-	}
-	if reserved == "" && req.Type != wiki.TypeSection && s.reservations != nil && s.reservations.Blocks(newRel) {
-		// a file or page may not take the folder a pending file needs; a folder may, like
-		// CreateSection, as long as nothing it holds lands on a reserved path
-		reserved = newRel
 	}
 	if newRel == oldRel {
 		return nil, badMove(MoveReasonNoChange, "the item is already there")
@@ -432,7 +431,7 @@ func (s *SyncServer) applyMoveLocked(op *moveOp, lookup *references.TreeLookup, 
 
 	changed, err := s.prepareSessionsLocked(sessions, op, lookup)
 	if err == nil {
-		err = s.moveOnDisk(op, config, result.Moved)
+		err = s.moveOnDisk(op, config, result.Moved, sessions)
 	}
 	if err != nil {
 		unlockSessions()
@@ -512,7 +511,7 @@ func (s *SyncServer) prepareSessionsLocked(sessions []*plannedDocument, op *move
 
 // moveOnDisk renames the item, moves its Automerge state, writes mkdocs.yml and records the
 // redirects. On failure everything that was done is undone.
-func (s *SyncServer) moveOnDisk(op *moveOp, config *moveConfig, moved []MovedItem) error {
+func (s *SyncServer) moveOnDisk(op *moveOp, config *moveConfig, moved []MovedItem, sessions []*plannedDocument) error {
 	// the rename: one rename(2), nothing changed before it
 	if err := os.Rename(op.oldAbs, op.newAbs); err != nil {
 		return err
@@ -548,8 +547,39 @@ func (s *SyncServer) moveOnDisk(op *moveOp, config *moveConfig, moved []MovedIte
 	if s.reservations != nil {
 		// the files on their way into the moved folder go along, see docs/offline-resources.md
 		s.reservations.Move(op.oldRel, op.newRel)
+		// rename records read links of a moved page from its old path only if they are older
+		for _, m := range moved {
+			if m.Type != wiki.TypeDocument {
+				continue
+			}
+			if meta := s.store.Meta(m.NewPath); meta != nil && s.reservations.HasRenameRecords(meta.UUID) {
+				s.reservations.PageMoved(meta.UUID, s.movedPageHeads(m, sessions))
+			}
+		}
 	}
 	return nil
+}
+
+// movedPageHeads returns the heads of a moved document at the move, for its rename records: those
+// of its open session (the move holds its lock), else those of its stored state. nil when the
+// state cannot be read: then no link of the page is read from its old path any more.
+func (s *SyncServer) movedPageHeads(m MovedItem, sessions []*plannedDocument) []string {
+	for _, pd := range sessions {
+		if pd.oldRel == m.OldPath {
+			return formatHeads(pd.session.doc.Heads())
+		}
+	}
+	_, saved, err := s.store.Load(m.NewPath)
+	if err != nil {
+		log.Printf("Unable to read the heads of %s for its rename records: %v", m.NewPath, err)
+		return nil
+	}
+	doc, err := automerge.Load(saved)
+	if err != nil {
+		log.Printf("Unable to read the heads of %s for its rename records: %v", m.NewPath, err)
+		return nil
+	}
+	return formatHeads(doc.Heads())
 }
 
 // finishSessionLocked moves a session to the new path of its document and merges the reference

@@ -292,6 +292,11 @@ var (
 		Name:      "reservation_renames_total",
 		Help:      "Registered items that got another path than requested, by when (registration, completion).",
 	}, []string{"when"})
+	ReservationLinkRewrites = factory.NewCounter(prometheus.CounterOpts{
+		Namespace: Namespace,
+		Name:      "reservation_link_rewrites_total",
+		Help:      "Links of uploaders that the rename worker pointed to the final path of a renamed file.",
+	})
 	ReservationRejections = factory.NewCounterVec(prometheus.CounterOpts{
 		Namespace: Namespace,
 		Name:      "reservation_rejections_total",
