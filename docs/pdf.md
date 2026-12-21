@@ -4,8 +4,8 @@ Status: draft for review, nothing implemented. Written by the backend session to
 Android and web sessions. Companion design: [offline-resources.md](offline-resources.md).
 
 Users want to hand a page to someone outside the wiki as a PDF: send it by messenger or mail,
-print it, keep it. The Android and web clients get a "Share as PDF" action wherever a page is
-shown. The PDF looks like the rendered view of the clients, and it works offline, because
+print it, keep it. The Android and web clients get a "Print / save as PDF…" action wherever a
+page is shown. The PDF looks like the rendered view of the clients, and it works offline, because
 MkDocsEditor has to be usable without the server (see [offline-resources.md](offline-resources.md)).
 
 ## Contents
@@ -57,8 +57,9 @@ Why this, and not a server renderer:
   links, and it relies on WebView software drawing, which Chromium deprecated (section 5).
   On web, `navigator.share` with a file would need a server-made PDF or a JS PDF generator.
 
-Both client sessions prefer a server PDF: Android for a direct share file and folder PDFs, web
-for the Web Share API on phones. Android's second choice, if the server is too heavy, is a JS PDF
+Android prefers a server PDF, for a direct share file and folder PDFs. Web, after its test,
+prefers client printing: a server PDF would only add file sharing on phone browsers, which is not
+a web target. Android's second choice, if the server is too heavy, is a JS PDF
 generator in the shared renderer bundle (pdfmake fed from the markdown-it tokens). It gives a
 direct, offline share file on both clients. The web session tested it, and it falls short (see
 "Test" below): a usable result needs a hand-written markdown-it → pdfmake mapping, which is a
@@ -113,12 +114,9 @@ be added later without redesign.
 Chromium deprecated ("Software draw in WebView is deprecated and only maintained for backward
 compatibility", `android_webview/docs/software_draw_deprecated.md`); drawing beyond the viewport
 also needs `WebView.enableSlowWholeDocumentDraw()`, which slows every WebView of the app.
-WeasyPrint/Pandoc is out because the output must match what users see. The JS generator is the
-fallback plan if the print dialog turns out not to be good enough (section 9), but the test makes
-it unattractive.
-
 WeasyPrint/Pandoc is out: the output must match what users see, and they do not run the clients'
-markdown-it plugins.
+markdown-it plugins. The JS generator is the fallback plan if the print dialog turns out not to be
+good enough (section 9), but the test makes it unattractive.
 
 ## 4. The print stylesheet
 
@@ -139,16 +137,25 @@ with `make updatePreview`. It applies under `@media print`:
 - **Code:** `pre { white-space: pre-wrap; overflow-wrap: anywhere }`, so nothing runs off the
   page. highlight.js colors stay (light theme). Line numbers are hidden in print, because
   wrapped lines put the number gutter out of line.
-- **Fonts:** the bundle ships its fonts (Noto Sans, Noto Sans Mono, as WOFF2) and names them in
-  the print rules. In the test the app font was missing from the bundle and the print fell
-  back to a serif. Emoji use the system's color emoji font.
+- **Fonts:** the bundle ships its fonts and names them in the print rules: Noto Sans (4 styles)
+  and Noto Sans Mono (2), Latin + Latin-Ext subsets as WOFF2, about 150–200 KB. Vite's IIFE
+  library build inlines them as base64 in the CSS, so Android gets them with the bundle. On
+  web, `print.css` and its fonts load only in the lazy print chunk, never in the main app CSS.
+  In the test the app font was missing from the bundle and the print fell back to a serif.
+  Emoji use the system's color emoji font.
+- **Browser header/footer (verify in phase 1):** Chrome's dialog option "Headers and footers"
+  prints the URL of the printed frame (`about:srcdoc` or a `blob:` URL for our iframe) next to
+  our `@page` margin boxes. Check which wins; if needed, the user docs tell users to switch the
+  option off.
 - **Collapsible admonitions** (`??? note` → `<details>`) are printed open: the renderer adds
   `open` to every `details` before printing, because CSS cannot open them.
 - **Images:** `max-width: 100%`, never wider than the page. The width attribute of the page
   (`{ width="300" }`) is kept.
 - **Links:** external links show their URL after the text (`a[href^="http"]::after`). Links
-  to other wiki pages stay plain text with their link; with `wikiUrl` set, clients rewrite
-  them to the published URL first, so they work for the recipient.
+  to other wiki pages must never keep the preview's URL: on Android they resolve against the
+  fake origin `https://mkdocs-preview.invalid` (`PreviewPage.HOST`), on web against the app.
+  `prepareForPrint` therefore rewrites them to the published URL when `wikiUrl` is set, and
+  otherwise drops the `href` and keeps the text. Image URLs do not matter: images are embedded.
 - **Header block (optional, on by default):** the page title, and below it in small print the
   page path, "last changed <date> by <name>" and the published URL of the page when `wikiUrl`
   is set. It comes from the tree and the page metadata, which the clients have offline. The
@@ -158,10 +165,29 @@ with `make updatePreview`. It applies under `@media print`:
 - **Not supported in the source:** mermaid and KaTeX do not render on screen either; they
   print as code.
 
-The stylesheet is shared, but the steps before `print()` are client code: open `details`, wait
-for every image, swap model viewers for stills, add the header block. The renderer bundle gets
-one function for this, `prepareForPrint(root, options): Promise<void>`, which resolves once all
-images have loaded or failed. Both clients call it, so the steps stay the same.
+The stylesheet is shared, but the steps before `print()` are client code: open `details`, load
+every image, swap model viewers for stills, rewrite the wiki links, add the header block. The
+renderer bundle gets one function for this, so the steps stay the same on both clients. Where
+the bytes come from is left to hooks:
+
+```ts
+prepareForPrint(root: HTMLElement, options: {
+  resolveImage(src: string): Promise<string | null>,  // URL to show, null: not available
+  modelStill(src: string): Promise<string | null>,
+  header?: { title: string, path: string, changed?: string, changedBy?: string, url?: string },
+  wikiUrl?: string,
+}): Promise<{ missingImages: string[] }>
+```
+
+- Web: `resolveImage` goes tree → `resourceObjectUrl`, or the staged Blob of an own upload.
+  `modelStill` may take the canvas of an open, loaded `ModelPreview` before falling back to
+  `thumbnail/`.
+- Android: `resolveImage` is the identity, because `shouldInterceptRequest` serves the `src`.
+- It resolves once all images have loaded or failed **and** `document.fonts.ready` has
+  resolved, with the alt texts (or file names) of the images that failed (`null` from
+  `resolveImage`, or a load error).
+A failed image keeps the existing `.preview-image-missing` state, which `print.css` styles as a
+box with the alt text and "Image not available offline".
 
 ## 5. Android
 
@@ -170,28 +196,39 @@ Written with the Android session.
 **Entry points**
 
 - Editor top bar overflow menu (`CodeEditorScreenContent.kt`, next to "Share link"):
-  **"Share as PDF…"**.
-- File browser, item menu of a document: **"Share as PDF…"**.
-- File browser, item menu of a section: **"Share folder as PDF…"** (phase 2, section 7).
+  **"Print / save as PDF…"**, the same label as on web. "Share as PDF" would promise a file for
+  the share sheet, which this design does not produce.
+- File browser, item menu of a document: **"Print / save as PDF…"**.
+- File browser, item menu of a section: **"Print folder / save as PDF…"** (phase 2, section 7).
 - Shown in both edit and view mode. It works offline. It is hidden only while the page has
   never been loaded on the device.
 
 **Flow**
 
-1. Render the page into an off-screen WebView with the print template: the same renderer
-   bundle, `print.css`, the same `shouldInterceptRequest` image loader. Images come from
-   `PreviewFileCache`/`DownloadResourceUseCase` as usual, so offline they come from the stored
-   copies. Pending uploads come from staging (see [offline-resources.md](offline-resources.md)).
-2. `prepareForPrint()` resolves, then `PrintManager.print(jobName, webView.createPrintDocumentAdapter(jobName), attrs)`.
+1. A `PrintPageUseCase`, independent of the editor (the file browser entry points have no
+   editor screen), builds the HTML and the resource loader from the tree and
+   `PreviewFileCache`, i.e. `EditorResources` outside the editor ViewModel. The page text comes
+   from the Automerge copy if there is one, else from `DocumentContentEntity`.
+2. It renders into a WebView that has no window, as Android's guide "Printing HTML documents"
+   does (`WebView(activity)`, `loadDataWithBaseURL`, `createPrintDocumentAdapter` in
+   `onPageFinished`). The use case keeps a strong reference to the WebView until the job
+   finishes, and calls `PrintManager` from the Activity context. The template is the same
+   renderer bundle with `print.css` and the same `shouldInterceptRequest` image loader. Images
+   come from `PreviewFileCache`/`DownloadResourceUseCase` as usual, so offline they come from the
+   stored copies. Pending uploads come from staging (see
+   [offline-resources.md](offline-resources.md)).
+3. The template uses a **light** `PreviewTheme`. `PreviewPage.html(theme)` sets app-owned
+   variables (`--background`, `--on-surface`, the code palette) that `print.css` does not
+   reset, so on Android the template itself must be light, not only `@media print`.
+4. `prepareForPrint()` resolves, then `PrintManager.print(jobName, webView.createPrintDocumentAdapter(jobName), attrs)`.
    The job name is the page title, so "Save as PDF" proposes `<title>.pdf`. `attrs` default to
    A4 (Letter in Letter locales), portrait, color.
-3. The system dialog saves or prints. With the "Save as PDF" printer, the user then shares the
-   file from the save location. The dialog's own share target (on devices whose print service
-   offers one) works too.
+5. The system dialog saves or prints. With the "Save as PDF" printer, the user then shares the
+   file from the save location.
 
-An image that could not load (offline and never downloaded) prints as a box with the alt text
-and "Image not available offline", not as a broken-image icon. Before printing, the app shows a
-snackbar "3 images are not available offline. Print anyway?".
+An image that could not load (offline and never downloaded) prints as the
+`.preview-image-missing` box of section 4, not as a broken-image icon. When `missingImages` is
+not empty, the app first shows a snackbar "3 images are not available offline. Print anyway?".
 
 **Considered and rejected**
 
@@ -213,24 +250,30 @@ Written with the web session.
 - Document view ⋮ menu (`DocumentView.vue`, next to Versions / QR codes / Copy for an AI agent
   / View in the wiki): **"Print / save as PDF…"**.
 - Folder actions (`ItemActionItems.vue`): **"Print folder / save as PDF…"** (phase 2, section 7).
-- Ctrl+P is not taken over. The document view gets `@media print` rules instead (hide the app
-  bar, side panels and editor; show the rendered page), so the browser's own print of the
-  document view already gives a decent result.
+- **Ctrl/Cmd+P in the document view** runs the same action as the menu item (`preventDefault`),
+  as Google Docs does: in edit-only mode there is no rendered DOM to print, the Vuetify layout
+  prints only the visible part of its scroll containers, and only the iframe path waits for
+  images and fonts and adds the header block. Outside the document view, Ctrl+P stays the
+  browser's. A minimal `@media print` stays for File → Print from the browser menu: hide the
+  app chrome, print the preview when it is shown.
 
 **Flow**
 
-1. Create a hidden same-origin iframe. Render the page into it with `render.ts`, `preview.css`
-   and `print.css`. Images use the blob URLs of `services/resourceUrls.ts`, which work in a
-   same-origin iframe. Pending uploads use the stored Blob (see
-   [offline-resources.md](offline-resources.md)).
+1. Create a hidden same-origin iframe. Render the **live session text** (unsynced edits
+   included) into it with `render.ts`. The CSS goes in as text: `preview.css`, `print.css` and
+   the highlight.js theme, as Vite `?inline` imports in the lazy print chunk (`preview.css` is a
+   component import today, not a string). Images use the blob URLs of
+   `services/resourceUrls.ts`, which work in a same-origin iframe. Own staged uploads use the
+   stored Blob (see [offline-resources.md](offline-resources.md)).
 2. `await prepareForPrint(iframeDoc.body, options)`, set `iframeDoc.title` to the page title
-   (Chrome proposes it as the file name), then `iframe.contentWindow.print()`, and remove the
-   iframe after `afterprint`.
-3. The browser dialog saves it as PDF or prints it.
+   (Chrome proposes it as the file name), then `iframe.contentWindow.print()`.
+3. The browser dialog saves it as PDF or prints it. The iframe is removed on its window's
+   `afterprint`, with a fallback timeout: `print()` blocks only in Chrome, Firefox and Safari
+   return early.
 
 Works in an open tab while offline, as long as the page and its images are loaded (the web
 client keeps no image bytes across reloads, see [offline-resources.md](offline-resources.md)
-section 9).
+section 16).
 
 On a phone browser, the print dialog is clumsy, and there is no file for `navigator.share`.
 That is accepted: web is desktop-first and Android is the mobile client. If a server PDF is
@@ -240,9 +283,7 @@ when the activation has expired).
 
 ## 7. Folders (several pages in one PDF)
 
-Phase 2. One print job with all pages of a section, in the order of the navigation (the tree
-order the clients show, which follows `mkdocs.yml` `nav` and `.pages`; see
-[page-meta.md](page-meta.md)):
+Phase 2. One print job with all pages of a section, in the tree order the clients show:
 
 - First a contents page: the section title, then the page titles with their path, as links
   to anchors in the PDF.
@@ -253,8 +294,11 @@ order the clients show, which follows `mkdocs.yml` `nav` and `.pages`; see
   first. Above 100 pages, or about 300 images, it warns and offers only the first level.
 
 Both clients already have every page text locally: Android in `DocumentContentEntity`, web in
-`mkdocseditor-wiki`. Images load through the usual loaders. Offline, images that were never
-downloaded show the placeholder of section 5.
+the pages store of `mkdocseditor-wiki`. When online, the web client refetches pages whose tree
+modtime differs. A page with unsynced local edits prints its local text (the Automerge copy),
+not the server text, on both clients. Images load through the usual loaders. Offline, images
+that were never downloaded show the `.preview-image-missing` box of section 4. Desktop memory is
+fine for these limits.
 
 ## 8. Backend
 
@@ -321,18 +365,25 @@ pipeline (`size=1024`, or 2048 for "print quality"), which keeps one render arou
 | Phase | Repo | PR |
 |---|---|---|
 | 1 | web | `print.css` + `prepareForPrint()` in the renderer bundle; `@media print` for the document view; the "Print / save as PDF…" menu item with the hidden iframe |
-| 1 | Android | `make updatePreview` with the new bundle; "Share as PDF…" in the editor menu and the file browser with `PrintManager`; the offline image placeholder and the snackbar |
+| 1 | Android | `make updatePreview` with the new bundle; `PrintPageUseCase`; "Print / save as PDF…" in the editor menu and the file browser with `PrintManager`; the offline image snackbar |
 | 2 | web, Android | folder PDFs (section 7) |
 | later | backend + clients | only if a trigger of section 9 applies |
 
 **Tests**
 
-- Web: unit tests for `prepareForPrint` (opens `details`, waits for images and gives up on
-  failed ones, swaps model viewers for stills, header block on/off). A Playwright test prints a
-  fixture page with `page.pdf()`, the same engine, and checks the page count, that the text is
-  selectable (it extracts text from the PDF), and that a long code block wraps.
-- Android: an instrumented test renders a fixture page in the print WebView and checks that
-  `prepareForPrint` resolves with all images; a manual check of the dialog flow on a device.
+- Web: unit tests for `prepareForPrint` (opens `details`, waits for images and fonts, gives up
+  on failed images and reports them, swaps model viewers for stills, rewrites wiki links,
+  header block on/off). A Playwright test opens the print document as a page of its own (a
+  test-only route, or the iframe's `srcdoc` HTML as page content, because `page.pdf()` prints
+  the top-level page, not an iframe), prints it with `page.pdf()`, the same engine, and checks
+  the page count, that the text is selectable (text extracted with `pdfjs-dist` in Node, since
+  CI may not have poppler), and that a long code block wraps.
+- Android, JVM tests (CI runs only JVM/Robolectric tests): choosing the page text (Automerge
+  copy, else `DocumentContentEntity`), the job name and file name from the title, Letter vs
+  A4 by locale.
+- Android, on an emulator (manual, because Robolectric cannot render a WebView): the print
+  WebView renders the fixture page, `prepareForPrint` resolves with all images, and the dialog
+  flow saves a PDF.
 - A shared fixture page in the web repo (admonitions, long code, a wide table, images, a
   model, footnotes, task lists, umlauts and emoji), used by both clients' tests and for
   checking by eye.

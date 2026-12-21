@@ -49,9 +49,11 @@ Markus decided two points on which the clients disagreed:
 
 Decided by this design:
 
-3. **One upload path for online and offline.** A client always stages a file locally first,
-   writes the link, and registers and uploads it through the queue. Online this happens within
-   a second; offline it waits. There is no separate online upload code.
+3. **One upload path for online and offline, against servers with `uploads`.** A client always
+   stages a file locally first, writes the link, and registers and uploads it through the
+   queue. Online this happens within a second; offline it waits. For servers without the
+   feature, the clients keep today's direct upload (section 18) until B1 has been deployed for a
+   while; Markus's servers always run the newest backend, so the old path can go then.
 4. **Files are addressed by path, not id.** Resource ids are a hash of the absolute server path
    (section 2), which a client cannot compute, so the uploads API works with paths and returns
    the id.
@@ -142,6 +144,16 @@ that page to `documents` and registers again (registration is idempotent and mer
 The bytes are content-addressed (`<staging>/<sha256>`), so the same file staged twice is
 stored once. The queue record and the bytes are deleted when the tree has the resource with that
 path and the client has re-keyed its caches to `finalId`.
+
+**Every staged file belongs to the account and server that staged it.** Only that account
+registers and uploads it, never whoever signs in next on the same device or browser. Signing out
+or switching accounts keeps the staged files (they are user data, like unsaved edits), with a
+warning: "2 files are not uploaded yet. They upload when you sign in again." While another
+account is signed in, the entries wait, and the uploads list offers to discard them.
+
+**Staging and the link edit may reach the server in either order.** Offline, the registration
+comes first (section 8). Online, the link edit of an already connected page may reach the
+server before the registration; the server handles both (section 7).
 
 ## 5. The uploads API
 
@@ -317,18 +329,29 @@ link is kept (angle brackets, titles, attributes like `{ width="300" }`).
 
 **The uploader's client** re-keys its staged file to `finalPath`/`finalId` when the answer
 arrives, and resolves both the requested and the final path to the staged file until the
-rewritten link reaches it through sync.
+rewritten link reaches it through sync. When the upload is done, it seeds its image cache with
+the staged bytes under `finalId` and the version from the resource JSON (web: the blob URL in
+`services/resourceUrls.ts`; Android: `PreviewFileCache` and the resource store), then drops
+the staged record. The preview switches to the tree item without downloading the file again
+and without a flicker.
 
 ## 8. Order on reconnect
 
 The client does this, in this order, whenever it reconnects (and right away when a file is
 staged while online):
 
-1. **Register** all staged uploads that are not `done` (`POST /uploads/`, one call). On Android
-   this is a gate that the document sessions (`AutomergeDocumentSyncManager`) and
-   `UploadUnsyncedChanges` wait for. On web the document sessions wait for it. The gate opens
-   after the answer, or after 10 seconds or an error, so a failing uploads endpoint never
-   blocks text sync. Text sync must never depend on files.
+1. **Register** the staged uploads in state `staged`, i.e. never registered or changed since
+   (re-shrunk), with one `POST /uploads/`. This is a **gate**: a function behind a mutex, per
+   server scope, which whoever comes first runs (a document session, the text upload worker,
+   the file upload worker), while the others wait for the same result. With nothing in state
+   `staged`, which is the normal case, it opens at once without a request. Entries already
+   `registered` need no new registration before text sync; registering them again after an
+   expiry is the upload worker's job. The gate opens after the answer, or after 10 seconds or
+   an error, so a failing uploads endpoint never blocks text sync. Text sync must never depend
+   on files. Edits of an open page still go into the local copy at once; only the network
+   connect waits. A session that is already connected is never held back: online, the link
+   edit may then reach the server before the registration, and the server handles that order
+   too (section 7, "at registration, to pages that already contain the link").
 2. **Sync documents** as today. The link text arrives at the server, which applies upload
    renames if any (section 7).
 3. **Send the bytes** in the background, oldest first, images before other files, one upload at
@@ -467,16 +490,20 @@ with their cache instead of parsing every page.
 
 **Android:**
 
-- `OfflineSyncWorker`, after the page texts, downloads the listed images (`kind: image`) into
-  the per-server resource store (below), newest pages first.
+- Its own unique work `prefetch-resources` with `NetworkType.UNMETERED` by default (a setting
+  allows mobile data). It is not part of `OfflineSyncWorker`, which keeps caching page texts on
+  any connection; the constraint would hold those back too. It downloads the listed images
+  (`kind: image`) into the per-server resource store (below), newest pages first.
 - Images up to 10 MB are fetched as originals. Larger ones are fetched as
-  `thumbnail/?size=1024`, with the original loaded on demand. 3D models get their still
-  (`thumbnail/`); the STL loads on demand. Other kinds (PDF, ZIP, video) are not prefetched;
-  a setting "Keep all files offline" includes them.
+  `thumbnail/?size=1024`, stored under their own key (`<id>@<modtime>/thumb-1024`), with the
+  original loaded on demand. `DownloadResourceUseCase` never returns a thumbnail as the file for
+  open, download or share; only the preview and printing may use it. 3D models get their still
+  (`thumbnail/`); the STL loads on demand. Other kinds (PDF, ZIP, video) are not prefetched; a
+  setting "Keep all files offline" includes them.
 - Budget: a setting with 250 MB / 1 GB (default) / 5 GB / unlimited / off. When it is full,
-  the least recently shown files go first. Staged files never count and are never evicted.
-- Only on unmetered networks by default (a setting allows mobile data), via WorkManager
-  constraints.
+  the least recently shown files go first, by a timestamp the app stores with each file when
+  the preview loads it (file atime is unreliable on Android). Staged files never count and are
+  never evicted.
 - **Fix:** `AppStorageManager` writes `filesDir/resources/<resourceId>/<name>` for all servers
   together. It moves into the server scope (`WikiScope`), keyed by id and modtime. The old
   directory is dropped on upgrade (it is only a cache).
@@ -490,26 +517,47 @@ open.
 Written with the Android session. Paths: `app/…` = `app/src/main/java/de/markusressel/mkdocseditor/`,
 `rest/…` = `rest/src/main/java/de/markusressel/mkdocsrestclient/`.
 
-- **Staging store**, per server scope (`WikiScope`): `<scope>/pending/<sha256>` for the bytes,
-  plus one queue record per `uploadId` (JSON file or an ObjectBox entity) with the fields of
-  section 4. Photos from the camera (`cacheDir/camera`) and picked files are copied in, so the
-  source may go away.
+- **Staging store**, per server scope (`WikiScope`): the bytes as files in
+  `<scope dir>/pending/<sha256>`, and one `StagedUploadEntity` per `uploadId` in the per-scope
+  ObjectBox `WikiDatabase` with the fields of section 4. It follows the scope switch for free,
+  and its queries feed the uploads screen and the per-file badges as flows. A scope is one
+  server and account, so staged files of another account wait in their scope until that
+  account is active again (section 4).
 - **Insert:** `UploadFilesUseCase` splits into *stage* (shrink, hash, store, choose the name
   against the tree plus the staging store, insert the Markdown) and *send* (the worker). The
   "append images" button (PR #254), the resource picker's Upload tab and the file browser
-  upload all stage. The offline message "Adding images needs the page on the server" goes away.
-- **Tree overlay:** `EditorResources.load` and `WikiTree.resolve` check the staging store when
-  the tree has no match. `imageGeneration` includes staged entries, so the preview swaps to the
-  server copy after the upload. Pending uploads of others (`GET /uploads/`) are part of the
-  overlay as placeholders (section 9). `ServerEvents` learns `uploads-changed`.
+  upload all stage; the file browser stages with `documents: []`. `documents[].epoch` comes
+  from `StoredDocument.epoch` of the page's local copy. Non-image files are copied from the
+  content URI into staging as a stream while hashing, never as a whole `ByteArray` (today
+  `EditorFiles.read` reads everything into memory; images still need that for shrinking).
+  Camera photos (`cacheDir/camera`) are deleted after the copy into staging, not after the
+  upload. The offline message "Adding images needs the page on the server" goes away.
+- **Tree overlay:** one merged tree instead of patches in several places:
+  `WikiTree.withPending(staged, othersPending)` adds synthetic `WikiItem.Resource` entries,
+  flagged as staged (own) or pending (others, with uploader and state). The pickers, the link
+  checks, `resolve`, `imageGeneration` and printing see them without changes.
+  `EditorResources.load` only branches on the flag: bytes from staging, or the placeholder of
+  section 9 for others. `imageGeneration` thereby includes staged entries, so the preview swaps
+  to the server copy after the upload. `ServerEvents` learns `uploads-changed`.
+- **Gate:** an app-scoped `PendingRegistrations` per server scope with
+  `suspend fun awaitRegistered()` behind a mutex (section 8). `AutomergeDocumentSyncManager`
+  lives in the `rest` module, which cannot see app code, and reconnects from a `Handler`. So
+  `rest` gets `fun interface ConnectGate { suspend fun awaitOpen() }`, injected through
+  `SyncedDocumentFactory` and awaited before every websocket open, reconnects included.
+  `UploadUnsyncedChanges` and the file upload worker call the same gate.
 - **Worker:** WorkManager unique work `upload-staged-files` next to `upload-unsynced-changes`
-  (needs CONNECTED, linear backoff 1 min, re-enqueued on network and session changes). It
-  registers (the gate of section 8, which the document sessions and `UploadUnsyncedChanges`
-  wait for), then streams each file from the staging store in 4 MiB chunks, resuming at
-  `received`. `RequestManager` gets a streaming body (no whole `ByteArray` in memory).
-- **Per-file states** in the UI: an uploads screen (from the overflow menu, with a badge while
-  something is pending or failed) and a badge on the image in the editor and the preview, with
-  the actions of section 10.
+  (needs CONNECTED, linear backoff 1 min, re-enqueued on network and session changes). It passes
+  the gate, then streams each file from the staging store in 4 MiB chunks, resuming at
+  `received`. `RequestManager` gets a streaming body (no whole `ByteArray` in memory). No
+  foreground service: Android 16 limits `dataSync` foreground services, and the chunked resume
+  makes one unnecessary. A run sends chunks for at most about 8 minutes (WorkManager stops a run
+  at 10), then returns `retry` and resumes at `received` next time.
+- **Uploads screen**, opened from the file browser's top bar (the main screen) and from the
+  editor's overflow menu, each with a badge while something is staged or failed. It offers
+  Try again / Use a smaller version / Save file elsewhere / Cancel upload, plus "Open page" for
+  the rest. **"Remove from page" exists only in the editor**, on the image: editing a page that
+  is not open would change its Automerge copy behind the editor's back. The editor and the
+  preview show a badge on the image with the actions of section 10.
 - **Optional:** an `ACTION_SEND`/`SEND_MULTIPLE` receiver for images ("Add to page…"), which
   stages into a picked page. Not needed for the rest.
 - **Prefetch and the per-scope resource store:** section 14.
@@ -531,21 +579,47 @@ with no service worker. A service worker / app shell (loading the app offline) i
 The queue is plain IndexedDB records with no tab-only state, so a service worker could drive it
 later.
 
-- **Store:** a new object store `uploads` in `mkdocseditor-wiki` (per account): the `Blob`,
-  `sha256` (`crypto.subtle.digest('SHA-256')`), the fields of section 4. Writes are claimed by
-  one tab at a time, like stored copies (`sync/storedCopy.ts`).
+- **Store:** a database of its own, `mkdocseditor-uploads`, **not** `mkdocseditor-wiki`:
+  sign-out (`stores/signOut.ts`) clears the wiki copy, which is only a copy of server data,
+  while staged files are user data. Two stores: `blobs`, keyed by sha256 (content-addressed),
+  and `queue`, keyed by `uploadId`, with the fields of section 4 and an owner account like
+  `sync/localCopies.ts`. Sign-out keeps both and warns (section 4); the runner only sends
+  records of the signed-in account. `sync/idb.ts` gets support for two stores per database
+  (today one store, version 1); a new database avoids a migration of the existing ones.
+- **Storage:** `navigator.storage.persist()` is called when the first file is staged, so the
+  browser does not evict the data under pressure. If IndexedDB refuses the Blob (quota),
+  staging stops with a clear error, and the file is uploaded directly when online. The sha256
+  (`crypto.subtle.digest`) needs the whole file in memory, which is fine up to
+  `server.maxUploadBytes` (64 MiB). Chunks are `Blob.slice` + `PUT`, with progress through the
+  XHR path in `api/client.ts`.
+- **Tabs:** any tab may stage; a record is written once, by the tab that staged it. Sending
+  runs in one tab, under `navigator.locks.request('mkdocseditor-upload-runner', …)`; when that
+  tab closes, another one takes over. Registration runs in every tab before its own document
+  sessions connect (it is idempotent and cheap), so the gate needs no coordination between
+  tabs. Tabs tell each other about changes over a `BroadcastChannel`, so the overlay stays
+  current. (No claim like `sync/storedCopy.ts`: that one exists because an actor id must never
+  be live twice, which does not apply to uploads.)
+- **Gate:** a promise that `sync/connection.ts` awaits before a session's first connect (at most
+  10 s, open on error), only when the account has entries in state `staged` (never registered,
+  or changed since); with none, sessions connect without any wait (section 8).
 - **Insert:** `stores/tree.ts` `uploadFiles` splits into stage + send. Paste and drop in the
   editor (`editor/upload.ts`), the Files panel, "Upload files…" and dropping onto a folder all
   stage, with names from `services/upload.ts` `uniqueName` against the tree plus staged
   entries. Offline uploads no longer fail.
 - **Overlay:** staged entries and `GET /uploads/` entries merge into the tree index
-  (`services/treeIndex.ts`). `loadImages()` uses an object URL of the stored Blob for staged
-  files and shows the placeholder of section 9 for others' pending uploads, instead of
-  `.preview-image-missing`. The Files panel lists them as "Waiting to upload" / "Uploading" /
-  "Failed".
-- **Runner:** on connect and on the `online` event. It registers (the gate the document
-  sessions wait for), then sends one file at a time in 4 MiB chunks with progress in
-  `stores/transfers.ts`. `sync/events.ts` learns `uploads-changed`.
+  (`services/treeIndex.ts`) with a marker `pending: { uploadId, state, uploader?, received? }`.
+  Their id is `staged:<uploadId>` before registration and `finalId` after it. A real tree entry
+  always wins (section 9). Because `GET /resource/{finalId}/…` answers `404` until the upload is
+  done, `loadImages()` takes the stored Blob for own uploads and never fetches them, and shows
+  the placeholder of section 9 for others' pending uploads instead of `.preview-image-missing`.
+- **UI:** the folder list (`SectionView`) and search show staged and pending files with the
+  subtitle "Waiting to upload" / "Uploading 40 %" / "Failed", and count them in the item count.
+  The link and image pickers offer staged files. `ResourceView` of a staged file shows it from
+  the Blob and offers only "Save file elsewhere" (a download) and "Cancel upload". The Files
+  panel lists them under "Uploading", and its "Broken" list leaves out links to pending uploads.
+- **Runner:** on connect and on the `online` event; passes the gate, then sends one file at a
+  time in 4 MiB chunks with progress in `stores/transfers.ts`. `sync/events.ts` learns
+  `uploads-changed`.
 - **No prefetch,** and image bytes stay in the in-memory cache (`services/resourceUrls.ts`).
 
 ## 17. Backend implementation
@@ -575,7 +649,9 @@ later.
 ## 18. Compatibility
 
 - **New client, old server** (no `uploads` feature): staging is off, and clients behave as today
-  (online upload with `POST /resource/…`, offline adding disabled). Prefetch uses
+  (online upload with `POST /resource/…`, offline adding disabled). Both clients keep that
+  direct upload code for such servers; it is the one exception to decision 3, and it can be
+  removed once B1 has been deployed for a while. Prefetch uses
   `GET /references/resources/` only when present; otherwise Android parses its cached page
   texts.
 - **Old client, new server:** `POST /resource/…` works as before, with `409` on a reserved path
@@ -593,12 +669,14 @@ later.
 | B2 | backend | path decision (page moved, folder moved/deleted, name taken), upload renames with scoped reference rewrite in the late-fix step, move engine and reservations, `pending` in broken links |
 | B3 | backend | `mode: replace` with base versions and the hash cache; conditional `DELETE /resource/{id}/`; `GET /references/resources/` |
 | A1 | Android | resource store per server scope, prefetch worker and settings |
-| A2 | Android | staging store, stage/send split, worker with the gate, overlay, placeholders, uploads screen |
+| A2a | Android | staging store, stage/send split, worker, gate (no UI beyond today's progress): offline adding works for the uploader |
+| A2b | Android | merged tree with pending entries, placeholders, uploads screen, `uploads-changed` |
 | A3 | Android | replace and delete offline |
-| W1 | web | `uploads` store, stage/send split, runner with the gate, overlay, placeholders, Files panel states |
+| W1a | web | `mkdocseditor-uploads`, stage/send split, runner + gate, overlay for own staged files, Files panel and folder states, sign-out warning |
+| W1b | web | others' pending uploads: `GET /uploads/`, `uploads-changed` in `sync/events.ts`, preview placeholders |
 | W2 | web | replace and delete offline |
 
-B1 and B2 come before A2 and W1. A1 needs only B3's list endpoint, and can start with its own
+B1 and B2 come before A2a and W1a. A1 needs only B3's list endpoint, and can start with its own
 parsing.
 
 **Backend tests (e2e in `internal/api`, like `move_sync_test.go`):**
@@ -623,5 +701,8 @@ parsing.
 
 **Client tests:** staging and overlay resolution (staged, others pending, failed, missing), the
 gate order (registration before document sessions, with a timeout), resume, re-keying after a
-rename, eviction never touching staged files (Android), and the IndexedDB queue surviving a
-reload (web).
+rename, eviction never touching staged files (Android). Web adds: the queue survives a reload
+and a sign-out; the runner runs in one tab only (two pages, Web Locks); re-keying seeds the
+cache (no second download); the gate is skipped with an empty queue; a Playwright offline test
+(`context.setOffline(true)`, paste an image, the preview shows it, back online, it lands in the
+tree).
