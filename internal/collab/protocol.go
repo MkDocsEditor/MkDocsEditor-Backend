@@ -20,7 +20,6 @@ const (
 	MsgActor            = "actor"
 	MsgAgentChange      = "agent-change"
 	MsgHeartbeat        = "heartbeat"
-	MsgDocumentRenamed  = "document-renamed"
 	MsgDocumentDeleted  = "document-deleted"
 	MsgError            = "error"
 	MsgArchivedEpoch    = "archived-epoch"
@@ -52,7 +51,6 @@ const (
 	CloseForbidden       = 4003
 	CloseNotFound        = 4004
 	CloseHeartbeatTimout = 4008
-	CloseRenamed         = 4009
 	CloseProtocolError   = 4400
 )
 
@@ -265,12 +263,6 @@ type (
 		InstanceColor string          `json:"instanceColor,omitempty"`
 		Avatar        *string         `json:"avatar,omitempty"`
 		GhostMs       int64           `json:"ghostMs,omitempty"`
-	}
-
-	DocumentRenamedMessage struct {
-		Type          string `json:"type"`
-		DocumentID    string `json:"documentId"`
-		NewDocumentID string `json:"newDocumentId"`
 	}
 
 	ErrorMessage struct {

@@ -299,9 +299,9 @@ func TestRenameNewLinkAfterPageMove(t *testing.T) {
 
 	// the move notes the heads of the page itself: the worker does not run before the new link
 	e.ss.SetRenameDelay(time.Hour)
-	e.postMove("alice", collab.MoveRequest{Type: wiki.TypeDocument, ID: e.docID("garten/beete.md"), Parent: e.docID("haus")})
-	newID := waitRenamed(t, b)
-	b.connect(newID)
+	newID := e.docID("garten/beete.md")
+	// the connection stays through the move
+	e.postMove("alice", collab.MoveRequest{Type: wiki.TypeDocument, ID: newID, Parent: e.docID("haus")})
 	b.waitFor("the moved link", func() bool { return b.textLocked() == "# Beete\n![X](../garten/bilder/x-2.png)\n" })
 	b.appendText("![Neu](bilder/x.png)\n")
 	want := "# Beete\n![X](../garten/bilder/x-2.png)\n![Neu](bilder/x.png)\n"

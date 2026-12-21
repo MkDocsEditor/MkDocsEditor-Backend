@@ -27,6 +27,7 @@ import (
 	"time"
 
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/collab"
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/itemids"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
 
 	// pure Go SQLite driver, registers "sqlite"
@@ -198,7 +199,7 @@ type Collab interface {
 	// AdoptLocked makes a client document the state of a new page at relPath for an account and
 	// writes the file; it returns the new epoch. Caller holds the lock of the sync server and
 	// fsLock.
-	AdoptLocked(cd *collab.ClientDocument, uuid string, relPath string, accountID string) (string, error)
+	AdoptLocked(cd *collab.ClientDocument, uuid string, relPath string, accountID string, itemID string) (string, error)
 	// RecoverAdoptionLocked finds the page an account registered with the uuid before, also when
 	// its registration was not stored. Caller holds the lock of the sync server and fsLock.
 	RecoverAdoptionLocked(uuid string, accountID string) (*collab.Adoption, bool, error)
@@ -761,12 +762,21 @@ func (m *Manager) Move(oldRel string, newRel string) {
 	m.schedule(pages)
 }
 
-// ID returns the item id of a path
+// ID returns the item id of a path: the id of the item there, else the id a file on its way
+// there is announced with
 func (m *Manager) ID(relPath string) string {
 	if relPath == "" {
 		return ""
 	}
-	return m.tm.IDOfRelPath(relPath)
+	if id, ok := m.tm.Registry().IDAt(relPath); ok {
+		return id
+	}
+	return itemids.LegacyID(m.tm.RootPath(), relPath)
+}
+
+// ItemID returns the id of the file on its way to a reserved path
+func (m *Manager) ItemID(relPath string) string {
+	return m.ID(relPath)
 }
 
 // ExpiresAt returns when a pending reservation expires without activity, the zero time for

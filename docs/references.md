@@ -27,7 +27,7 @@ Goals:
 4. [The reference index and its endpoints](#4-the-reference-index-and-its-endpoints)
 5. [Moving and renaming](#5-moving-and-renaming)
 6. [Rewriting references](#6-rewriting-references)
-7. [Ids after a move: redirects](#7-ids-after-a-move-redirects)
+7. [Ids after a move](#7-ids-after-a-move)
 8. [The link path algorithm](#8-the-link-path-algorithm)
 9. [Resources in the tree](#9-resources-in-the-tree)
 10. [Git, audit log and permissions](#10-git-audit-log-and-permissions)
@@ -42,9 +42,9 @@ Goals:
 - **Path:** the path of an item relative to the docs folder, `/` separated, without a
   leading or trailing slash. The root section has the path `""`. Examples:
   `guide/setup.md`, `guide/img/logo.png`, `guide`.
-- **Id:** the REST id of an item. It is derived from the path (as it always was), so it
-  changes when the item or a section above it is moved or renamed. The root section has
-  the id `root`.
+- **Id:** the REST id of an item. It is assigned once and stays through moves and renames
+  ([stable-ids.md](stable-ids.md)); the id of a deleted item is never given to another one.
+  The root section has the id `root`.
 - **Reference:** a place in a document that points to an item: a link, an image, a
   reference definition or an HTML attribute.
 - **Destination:** the text of a reference that names the target, exactly as written,
@@ -161,7 +161,7 @@ current text of every document while it holds the locks (see [Moving](#5-moving-
 - `reason` (`broken` only): `not-found` or `outside-docs`.
 - `path` (`broken` only): the resolved path that does not exist, for display.
 - `movedTo` (`broken` only, optional): when the path is the old path of an item that was
-  moved (see [Redirects](#7-ids-after-a-move-redirects)), the ItemRef of that item now.
+  moved (see the [path history](#7-ids-after-a-move)), the ItemRef of that item now.
 - `suggestedDestination` (only with `movedTo`): the destination that would fix the
   reference, written in the style of the old one. The backend fixes
   such references itself (see [Late fixes](#late-fixes)); the field shows those it has not
@@ -270,19 +270,20 @@ The same object for the preview and the real move (`200`):
 {
   "dryRun": false,
   "type": "section",
+  "id": "4108…",
   "oldId": "4108…",
-  "newId": "9921…",
+  "newId": "4108…",
   "oldPath": "guide",
   "newPath": "Handbuch/guide",
-  "item": { "type": "section", "id": "9921…", "name": "guide", "path": "Handbuch/guide", "index": "", "subsections": [], "documents": [], "resources": [] },
+  "item": { "type": "section", "id": "4108…", "name": "guide", "path": "Handbuch/guide", "index": "", "subsections": [], "documents": [], "resources": [] },
   "moved": [
-    { "type": "section",  "oldId": "4108…", "newId": "9921…", "oldPath": "guide",          "newPath": "Handbuch/guide" },
-    { "type": "document", "oldId": "577…",  "newId": "130…",  "oldPath": "guide/setup.md", "newPath": "Handbuch/guide/setup.md" }
+    { "type": "section",  "id": "4108…", "oldId": "4108…", "newId": "4108…", "oldPath": "guide",          "newPath": "Handbuch/guide" },
+    { "type": "document", "id": "577…",  "oldId": "577…",  "newId": "577…",  "oldPath": "guide/setup.md", "newPath": "Handbuch/guide/setup.md" }
   ],
   "documents": [
     {
       "documentId": "577…",
-      "newDocumentId": "130…",
+      "newDocumentId": "577…",
       "path": "guide/setup.md",
       "newPath": "Handbuch/guide/setup.md",
       "edits": [
@@ -306,9 +307,12 @@ The same object for the preview and the real move (`200`):
 }
 ```
 
+- `id`: the id of the moved item, which stays. `oldId` and `newId` (also in `moved`) and
+  `newDocumentId` are equal to it; they are deprecated and go once no client reads them
+  (stable-ids.md, B5).
 - `item`: the item after the move (absent in a dry run).
-- `moved`: every item whose id changes: the item and, for a section, everything inside
-  it, sorted by old path. Clients use it to update open editors, tabs and caches.
+- `moved`: every item whose path changes: the item and, for a section, everything inside
+  it, sorted by old path. Clients use it to update the paths they show; ids stay.
 - `documents`: every document whose text changes, sorted by new path, with the changed
   lines before and after (whole lines, 1-based line numbers of the text before the
   move). A document that only moves without text changes is not listed here.
@@ -337,8 +341,9 @@ problem:
 All target sections come from the tree, so a target outside the docs folder cannot be
 named.
 
-Moving a document that clients have open is allowed, as renaming is today: the
-connections get `document-renamed` and reconnect (see [Redirects](#7-ids-after-a-move-redirects)).
+Moving a document that clients have open is allowed: ids never change, so the connections
+stay open and receive the reference edits like any other change (see
+[section 7](#7-ids-after-a-move)).
 
 ### Order of operations
 
@@ -352,21 +357,23 @@ tree change interleaves:
    A dry run answers here.
 4. Rename the file or folder on disk (one `rename(2)`, atomic). If it fails, nothing has
    changed.
-5. Move the Automerge state (sidecar paths) and append the [redirects](#7-ids-after-a-move-redirects).
+   Before the rename, the move is announced to the item registry (`pending_ops`); right
+   after it, the registry records the new paths and the [path history](#7-ids-after-a-move)
+   ([stable-ids.md](stable-ids.md) section 4).
+5. Move the Automerge state (sidecar paths).
 6. Write `mkdocs.yml` atomically. Apply the reference edits to each affected document as
    an Automerge change (see [section 6](#6-rewriting-references)) and write the document
    to disk, so the commit holds the new text.
 7. Rebuild the tree, then send the reference edits to the connected clients, so a client
-   that loads a moved image as soon as its link changes finds it at the new id. Send
-   `document-renamed` (close `4009`) to the connections of moved documents, send
-   `items-moved` and `tree-changed` on the events websocket.
+   that loads a moved image as soon as its link changes finds it at its new path. Send
+   `tree-changed` on the events websocket. Connections of moved documents stay open.
 8. Commit to git (see [section 10](#10-git-audit-log-and-permissions)); write the audit
    log entry.
 
 If step 5 or 6 fails, the backend undoes what it did: it reverts the edits already
 applied (as new Automerge changes that restore the old text, so clients that synced them
-in the meantime converge), restores `mkdocs.yml`, moves the state back and renames the
-file back. The request then fails with `500` and nothing is half done. Failures in step 8
+in the meantime converge), restores `mkdocs.yml`, moves the state back, reverts the
+registry (paths and path history) and renames the file back. The request then fails with `500` and nothing is half done. Failures in step 8
 (a git commit) do not undo the move; they are logged, as for every other tree change.
 
 ## 6. Rewriting references
@@ -434,7 +441,7 @@ they had none), as a restore does.
 An offline client can add a reference to an item's old path after the item moved, or
 merge an offline edit that reintroduces an old path. When the backend writes a document
 to disk (at most two seconds after an edit), it checks its broken references. A broken
-reference whose path is the old path of a moved item (from the [redirects](#7-ids-after-a-move-redirects))
+reference whose path is the old path of a moved item (from the [path history](#7-ids-after-a-move))
 and whose item still exists is rewritten to the current path, as a `:server` change like
 above. Such fixes are committed with the next edit commit of the document. A path that
 exists again (a new item was created there) is not broken and never rewritten. Neither is a
@@ -450,138 +457,51 @@ are written by the backend. A file changed on disk by something else (a `git pul
 editor on the server) keeps its broken references until someone edits it; the broken
 references endpoint lists them with `movedTo`.
 
-## 7. Ids after a move: redirects
+## 7. Ids after a move
 
-Ids are derived from paths, so a move or rename changes the id of the item and of
-everything inside a moved section. Connected clients learn the new id from
-`document-renamed`. Offline clients, other tabs and bookmarks still hold the old id. The
-backend keeps a durable redirect table for them.
+Ids are stable ([stable-ids.md](stable-ids.md)): a move or rename changes the path of the
+item and of everything inside a moved section, never an id. Connected clients stay connected,
+offline clients sync under the id they know, bookmarks and links by id keep working. There is
+no redirect protocol: no `document-renamed` (close code `4009`), no `items-moved`, no
+`GET /moved/`, no `details.movedTo` on a `404`, no epoch check of a moved id in `hello`.
+These were removed with the item registry (B1 of stable-ids.md); clients must not wait for
+them.
 
-### The redirect table
+### The path history
 
-`<stateDir>/redirects.json`, a list that only grows (like the Automerge state, nothing is
-ever removed):
+What stays of the old redirect table is the history of **paths**, a table of the item
+registry `<stateDir>/items.db` (stable-ids.md section 4). It only grows:
 
-```json
-[
-  {
-    "time": "2026-11-01T10:00:00Z",
-    "type": "document",
-    "oldPath": "guide/setup.md",
-    "newPath": "Handbuch/guide/setup.md",
-    "uuid": "9f2c…",
-    "epoch": "b1c2…",
-    "accountId": "k3x8m2q9w4e7r1t6y5u0i3o8pa"
-  }
-]
-```
+| Column | |
+|---|---|
+| `id` | the item that moved, or the file on its way that moved with its folder |
+| `type` | `section`, `document`, `resource` |
+| `old_path`, `new_path` | relative to the docs folder |
+| `time`, `account_id` | when and by whom |
+| `cause` | `move` (through the server), `external` (later), `migrated` (from `redirects.json`) |
 
-One entry per moved item (for a section: the section and every item inside it, and every
+One row per moved item (for a section: the section and every item inside it, and every
 file that a client registered inside it and is still sending, see
-[offline-resources.md](offline-resources.md) section 9; such an entry resolves once the
-file is done). The registrations move with the section: new path, new id, and a
-`reservations-changed` event. `uuid`
-and `epoch` identify the Automerge lineage of a document that has saved state (see
-[Storage](sync-protocol.md#9-storage)); documents without state have neither (no client
-can hold an Automerge copy of them).
+[offline-resources.md](offline-resources.md) section 9). The registrations move with the
+section: new path, and a `reservations-changed` event.
 
-**Resolving an old id** (`X`): find the entries whose `oldPath` has the id `X`, newest
-first.
+**Where an old path went** (`P`): the rows with `old_path = P`, newest first; the first whose
+`id` is an item of the tree gives that item, at its current path, wherever it moved since.
+An item that is at `P` again does not count. The late fix (section 6), `movedTo` of the
+broken references (section 4) and the reservations (moved folders, replaced files that moved)
+use this.
 
-- A document entry with a `uuid` resolves through the state store: the document whose
-  state has this `uuid`, at its current path, wherever it moved since. If that state is in
-  `documents/deleted/`, the document was deleted.
-- Other entries follow the chain of later moves of `newPath` (a later entry whose
-  `oldPath` is this `newPath`), up to the current path.
-- The result is the item at the resolved path, if it exists.
-
-An id that names an existing item is never redirected by REST: if a new item was created
-at an old path, the old id belongs to it.
-
-### REST
-
-`GET /moved/{id}/` (readers too): `200` with
-`{"oldId": "…", "type": "document", "item": ItemRef, "movedAt": "<RFC 3339>"}` when `{id}`
-is an old id of an item that still exists, otherwise `404`. A current id also answers
-`404`: it has not moved.
-
-`GET /moved/?id=<id>&id=<id>…` (readers too) asks about several ids in one request, for
-clients that hold many local copies:
-
-```json
-{ "moved": [ { "oldId": "577…", "type": "document", "item": { "type": "document", "id": "130…", "path": "Handbuch/guide/setup.md", "name": "setup" }, "movedAt": "2026-11-01T10:00:00Z" } ] }
-```
-
-- Each element of `moved` is the `200` answer of `GET /moved/{id}/` for that id, in the
-  order of the request. An id appears at most once, also when the request repeats it.
-- An id without an element would answer `404` there: it is current, unknown or gone. The
-  answer does not say which. `moved` is `[]` when nothing moved or the request has no id.
-- At most 200 `id` parameters per request, repeats included. More answer `400`
-  `bad-request` with `details: {"reason": "too-many-ids", "maxIds": 200}`, and nothing is
-  resolved. Clients with more ids send several requests.
-- Authorization is that of `GET /moved/{id}/`. Every account may read every item, so no
-  answer depends on the user.
-- Any answer other than `200` says nothing about any of the ids: ask again later.
-- `features` of `GET /server-info/` (see [auth.md](auth.md)) contains `moved-lookup` on a
-  server with this route. On a server without it, use `GET /moved/{id}/`, which stays
-  available.
-
-Every `404` (`not-found`) of an item endpoint for an id that has a redirect carries it:
-
-```json
-{ "name": "Not found", "code": "not-found", "message": "No item with id '577…' found",
-  "details": { "movedTo": { "type": "document", "id": "130…", "path": "Handbuch/guide/setup.md", "name": "setup" } } }
-```
-
-### Document websocket
-
-The client connects to `GET /document/{id}/ws/` with the id it knows and sends `hello`
-with its `epoch`, as today. The server decides after authenticating the `hello`:
-
-1. **The id names no document, and it has a redirect:** the server upgrades, accepts the
-   `hello`, then sends `document-renamed` with the current id and closes with `4009`.
-   (Without a redirect it still answers `404` before the upgrade.)
-2. **The id names a document, and `hello.epoch` is the epoch of that document**, or the
-   `hello` has no epoch: normal connection. An epoch from the document's `previousEpochs`
-   (a compaction, [sync-protocol.md](sync-protocol.md#history-size-and-compaction)) counts
-   as its epoch here and in step 3: if that epoch's archive still exists, the server asks
-   the client for its changes against it (`archived-epoch`), else it gets the current epoch.
-3. **The id names a document, `hello.epoch` is set but differs, and a redirect of this id
-   leads to an existing document whose epoch is `hello.epoch`:** the client holds the old
-   document that moved away, and a new document was created at its old path. The server
-   sends `document-renamed` pointing to the moved document and closes with `4009`.
-   Without this check the client would apply its unsynced edits to the wrong document.
-4. Otherwise the normal connection with the epoch handling of
-   [sync-protocol.md](sync-protocol.md#epochs-and-offline-edits) (the server lost its
-   state).
-
-`document-renamed` is unchanged:
-`{"type":"document-renamed","documentId":"<old>","newDocumentId":"<new>"}`. The client
-reconnects to `newDocumentId` with the same `epoch` and keeps its document. The Automerge
-state moved with the file, so the epoch matches and the offline edits merge with a normal
-sync, including the server's reference rewrites.
-
-### Events websocket
-
-Before `tree-changed`, a move sends
-
-```json
-{ "type": "items-moved", "moves": [ { "type": "document", "oldId": "577…", "newId": "130…", "oldPath": "guide/setup.md", "newPath": "Handbuch/guide/setup.md" } ] }
-```
-
-with the `moved` list of the move answer. Clients that missed it (disconnected) still
-fetch the tree after reconnecting and learn about old ids through the redirects above.
+`redirects.json` was migrated into the path history at the first start of the backend with the
+registry and renamed to `redirects.json.migrated`, see stable-ids.md section 8.
 
 ### Client rules
 
 - Persist documents for offline use with their id **and** epoch (they already must).
-- On `document-renamed` (live or right after `hello`), on `items-moved`, and on a `404`
-  with `details.movedTo`: re-key everything stored under the old id (Automerge document,
-  server heads, actor id, open tabs, drafts, recent lists) to the new id, then reconnect.
-  Never drop the local document because its id is unknown.
-- A client that holds an id that answers `404` without `movedTo`, and a websocket that
-  closes with `4004`, means the document is gone: keep the local copy and offer to save it
-  (as `document-deleted` says today).
+- A move changes no id: nothing needs re-keying. The move answer still carries `oldId`,
+  `newId`, `moved[].oldId`/`newId` and `documents[].newDocumentId`, each equal to the id,
+  until both clients stop reading them (stable-ids.md, B5).
+- An id that answers `404`, and a websocket that closes with `4004`, means the item is gone:
+  keep the local copy and offer to save it (as `document-deleted` says today).
 
 ## 8. The link path algorithm
 
@@ -753,9 +673,8 @@ Clients switch on `code` and `details.reason`.
 | HTTP | `code` | `details` | When |
 |---|---|---|---|
 | 400 | `bad-request` | `reason`: `invalid-name`, `blacklisted`, `into-itself`, `root`, `no-change`, `invalid-type` | invalid move |
-| 400 | `bad-request` | `reason: "too-many-ids"`, `maxIds` | more ids than `GET /moved/` allows |
 | 403 | `forbidden` | | readers |
-| 404 | `not-found` | `movedTo` (optional, see section 7) | unknown item or target section |
+| 404 | `not-found` | | unknown item or target section |
 | 409 | `conflict` | `reason: "exists"`, `path`, `reserved` | the new path exists; `reserved: true` when a file on its way holds it |
 | 500 | `internal` | | the move failed and was undone |
 
@@ -789,27 +708,19 @@ Clients switch on `code` and `details.reason`.
   drag and drop in the tree, if the platform supports it). First `POST /move/` with
   `dryRun: true`, show the affected documents and lines, then the same request with
   `dryRun: false`. Rename dialogs may show the same preview.
-- **After a move:** handle `items-moved` (re-key open editors, tabs and caches, update the
-  current route), then refetch the tree on `tree-changed`. The rewritten links of an open
-  document travel on its own websocket, `items-moved` and `tree-changed` on the events
-  websocket: there is no order between the two, either can arrive first. A client that
+- **After a move:** refetch the tree on `tree-changed`; ids, open editors, tabs, caches and
+  routes stay as they are. The rewritten links of an open document travel on its own
+  websocket, `tree-changed` on the events websocket: there is no order between the two,
+  either can arrive first. A client that
   resolves links against its copy of the tree must check the links of open documents again
   after refetching it, and must not keep a resource it could not resolve or load marked as
   missing.
-- **Redirects:** on `document-renamed` (also right after `hello`), and on a `404` with
-  `details.movedTo`, re-key all local data of the old id to the new id and continue. Never
-  discard a local document because its id is unknown.
+- Never discard a local document because its id is unknown.
 - **Broken references and unused resources** views (an admin or maintenance screen is
   enough).
 
-**Web:** keep the route (`/document/{id}`) current: replace the URL on a re-key, and
-resolve bookmarked old ids through `GET /moved/{id}/`.
-
 **Android:** for every document held offline, the next connection uses the stored id and
-epoch; follow `document-renamed` and re-key the stored copy before syncing. Run the
-re-key in the same transaction as the update of the stored document, so a crash in between
-cannot lose the copy. To ask about many stored copies at once, use `GET /moved/?id=…&id=…`
-where `GET /server-info/` lists the feature `moved-lookup`.
+epoch.
 
 ## 13. Limits and future work
 
@@ -820,5 +731,5 @@ where `GET /server-info/` lists the feature `moved-lookup`.
 - References written in a URL style that only works with `use_directory_urls` are
   reported as broken and not rewritten.
 - One item per move; moving several items is several requests (each one atomic).
-- The redirect table only grows; at about 200 bytes per moved item that is fine for years
+- The path history only grows; at about 200 bytes per moved item that is fine for years
   of wiki use.

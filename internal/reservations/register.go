@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/collab"
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/itemids"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/metrics"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
 )
@@ -195,8 +196,8 @@ func (m *Manager) Register(accountID string, req *RegisterRequest) ([]*Result, e
 	}
 	// the resources of items that were done with a file already there
 	for _, r := range results {
-		if r.Type == wiki.TypeResource && r.State == StateDone && r.Resource == nil && r.ID != "" {
-			r.Resource = m.tm.GetResource(r.ID)
+		if r.Type == wiki.TypeResource && r.State == StateDone && r.Resource == nil && r.Path != "" {
+			r.Resource = m.tm.ResourceAt(r.Path)
 		}
 	}
 	m.tm.UnlockFS()
@@ -868,13 +869,30 @@ func (m *Manager) abs(rel string) (string, error) {
 	return wiki.Within(m.tm.RootPath(), filepath.FromSlash(rel))
 }
 
-// mkdirAll creates a folder relative to the docs folder, with its parents
+// mkdirAll creates a folder relative to the docs folder, with its parents. Every new folder
+// gets a new id in the item registry. Caller holds fsLock.
 func (m *Manager) mkdirAll(rel string) error {
-	abs, err := m.abs(rel)
-	if err != nil {
+	if _, err := m.abs(rel); err != nil {
 		return err
 	}
-	return os.MkdirAll(abs, 0o755)
+	dir := ""
+	for name := range strings.SplitSeq(rel, "/") {
+		dir = path.Join(dir, name)
+		abs, err := m.abs(dir)
+		if err != nil {
+			return err
+		}
+		if info, err := os.Stat(abs); err == nil && info.IsDir() {
+			continue
+		}
+		err = m.tm.WriteNewItem(wiki.TypeSection, dir, itemids.NewID(), itemids.OriginServer, "", func() error {
+			return os.Mkdir(abs, 0o755)
+		})
+		if err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 // hasSHA256 reports whether the file at p has the sha256; a file that cannot be read has not

@@ -80,9 +80,6 @@ const FeatureChanges = "changes"
 // section 11
 const FeatureHistory = "history"
 
-// FeatureMovedLookup in GET /server-info/ says that the server has GET /moved/?id=…&id=…
-const FeatureMovedLookup = "moved-lookup"
-
 func optionalString(s string) *string {
 	if s == "" {
 		return nil
@@ -134,7 +131,7 @@ func (rs *RestService) serverInfo(c *echo.Context) error {
 		}
 		methods = append(methods, "device-link")
 	}
-	features := []string{FeatureMovedLookup, FeatureJoinPresence, FeatureInstancePresence, FeatureAvatars, FeaturePins, FeatureFeed, FeaturePinOrder, FeaturePageMeta, FeatureWikiConfig, FeatureFeedRanges, FeatureFeedFilters, FeatureQRCodes, FeatureForwardAuth, FeatureChanges, FeatureAgentFocus, FeaturePresenceIndexes, FeatureSearchHistory, FeatureFeedAudience, FeatureFeedAudienceDocuments}
+	features := []string{FeatureJoinPresence, FeatureInstancePresence, FeatureAvatars, FeaturePins, FeatureFeed, FeaturePinOrder, FeaturePageMeta, FeatureWikiConfig, FeatureFeedRanges, FeatureFeedFilters, FeatureQRCodes, FeatureForwardAuth, FeatureChanges, FeatureAgentFocus, FeaturePresenceIndexes, FeatureSearchHistory, FeatureFeedAudience, FeatureFeedAudienceDocuments}
 	if rs.git != nil {
 		features = append(features, FeatureHistory, FeatureRevert, FeatureRevertCheck, FeatureBlame)
 	}

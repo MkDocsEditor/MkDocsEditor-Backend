@@ -855,7 +855,7 @@ provider (from the AAGUID) and absent for unknown authenticators.
  "webClientUrl": "https://wiki.markusressel.de", "setupRequired": false, "authDisabled": false,
  "passkeys": {"enabled": true, "rpId": "markusressel.de"},
  "loginMethods": ["password", "passkey", "device-link"], "require2FA": false,
- "features": ["moved-lookup", "join-presence", "instance-presence", "access-requests"]}
+ "features": ["join-presence", "instance-presence", "access-requests"]}
 ```
 
 - `name`: `server.instanceName`, else the host of `webClientUrl`, else the host of the
@@ -868,8 +868,7 @@ provider (from the AAGUID) and absent for unknown authenticators.
   are enabled), `device-link` (always, unless `authDisabled`). Empty with `authDisabled`.
 - `features`: optional API features of this server, for clients that also talk to older
   servers. A server from before this field has none. Clients ignore names they do not
-  know. `moved-lookup`: `GET /moved/?id=…&id=…`, see
-  [references.md](references.md#7-ids-after-a-move-redirects). `instance-presence`: presence and ghosts are per client instance, see
+  know. `instance-presence`: presence and ghosts are per client instance, see
   [sync-protocol.md](sync-protocol.md#client-instances). `join-presence`: presence
   has `lastActiveAt`, see [sync-protocol.md](sync-protocol.md#6-presence). `agent-focus`:
   agent presence can have a focus, see [sync-protocol.md](sync-protocol.md#agents).

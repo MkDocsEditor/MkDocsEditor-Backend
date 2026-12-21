@@ -1,6 +1,6 @@
-# Stable ids (design draft)
+# Stable ids
 
-Status: design draft, nothing implemented. Written by the backend design session, with a survey
+Status: B0 and B1 implemented (section 14 lists where the code differs from this design). Written by the backend design session, with a survey
 of the Android and web clients (`origin/master`, December 2026), an independent review, and
 Markus's answers to the open questions. Companion designs:
 [offline-resources.md](offline-resources.md) (reservations), [references.md](references.md)
@@ -263,8 +263,8 @@ runs:
 
 An op lives only as long as its operation: the operation removes it when it returns, whatever the
 outcome, so a leftover op can never apply to an unrelated change made outside the server later.
-Ops older than one minute are dropped by every build, except at startup, where the first build
-applies or drops all of them (section 6).
+Ops do not expire while the process that wrote them runs: a slow operation (a big upload) stays
+the server's until it ends. At startup the first build applies or drops all of them (section 6).
 
 ### Fingerprints and hashes
 
@@ -782,3 +782,33 @@ and cached text; a move answer with `newId == oldId` changes nothing; registrati
 `documents[]` without `epoch`. With offline pages against stable ids: a page keeps its id through
 registration, also at `-2`; a merged folder and a same-sha256 file map `reservationId` to the
 answer's id; a page answered `page-deleted` is re-keyed locally and registers again.
+
+### Where the implementation differs
+
+- `pending_ops` has three more columns: `origin` (of a create), `applied` (the effect is in the
+  rows, so the start reverts it when it is not on disk) and `made_row` (the create made a new row,
+  which a revert turns into a tombstone; a create that took over a known id leaves it to the
+  build). `applied` and `made_row` are written in the same transaction as the rows, and the start
+  applies an op that is on disk again whatever its flag says. `op_id` is `AUTOINCREMENT`, so an
+  id is never reused. `path_history` has `op_id`, so a cancelled move deletes exactly its rows.
+- Ops do not expire while their process runs (section 4); only the start drops leftovers.
+- The migration archives active states without a page at their path before the seed, so they
+  become tombstones (section 8 step 5); `openSession` treats a state without `itemId` as another
+  item's.
+- A move op stores no reservation and page lists. The first build after the start recomputes them
+  from the op's paths and lines up the reservations and rename records the same way a live move
+  does.
+- The fingerprint columns (`dev`, `inode`, `size`, `mtime_ns`) and `sha256` of `items` stay 0 and
+  empty until B3, the only phase that reads them.
+- A document whose missing row becomes a tombstone keeps its Automerge state in the active
+  directory until the next access; archiving unloaded states comes with B3.
+- `MovedFrom` of a path tries older history rows when the item of the newest row is gone.
+- The seed writes `items.migrated` only after every sidecar has its `itemId`, so a crash during
+  the seed seeds again at the next start.
+- In B1, `--rebuild-item-ids` passes no reservation hints: the items of done reservations get the
+  ids of their paths. B2 reads them from `reservations.db`.
+- `BeginCreate` refuses an id the registry has or had (`ErrIDExists`): an id is created once, so
+  a create never takes over or brings back another row, and a cancelled create only tombstones
+  the row it made.
+- A failed move is undone (registry and rename back) under the build lock, so no build sees the
+  items at their new paths without the op.

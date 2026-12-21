@@ -12,14 +12,13 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
 	"unicode"
 
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/configuration"
-	"github.com/OneOfOne/xxhash"
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/itemids"
 )
 
 const (
@@ -148,6 +147,11 @@ type TreeManager struct {
 
 	rootPath string
 	mkdocs   configuration.MkDocsConfiguration
+	// registry gives every item its stable id, see docs/stable-ids.md
+	registry *itemids.Registry
+	// afterDiskChange runs between the disk change of a create or delete and its registry
+	// update, for tests (SetAfterDiskChange)
+	afterDiskChange func()
 	// tree is the current snapshot, nil before the first build
 	tree *treeSnapshot
 
@@ -204,13 +208,19 @@ func newTreeSnapshot(root *Section) *treeSnapshot {
 	return t
 }
 
-// NewTreeManager creates a TreeManager for the configured docs path. It has no tree until the
-// first CreateItemTree.
-func NewTreeManager(mkdocs configuration.MkDocsConfiguration) *TreeManager {
+// NewTreeManager creates a TreeManager for the configured docs path with the item registry,
+// which must be open (and seeded) already. It has no tree until the first CreateItemTree.
+func NewTreeManager(mkdocs configuration.MkDocsConfiguration, registry *itemids.Registry) *TreeManager {
 	return &TreeManager{
 		rootPath: filepath.Clean(mkdocs.DocsPath),
 		mkdocs:   mkdocs,
+		registry: registry,
 	}
+}
+
+// Registry returns the item registry
+func (tm *TreeManager) Registry() *itemids.Registry {
+	return tm.registry
 }
 
 // SetModelPreviews sets which 3D model features work and the function that gives the
@@ -286,10 +296,9 @@ func (tm *TreeManager) CreateItemTree() {
 	defer tm.buildLock.Unlock()
 
 	tm.build++
-	ignore := tm.newIgnoreMatcher()
-	parent, name := filepath.Split(tm.rootPath)
-	root := tm.createSectionForTree(parent, name, RootSectionID)
-	tm.populateItemTree(root, root.Path, ignore)
+	root := tm.scanTree()
+	ids := tm.registry.Reconcile(Entries(root))
+	setIDs(root, ids)
 	setSectionIndexes(root)
 	tm.meta.prune(tm.build)
 
@@ -310,6 +319,51 @@ func (tm *TreeManager) CreateItemTree() {
 	}
 }
 
+// scanTree walks the docs folder into a tree without ids. Caller holds buildLock.
+func (tm *TreeManager) scanTree() *Section {
+	ignore := tm.newIgnoreMatcher()
+	parent, name := filepath.Split(tm.rootPath)
+	root := tm.createSectionForTree(parent, name)
+	root.ID = RootSectionID
+	tm.populateItemTree(root, root.Path, ignore)
+	return root
+}
+
+// ScanEntries walks the docs folder and returns its items, for seeding the registry
+func (tm *TreeManager) ScanEntries() []itemids.Entry {
+	tm.buildLock.Lock()
+	defer tm.buildLock.Unlock()
+	return Entries(tm.scanTree())
+}
+
+// Entries lists the items of a tree for the registry
+func Entries(root *Section) []itemids.Entry {
+	var entries []itemids.Entry
+	for s := range root.Walk() {
+		entries = append(entries, itemids.Entry{Path: s.RelPath, Type: TypeSection})
+		for _, d := range s.Documents {
+			entries = append(entries, itemids.Entry{Path: d.RelPath, Type: TypeDocument})
+		}
+		for _, r := range s.Resources {
+			entries = append(entries, itemids.Entry{Path: r.RelPath, Type: TypeResource})
+		}
+	}
+	return entries
+}
+
+// setIDs sets the ids of a tree from the ids of its paths
+func setIDs(root *Section, ids map[string]string) {
+	for s := range root.Walk() {
+		s.ID = ids[s.RelPath]
+		for _, d := range s.Documents {
+			d.ID = ids[d.RelPath]
+		}
+		for _, r := range s.Resources {
+			r.ID = ids[r.RelPath]
+		}
+	}
+}
+
 // recursive function that creates a subtree of the complete item tree
 func (tm *TreeManager) populateItemTree(section *Section, path string, ignore func(string) bool) {
 	files, err := os.ReadDir(path)
@@ -325,7 +379,7 @@ func (tm *TreeManager) populateItemTree(section *Section, path string, ignore fu
 		}
 
 		if f.IsDir() {
-			subSection := tm.createSectionForTree(path, f.Name(), "")
+			subSection := tm.createSectionForTree(path, f.Name())
 			section.Subsections = append(section.Subsections, subSection)
 			tm.populateItemTree(subSection, subSection.Path, ignore)
 			continue
@@ -390,33 +444,11 @@ func (tm *TreeManager) BlockedPaths() []string {
 	return blocked
 }
 
-// creates a (non-cryptographic) hash of the given string
-func createHash(s string) string {
-	return strconv.FormatUint(xxhash.ChecksumString64(s), 10)
-}
-
-// GenerateID generates the item id for the given path
-func (tm *TreeManager) GenerateID(path string) string {
-	if filepath.Clean(path) == tm.rootPath {
-		return RootSectionID
-	}
-	return createHash(path)
-}
-
-// IDOfRelPath returns the item id of a path relative to the docs folder
-func (tm *TreeManager) IDOfRelPath(rel string) string {
-	return tm.GenerateID(filepath.Join(tm.rootPath, filepath.FromSlash(rel)))
-}
-
 // creates a section object for storing in the tree
-func (tm *TreeManager) createSectionForTree(path string, name string, id string) *Section {
+func (tm *TreeManager) createSectionForTree(path string, name string) *Section {
 	sectionPath := filepath.Join(path, name)
-	if id == "" {
-		id = tm.GenerateID(sectionPath)
-	}
 	return &Section{
 		Type:        TypeSection,
-		ID:          id,
 		Name:        name,
 		Path:        sectionPath,
 		RelPath:     tm.relPath(sectionPath),
@@ -435,7 +467,6 @@ func (tm *TreeManager) createDocumentForTree(parentFolderPath string, f os.FileI
 	meta, title := tm.meta.get(documentPath, relPath, f, tm.build)
 	return &Document{
 		Type:     TypeDocument,
-		ID:       tm.GenerateID(documentPath),
 		Name:     strings.TrimSuffix(fileName, MarkdownFileExtension),
 		Path:     documentPath,
 		RelPath:  relPath,
@@ -452,7 +483,6 @@ func (tm *TreeManager) createResourceForTree(parentFolderPath string, f os.FileI
 	mimeType := MimeTypeOf(f.Name())
 	r := &Resource{
 		Type:      TypeResource,
-		ID:        tm.GenerateID(resourcePath),
 		Name:      f.Name(),
 		Path:      resourcePath,
 		RelPath:   tm.relPath(resourcePath),
@@ -572,6 +602,56 @@ func (tm *TreeManager) newChildPath(parentSectionID string, fileName string, fol
 	return filePath, nil
 }
 
+// WriteNewItem writes a new item through the item registry: it announces the item at relPath
+// with the id (itemids.NewID for a server creation, the client's id for a reservation) before
+// write touches the disk, so a tree build in between gives the item that id, and ends the
+// announcement afterwards. origin is itemids.OriginServer or itemids.OriginReservation,
+// accountID the account of a reservation. Caller holds fsLock. See docs/stable-ids.md section 4.
+func (tm *TreeManager) WriteNewItem(itemType string, relPath string, id string, origin string, accountID string, write func() error) error {
+	op, err := tm.registry.BeginCreate(itemType, relPath, id, origin, accountID)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		// a panic must not leave the op behind: ops do not expire while the server runs
+		if p := recover(); p != nil {
+			tm.registry.Cancel(op)
+			panic(p)
+		}
+	}()
+	if err = write(); err != nil {
+		tm.registry.Cancel(op)
+		return err
+	}
+	if tm.afterDiskChange != nil {
+		tm.afterDiskChange()
+	}
+	if err = tm.registry.Finish(op); err != nil {
+		// the item is there: the next build gives it a new id
+		log.Printf("Unable to record the id of the new item %s: %v", relPath, err)
+	}
+	return nil
+}
+
+// WithBuildLock runs f with the build lock held, so no tree build runs at the same time. Lock
+// order: fsLock, then the build lock, then the registry.
+func (tm *TreeManager) WithBuildLock(f func()) {
+	tm.buildLock.Lock()
+	defer tm.buildLock.Unlock()
+	f()
+}
+
+// SetAfterDiskChange sets a function that runs between the disk change of a create or delete
+// and its registry update, with fsLock held. For tests: a tree build there must keep the ids.
+func (tm *TreeManager) SetAfterDiskChange(f func()) {
+	tm.afterDiskChange = f
+}
+
+// createItem is WriteNewItem for a creation of the server. Caller holds fsLock.
+func (tm *TreeManager) createItem(itemType string, absPath string, write func() error) error {
+	return tm.WriteNewItem(itemType, tm.relPath(absPath), itemids.NewID(), itemids.OriginServer, "", write)
+}
+
 // CreateSection creates a new section with the given name as a child of the given parent section
 func (tm *TreeManager) CreateSection(parentSectionID string, sectionName string) (*Section, error) {
 	tm.fsLock.Lock()
@@ -581,7 +661,7 @@ func (tm *TreeManager) CreateSection(parentSectionID string, sectionName string)
 	if err != nil {
 		return nil, err
 	}
-	if err = os.Mkdir(sectionPath, 0o755); err != nil {
+	if err = tm.createItem(TypeSection, sectionPath, func() error { return os.Mkdir(sectionPath, 0o755) }); err != nil {
 		return nil, err
 	}
 	tm.CreateItemTree()
@@ -601,15 +681,18 @@ func (tm *TreeManager) CreateDocument(parentSectionID string, documentName strin
 	if err != nil {
 		return nil, err
 	}
-	f, err := os.OpenFile(documentPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	err = tm.createItem(TypeDocument, documentPath, func() error {
+		f, err := os.OpenFile(documentPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err != nil {
+			return err
+		}
+		// the front matter is a convenience: if it cannot be written, the document stays empty
+		if _, err = f.WriteString(NewPageText(tm.relPath(documentPath))); err != nil {
+			log.Printf("Unable to write the front matter of the new document %s: %v", documentName, err)
+		}
+		return f.Close()
+	})
 	if err != nil {
-		return nil, err
-	}
-	// the front matter is a convenience: if it cannot be written, the document stays empty
-	if _, err = f.WriteString(NewPageText(tm.relPath(documentPath))); err != nil {
-		log.Printf("Unable to write the front matter of the new document %s: %v", documentName, err)
-	}
-	if err = f.Close(); err != nil {
 		return nil, err
 	}
 	tm.CreateItemTree()
@@ -625,17 +708,22 @@ func (tm *TreeManager) CreateResource(parentSectionID string, resourceName strin
 	if err != nil {
 		return nil, err
 	}
-	dst, err := os.OpenFile(resourcePath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+	err = tm.createItem(TypeResource, resourcePath, func() error {
+		dst, err := os.OpenFile(resourcePath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err != nil {
+			return err
+		}
+		_, err = io.Copy(dst, content)
+		closeErr := dst.Close()
+		if err == nil {
+			err = closeErr
+		}
+		if err != nil {
+			_ = os.Remove(resourcePath)
+		}
+		return err
+	})
 	if err != nil {
-		return nil, err
-	}
-	_, err = io.Copy(dst, content)
-	closeErr := dst.Close()
-	if err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		_ = os.Remove(resourcePath)
 		return nil, err
 	}
 	tm.CreateItemTree()
@@ -704,8 +792,21 @@ func (tm *TreeManager) DeleteItemIf(id string, itemType string, check func(absPa
 		}
 	}
 
-	if err := os.RemoveAll(path); err != nil {
+	// the ids of the item and everything below it become tombstones at once, see
+	// docs/stable-ids.md section 4
+	op, err := tm.registry.BeginDelete(itemType, tm.relPath(path))
+	if err != nil {
 		return false, err
+	}
+	if err = os.RemoveAll(path); err != nil {
+		tm.registry.Cancel(op)
+		return false, err
+	}
+	if tm.afterDiskChange != nil {
+		tm.afterDiskChange()
+	}
+	if err = tm.registry.Finish(op); err != nil {
+		log.Printf("Unable to record the deletion of %s in the item registry: %v", path, err)
 	}
 	tm.CreateItemTree()
 	return true, nil

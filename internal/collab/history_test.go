@@ -31,7 +31,7 @@ func historyServer(t *testing.T) (*SyncServer, *wiki.Document, string) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = authn.Close() })
-	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs)
+	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs, wikitest.Registry(t))
 	tm.CreateItemTree()
 	s, err := NewSyncServer(tm, authn, stateDir, nil)
 	if err != nil {
@@ -39,7 +39,7 @@ func historyServer(t *testing.T) (*SyncServer, *wiki.Document, string) {
 	}
 	t.Cleanup(s.Close)
 	s.history.limits = HistoryLimits{CompactOperations: 150, CompactInterval: time.Hour, ArchiveRetention: 24 * time.Hour}
-	d := tm.GetDocument(tm.IDOfRelPath("index.md"))
+	d := tm.DocumentAt("index.md")
 	if d == nil {
 		t.Fatal("no index.md")
 	}
@@ -667,6 +667,7 @@ func (r *renameStub) RenamedFrom(string, string) bool      { return false }
 func (r *renameStub) HasRenameActor(string, []string) bool { return false }
 func (r *renameStub) RenamePages() []string                { return nil }
 func (r *renameStub) HasRenameRecords(string) bool         { return false }
+func (r *renameStub) ItemID(string) string                 { return "" }
 func (r *renameStub) PageMoved(string, []string)           {}
 func (r *renameStub) CopyRenameActor(page, from, to string) {
 	r.copied = append(r.copied, [3]string{page, from, to})

@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/configuration"
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/itemids"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
 )
 
@@ -98,4 +99,30 @@ func FindResource(s *wiki.Section, name string) *wiki.Resource {
 		}
 	}
 	return nil
+}
+
+// Registry opens an item registry in a temporary folder, closed when the test ends
+func Registry(t *testing.T) *itemids.Registry {
+	t.Helper()
+	return OpenRegistry(t, t.TempDir())
+}
+
+// OpenRegistry opens the item registry of a state directory, closed when the test ends
+func OpenRegistry(t *testing.T, stateDir string) *itemids.Registry {
+	t.Helper()
+	r, err := itemids.Open(stateDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r.Close() })
+	return r
+}
+
+// NewTreeManager returns a tree manager of the project New created, with a registry in a
+// temporary folder, after its first build
+func NewTreeManager(t *testing.T) *wiki.TreeManager {
+	t.Helper()
+	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs, Registry(t))
+	tm.CreateItemTree()
+	return tm
 }

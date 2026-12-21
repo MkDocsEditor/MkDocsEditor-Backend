@@ -81,11 +81,10 @@ By this design:
 (`GET /section/`) lists them with `id`, `name`, `path`, `filesize`, `modtime`, `mimeType`,
 `kind`, `thumbnail`, `model` and `modelRevision` ([references.md](references.md) section 9).
 
-**Ids** are `xxhash64` of the **absolute server path** (`wiki.TreeManager.GenerateID`), so a
-client cannot compute an id from a path. Both clients resolve the relative links of a page
-against their copy of the tree and take the id from there (Android `WikiTree.resolve`, web
-`services/treeIndex.ts`). A move changes the id; the redirect table maps old ids to new ones
-([references.md](references.md) section 7).
+**Ids** are assigned once by the item registry and kept through moves
+([stable-ids.md](stable-ids.md)). Both clients resolve the relative links of a page against their
+copy of the tree and take the id from there (Android `WikiTree.resolve`, web
+`services/treeIndex.ts`).
 
 **Pages:** `POST /document/` creates the file with a front matter template
 (`wiki.newDocumentContent`). The server creates the Automerge document when the file is first
@@ -674,9 +673,8 @@ an old path, which neither the redirect table nor the late fix could repair. Wri
 **Moves** of a folder that holds reservations:
 
 - move the reservations with it: new path, new id;
-- append redirect entries for them (old id → new id). Redirect resolution only finds items in
-  the tree, so this helps only after the file is done: a late request for the old id then gets
-  `404` with `movedTo`. While the file is pending, clients learn the new path and id from
+- add path history rows for them (stable-ids.md), so the late fix of links finds them after the
+  file is done. While the file is pending, clients learn the new path and id from
   `reservations-changed`;
 - map the requested and final paths of the rename records of section 8 the same way (the
   mapped requested path is added, the old one kept: the client's links may point to either);
@@ -837,8 +835,7 @@ message of these two says why the file is not at the replaced path.
 On reconnect it fetches the backlinks again (section 12 if they grew), then sends
 `DELETE /resource/{id}/` with `If-Match: "sha256:<hex>"`: `200` deleted; `412` changed meanwhile
 (section 12; code `precondition-failed`, `details.sha256` is the hash of the version there now);
-`404` with `movedTo` (repeated against the new id if the hash still matches); `404` without
-(already gone). The server checks the hash under the tree lock, so no write slips in between;
+`404` (moved or already gone; a move keeps the id, so a moved file is still found by it). The server checks the hash under the tree lock, so no write slips in between;
 `If-Match` on a page or folder answers `400`. Modification times are not used as conditions: they have nanosecond
 precision on the server but second precision in HTTP dates, and a `git checkout` changes them
 without changing the file.
@@ -1200,7 +1197,7 @@ A3 and W2, B4 before A1, A4 and W3, B5 last.
   `-2`, its pages and files follow, in the same call and in a later call); a file naming only a
   rejected page (`page-rejected`);
 - replace: matching base; stale base → keep-both with `details.keptBoth`; moved file; deleted
-  file recreated; conditional delete (`200`, `412`, `404` + `movedTo`);
+  file recreated; conditional delete (`200`, `412`, `404`);
 - rejections; quota by bytes and by count; expiry and startup cleanup.
 
 **Client tests:** overlay resolution (staged, others pending, failed, missing); the gate before

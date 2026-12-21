@@ -19,6 +19,7 @@ import (
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/configuration"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/gitremote"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/gitstore"
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/itemids"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/metrics"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/nativemem"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/push"
@@ -69,10 +70,23 @@ func runServer(cmd *cobra.Command, _ []string) error {
 	conf := configuration.CurrentConfig
 	// before the first document is loaded
 	defer nativemem.Start()()
-	treeManager := wiki.NewTreeManager(conf.MkDocs)
-
 	if err := collab.CheckStateDir(conf.MkDocs.StateDir, conf.MkDocs.DocsPath); err != nil {
 		return fmt.Errorf("invalid state directory: %w", err)
+	}
+	registry, err := openItemRegistry(conf)
+	if err != nil {
+		return err
+	}
+	defer func() {
+		if cerr := registry.Close(); cerr != nil {
+			log.Printf("Unable to close the item registry: %v", cerr)
+		}
+	}()
+	treeManager := wiki.NewTreeManager(conf.MkDocs, registry)
+	if registry.NeedsSeed() {
+		if err = collab.SeedItemRegistry(registry, treeManager, conf.MkDocs.StateDir, nil, global.RebuildItemIDs); err != nil {
+			return err
+		}
 	}
 	if _, err := api.ParseTrustedProxies(conf.Server.TrustedProxies); err != nil {
 		return fmt.Errorf("invalid server.trustedProxies: %w", err)
@@ -310,6 +324,23 @@ func printStartupInfo() {
 	green(banner, configuration.CurrentConfig.Server.Host, configuration.CurrentConfig.Server.Port, configuration.CurrentConfig.MkDocs.DocsPath)
 }
 
+// openItemRegistry opens the item registry of the state directory, moving the old one aside
+// first for --rebuild-item-ids. A registry that cannot be opened stops the start: a new one would
+// change ids, see docs/stable-ids.md section 6.
+func openItemRegistry(conf configuration.Configuration) (*itemids.Registry, error) {
+	if global.RebuildItemIDs {
+		log.Printf("Rebuilding the item registry (--rebuild-item-ids)")
+		if err := itemids.PrepareRebuild(conf.MkDocs.StateDir); err != nil {
+			return nil, fmt.Errorf("unable to move the item registry aside: %w", err)
+		}
+	}
+	registry, err := itemids.Open(conf.MkDocs.StateDir)
+	if err != nil {
+		return nil, fmt.Errorf("unable to open the item registry: %w", err)
+	}
+	return registry, nil
+}
+
 // Execute adds all child commands to the root command and sets flags appropriately.
 // This is called by main.main(). It only needs to happen once to the rootCmd.
 func Execute() {
@@ -317,6 +348,7 @@ func Execute() {
 	rootCmd.PersistentFlags().StringVarP(&global.CfgFile, "config", "c", "", "path to the configuration file (default: ./mkdocsrest.yaml, ~/mkdocsrest.yaml, ~/.mkdocsrest/, /etc/mkdocsrest/)")
 	rootCmd.PersistentFlags().BoolVar(&global.NoColor, "no-color", false, "disable colored output")
 	rootCmd.PersistentFlags().BoolVar(&global.NoStyle, "no-style", false, "disable styled output")
+	rootCmd.Flags().BoolVar(&global.RebuildItemIDs, "rebuild-item-ids", false, "rebuild the item registry items.db from the state directory (after it was lost); ids of items without a page state that moved since the upgrade change")
 
 	if err := rootCmd.Execute(); err != nil {
 		fmt.Fprintln(os.Stderr, err)

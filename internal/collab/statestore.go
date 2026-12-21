@@ -12,10 +12,12 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"time"
 
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/itemids"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
 )
 
@@ -37,6 +39,10 @@ const (
 type DocumentMeta struct {
 	// UUID is the stable internal id of the document state
 	UUID string `json:"uuid"`
+	// ItemID is the id of the document item the state belongs to, see docs/stable-ids.md
+	// section 10. A state comes back only for the item with this id. Empty for a state that
+	// belongs to no item.
+	ItemID string `json:"itemId,omitempty"`
 	// Path of the markdown file relative to the docs folder, slash separated
 	Path string `json:"path"`
 	// Epoch identifies the lineage of the Automerge document
@@ -115,8 +121,8 @@ type StateStore struct {
 	generations map[string]uint64
 	// active documents: path -> meta
 	index map[string]*DocumentMeta
-	// deleted documents: path -> meta (the most recently deleted one)
-	deleted map[string]*DocumentMeta
+	// deleted documents: path -> every deleted state of the path, newest last
+	deleted map[string][]*DocumentMeta
 }
 
 // NewStateStore opens (and creates) the state directory and indexes the saved documents
@@ -124,7 +130,7 @@ func NewStateStore(dir string) (*StateStore, error) {
 	s := &StateStore{
 		dir:         dir,
 		index:       map[string]*DocumentMeta{},
-		deleted:     map[string]*DocumentMeta{},
+		deleted:     map[string][]*DocumentMeta{},
 		generations: map[string]uint64{},
 	}
 	if err := os.MkdirAll(filepath.Join(dir, stateDocumentsDir, stateDeletedDir), 0o750); err != nil {
@@ -137,10 +143,18 @@ func NewStateStore(dir string) (*StateStore, error) {
 	if err := s.recoverCompactions(); err != nil {
 		return nil, err
 	}
-	if err := s.scan(filepath.Join(dir, stateDocumentsDir), s.index); err != nil {
+	if err := s.scan(filepath.Join(dir, stateDocumentsDir), func(meta *DocumentMeta) {
+		if existing, ok := s.index[meta.Path]; ok && existing.LastChange.After(meta.LastChange) {
+			// keep the newer one, the other stays on disk untouched
+			return
+		}
+		s.index[meta.Path] = meta
+	}); err != nil {
 		return nil, err
 	}
-	if err := s.scan(filepath.Join(dir, stateDocumentsDir, stateDeletedDir), s.deleted); err != nil {
+	if err := s.scan(filepath.Join(dir, stateDocumentsDir, stateDeletedDir), func(meta *DocumentMeta) {
+		s.addDeletedLocked(meta)
+	}); err != nil {
 		return nil, err
 	}
 	if err := s.cleanupArchives(); err != nil {
@@ -187,9 +201,11 @@ func (s *StateStore) Metas() []*DocumentMeta {
 func (s *StateStore) DeletedByUUID(uuid string) *DocumentMeta {
 	s.lock.Lock()
 	defer s.lock.Unlock()
-	for _, meta := range s.deleted {
-		if meta.UUID == uuid {
-			return copyMeta(meta)
+	for _, states := range s.deleted {
+		for _, meta := range states {
+			if meta.UUID == uuid {
+				return copyMeta(meta)
+			}
 		}
 	}
 	return nil
@@ -200,7 +216,7 @@ func (s *StateStore) Dir() string {
 	return s.dir
 }
 
-func (s *StateStore) scan(dir string, into map[string]*DocumentMeta) error {
+func (s *StateStore) scan(dir string, add func(meta *DocumentMeta)) error {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
 		return err
@@ -218,14 +234,8 @@ func (s *StateStore) scan(dir string, into map[string]*DocumentMeta) error {
 			log.Printf("Ignoring invalid state sidecar %s: %v", e.Name(), err)
 			continue
 		}
-		if existing, ok := into[meta.Path]; ok {
-			// keep the newer one, the other stays on disk untouched
-			if existing.LastChange.After(meta.LastChange) {
-				continue
-			}
-		}
 		m := meta
-		into[meta.Path] = &m
+		add(&m)
 	}
 	return nil
 }
@@ -349,18 +359,29 @@ func (s *StateStore) Discard(meta *DocumentMeta) error {
 	return nil
 }
 
-// RestoreDeleted moves the state of a deleted document with the given path back.
-// It returns false if there is none.
-func (s *StateStore) RestoreDeleted(relPath string) (bool, error) {
+// RestoreDeleted moves the newest deleted state of the path that belongs to the item back. It
+// returns false if there is none, or if an active state is at the path.
+func (s *StateStore) RestoreDeleted(relPath string, itemID string) (bool, error) {
 	s.lock.Lock()
 	defer s.lock.Unlock()
-	meta, ok := s.deleted[relPath]
-	if !ok {
+	if itemID == "" {
 		return false, nil
 	}
 	if _, exists := s.index[relPath]; exists {
 		return false, nil
 	}
+	states := s.deleted[relPath]
+	i := -1
+	for j := len(states) - 1; j >= 0; j-- {
+		if states[j].ItemID == itemID {
+			i = j
+			break
+		}
+	}
+	if i < 0 {
+		return false, nil
+	}
+	meta := states[i]
 	for _, f := range []func(string, string) string{s.docFile, s.metaFile} {
 		if err := os.Rename(f(s.deletedDir(), meta.UUID), f(s.activeDir(), meta.UUID)); err != nil {
 			return false, err
@@ -369,10 +390,64 @@ func (s *StateStore) RestoreDeleted(relPath string) (bool, error) {
 	if err := os.Rename(s.authorshipFile(s.deletedDir(), meta.UUID), s.authorshipFile(s.activeDir(), meta.UUID)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 		log.Printf("Unable to restore the authorship snapshot of %s: %v", relPath, err)
 	}
-	delete(s.deleted, relPath)
+	s.deleted[relPath] = slices.Delete(states, i, i+1)
+	if len(s.deleted[relPath]) == 0 {
+		delete(s.deleted, relPath)
+	}
 	s.index[relPath] = meta
 	s.bumpLocked(meta.UUID)
 	return true, nil
+}
+
+// Hints returns the active and the deleted states for seeding the item registry
+func (s *StateStore) Hints() (active []itemids.StateHint, deleted []itemids.StateHint) {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	for _, meta := range s.index {
+		active = append(active, itemids.StateHint{UUID: meta.UUID, Path: meta.Path, ItemID: meta.ItemID, Time: meta.LastChange})
+	}
+	for _, states := range s.deleted {
+		for _, meta := range states {
+			deleted = append(deleted, itemids.StateHint{UUID: meta.UUID, Path: meta.Path, ItemID: meta.ItemID, Time: meta.LastChange})
+		}
+	}
+	return active, deleted
+}
+
+// SetItemIDs writes the item ids of states, by uuid ("" removes the item id)
+func (s *StateStore) SetItemIDs(ids map[string]string) error {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	for _, meta := range s.index {
+		if id, ok := ids[meta.UUID]; ok && meta.ItemID != id {
+			meta.ItemID = id
+			if err := s.writeMeta(s.activeDir(), meta); err != nil {
+				return err
+			}
+		}
+	}
+	for _, states := range s.deleted {
+		for _, meta := range states {
+			if id, ok := ids[meta.UUID]; ok && meta.ItemID != id {
+				meta.ItemID = id
+				if err := s.writeMeta(s.deletedDir(), meta); err != nil {
+					return err
+				}
+			}
+		}
+	}
+	return nil
+}
+
+// Active returns copies of the metas of all active states
+func (s *StateStore) Active() []*DocumentMeta {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	out := make([]*DocumentMeta, 0, len(s.index))
+	for _, meta := range s.index {
+		out = append(out, copyMeta(meta))
+	}
+	return out
 }
 
 // Save writes the document and its meta
@@ -459,10 +534,19 @@ func (s *StateStore) Move(oldPath string, newPath string) error {
 // Archive moves the state of the document at relPath, or of every document below it for a
 // folder, into the deleted folder
 func (s *StateStore) Archive(relPath string) error {
+	return s.archive(func(p string) bool { return wiki.IsInside(p, relPath) })
+}
+
+// ArchiveOne moves the state of the document at relPath into the deleted folder, not those below
+func (s *StateStore) ArchiveOne(relPath string) error {
+	return s.archive(func(p string) bool { return p == relPath })
+}
+
+func (s *StateStore) archive(match func(p string) bool) error {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 	for p, meta := range s.index {
-		if !wiki.IsInside(p, relPath) {
+		if !match(p) {
 			continue
 		}
 		s.bumpLocked(meta.UUID)
@@ -473,9 +557,17 @@ func (s *StateStore) Archive(relPath string) error {
 			}
 		}
 		delete(s.index, p)
-		s.deleted[p] = meta
+		s.addDeletedLocked(meta)
 	}
 	return nil
+}
+
+// addDeletedLocked adds a deleted state to the states of its path, which stay ordered by their
+// last change, oldest first, so the newest is last. Caller holds lock.
+func (s *StateStore) addDeletedLocked(meta *DocumentMeta) {
+	states := s.deleted[meta.Path]
+	i := sort.Search(len(states), func(i int) bool { return states[i].LastChange.After(meta.LastChange) })
+	s.deleted[meta.Path] = slices.Insert(states, i, meta)
 }
 
 // MarkCorrupt renames the state of a document that cannot be loaded and forgets it

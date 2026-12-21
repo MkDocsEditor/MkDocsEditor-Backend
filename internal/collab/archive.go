@@ -565,7 +565,7 @@ func (s *SyncServer) peekMarker(uuid string, current *DocumentMeta, target strin
 		_, heads, err := s.findMarker(doc, meta.TransferMarkers[epoch], epoch)
 		return heads, err
 	}
-	d := s.treeManager.GetDocument(s.treeManager.IDOfRelPath(current.Path))
+	d := s.treeManager.DocumentAt(current.Path)
 	if d == nil {
 		return nil, fmt.Errorf("the document %s is not in the tree", current.Path)
 	}
@@ -727,7 +727,7 @@ func (s *SyncServer) transferActors(uuid string, relPath string, taken map[strin
 // flushes the document
 func (s *SyncServer) transferIntoLive(uuid string, relPath string, target string, epoch string, markerHeads []automerge.ChangeHash,
 	groups []transferGroup, archiveHeads []automerge.ChangeHash) error {
-	d := s.treeManager.GetDocument(s.treeManager.IDOfRelPath(relPath))
+	d := s.treeManager.DocumentAt(relPath)
 	if d == nil {
 		return fmt.Errorf("the document %s is not in the tree", relPath)
 	}

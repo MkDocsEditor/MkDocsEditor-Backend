@@ -820,7 +820,7 @@ func TestSyncRenameAndDelete(t *testing.T) {
 	eventually(t, "edit on server", func() bool { return strings.HasSuffix(e.serverText("guide/setup.md"), "before rename\n") })
 
 	// rename the section above the document
-	guide := e.tm.GetSection(e.tm.GenerateID(filepath.Join(e.project, "docs", "guide")))
+	guide := e.tm.SectionAt("guide")
 	req, _ := http.NewRequest(http.MethodPut, e.http.URL+APIPrefix+"/section/"+guide.ID+"/", strings.NewReader(`{"name":"handbook"}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", authHeader(t, e.authn, "alice", "alice-pw"))
@@ -830,32 +830,17 @@ func TestSyncRenameAndDelete(t *testing.T) {
 	}
 	_ = resp.Body.Close()
 
-	newID := e.docID("handbook/setup.md")
-	var renamed map[string]any
-	a.waitFor("document-renamed", func() bool {
-		for _, m := range a.messages {
-			if m["type"] == collab.MsgDocumentRenamed {
-				renamed = m
-			}
-		}
-		return renamed != nil
-	})
-	if renamed["newDocumentId"] != newID || renamed["documentId"] != id {
-		t.Errorf("renamed = %v", renamed)
-	}
-	if code := a.waitClosed(); code != collab.CloseRenamed {
-		t.Errorf("close code %d", code)
+	// the document keeps its id, the client stays connected with its epoch
+	if e.docID("handbook/setup.md") != id {
+		t.Fatal("the rename changed the id")
 	}
 	if !strings.HasSuffix(e.readFile("handbook/setup.md"), "before rename\n") {
 		t.Error("edit lost in rename")
 	}
-
-	// reconnect to the new id with the same epoch: the state moved along
-	epoch := a.epoch
-	a.connect(newID)
-	if a.epoch != epoch {
-		t.Error("epoch changed after rename")
+	if !a.isOpen() {
+		t.Fatal("the connection was closed by the rename")
 	}
+	newID, epoch := id, a.epoch
 	a.appendText("after rename\n")
 	eventually(t, "edit after rename", func() bool { return strings.HasSuffix(e.serverText("handbook/setup.md"), "after rename\n") })
 
@@ -992,7 +977,7 @@ func TestSyncConcurrentClients(t *testing.T) {
 
 func TestStateDirInsideDocsIsRefused(t *testing.T) {
 	project := wikitest.New(t)
-	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs)
+	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs, wikitest.Registry(t))
 	tm.CreateItemTree()
 	if _, err := collab.NewSyncServer(tm, newTestAuthenticator(t, t.TempDir()), filepath.Join(project, "docs", ".state"), nil); err == nil {
 		t.Error("state dir inside docs accepted")
@@ -1297,7 +1282,7 @@ func TestAuthorshipSnapshotFollowsTheDocument(t *testing.T) {
 	want := "alice:Hello |:server:" + setupText
 
 	// rename the section above the document
-	guide := e.tm.GetSection(e.tm.GenerateID(filepath.Join(e.project, "docs", "guide")))
+	guide := e.tm.SectionAt("guide")
 	req, _ := http.NewRequest(http.MethodPut, e.http.URL+APIPrefix+"/section/"+guide.ID+"/", strings.NewReader(`{"name":"handbook"}`))
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Authorization", authHeader(t, e.authn, "alice", "alice-pw"))

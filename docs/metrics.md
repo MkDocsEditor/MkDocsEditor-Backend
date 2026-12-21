@@ -70,6 +70,8 @@ are exposed too.
 | `authorship_replay_duration_seconds` | `mode` | Duration of those replays |
 | `authorship_snapshots_rejected_total` | | Authorship snapshots that could not be used, so the whole history was replayed |
 | `tree_rebuilds_total` | | Rebuilds of the item tree |
+| `item_ids_created_total` | `origin` | New item ids: `server` (REST, MCP), `reservation` (offline creations), `external` (files that appeared outside the server), see [stable-ids.md](stable-ids.md) |
+| `item_registry_write_errors_total` | | Failed writes of the item registry `items.db`; the rows are written again with the next change |
 | `native_heap_bytes` | `state` (`in-use`, `free`) | Memory of malloc, mostly Automerge documents. `free` is kept by malloc and not yet returned to the system. Updated every minute, only in builds with glibc |
 | `websocket_connections_total` | `type` (`document`, `events`) | Accepted websocket upgrades |
 | `websocket_send_queue_full_total` | | Clients disconnected for not keeping up |
