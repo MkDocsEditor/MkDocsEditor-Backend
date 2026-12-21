@@ -220,17 +220,22 @@ Written with the Android session.
   the share sheet, which this design does not produce.
 - File browser, item menu of a document: **"Print / save as PDF…"**.
 - File browser, item menu of a section: **"Print folder / save as PDF…"** (phase 2, section 7).
-- Shown in both edit and view mode. It works offline. It is hidden only while the page has
-  never been loaded on the device.
+- Shown in both edit and view mode. It works offline. The file browser always offers it for
+  pages: offline, a page with no copy on the device (never loaded) answers with a message
+  instead of a dialog.
 
 **Flow**
 
 1. A `PrintPageUseCase`, independent of the editor (the file browser entry points have no
    editor screen), builds the HTML and the resource loader from the tree and
-   `PreviewFileCache`, i.e. `EditorResources` outside the editor ViewModel. The page text comes
-   from the open editor session when printing from the editor (the stored copy is persisted
-   with a debounce, so it can miss the last seconds of typing); otherwise from the Automerge
-   copy if there is one, else from `DocumentContentEntity`.
+   `PreviewFileCache`, i.e. `EditorResources` outside the editor ViewModel. The page text is
+   taken in this order, the same on web (section 6):
+   1. the editor's live text, when the page is open in the editor (the stored copy is persisted
+      with a debounce, so it can miss the last seconds of typing);
+   2. else the local Automerge copy, but only when it has changes the server does not have yet;
+   3. else, online, the server's text;
+   4. offline, the stored text (`DocumentContentEntity`; on web the stored page), then the
+      Automerge copy.
 2. It renders into a WebView that has no window, as Android's guide "Printing HTML documents"
    does (`WebView(activity)`, `loadDataWithBaseURL`, `createPrintDocumentAdapter` in
    `onPageFinished`). The use case keeps a strong reference to the WebView until the job
@@ -256,7 +261,8 @@ change, filled from the tree JSON). Until a tree refresh fills it, Android decid
 
 An image that could not load (offline and never downloaded) prints as the
 `.print-image-missing` box of section 4, not as a broken-image icon. When `missingImages` is
-not empty, the app first shows a snackbar "3 images are not available offline. Print anyway?".
+not empty, the app first asks in a dialog (not a snackbar, the same on web): "3 images are not
+available offline. Print anyway?".
 
 **Considered and rejected**
 
@@ -288,12 +294,14 @@ Written with the web session.
 **Flow**
 
 1. Create a hidden same-origin iframe. Render the **live session text** (unsynced edits
-   included) into it with `render.ts`. The CSS goes in as text: `preview.css`, `print.css` and
+   included) into it with `render.ts`; without an open session, the text comes in the order of
+   section 5, flow step 1. The CSS goes in as text: `preview.css`, `print.css` and
    the highlight.js theme, as Vite `?inline` imports in the lazy print chunk (`preview.css` is a
    component import today, not a string). Images use the blob URLs of
    `services/resourceUrls.ts`, which work in a same-origin iframe. Own staged uploads use the
    stored Blob (see [offline-resources.md](offline-resources.md)).
-2. `await prepareForPrint(iframeDoc.body, options)`, set `iframeDoc.title` to the page title
+2. `await prepareForPrint(iframeDoc.body, options)`. When `missingImages` is not empty, a
+   dialog asks first, as on Android (section 5). Set `iframeDoc.title` to the page title
    (Chrome proposes it as the file name), then `iframe.contentWindow.print()`.
 3. The browser dialog saves it as PDF or prints it. The iframe is removed on its window's
    `afterprint`, with a fallback timeout: `print()` blocks only in Chrome, Firefox and Safari
@@ -318,15 +326,26 @@ Phase 2. One print job with all pages of a section, in the tree order the client
 - Every page starts on a new sheet (`break-before: page`), with its own header block.
 - Links between pages of the section become anchors inside the PDF. Links to pages outside the
   section get the published URL (with `wikiUrl`) or stay text.
+- **Order:** the folder's index page first (`index.md`, else `README.md`), then its subfolders
+  by name, each recursively with the same rule, then the other pages by title. Both clients
+  implement exactly this (web: `folderDocuments` in `src/services/folderPrint.ts`).
 - Subsections are included recursively. A confirmation shows the number of pages and images
-  first. Above 100 pages, or about 300 images, it warns and offers only the first level. On
-  Android phones the limits are lower (50 pages, 150 images), and photos (the rule above, at any
-  size) always print as 1024 thumbnails, because the whole job lives in one WebView.
+  first. **Limits:** 100 pages and 300 images on desktops and in the web client
+  (`FOLDER_PRINT_LIMITS` in `folderPrint.ts`), 50 pages and 150 images on Android phones.
+  A folder with subfolders above a limit is offered with only the pages directly in it; a
+  folder without subfolders above a limit gets a warning that the print may take long. On
+  Android phones photos (the rule above, at any size) always print as 1024 thumbnails, because
+  the whole job lives in one WebView.
+- **Images** load through a small pool in the renderer bundle (`IMAGE_CONCURRENCY`, 4 at a time
+  in `src/markdown/print.ts`). Each image's deadline (`IMAGE_TIMEOUT_MS`, 30 s) starts when its
+  slot starts, not when the print starts, so a folder with many images does not time out the
+  ones that wait for a slot.
 
 Both clients already have every page text locally: Android in `DocumentContentEntity`, web in
 the pages store of `mkdocseditor-wiki`. When online, the web client refetches pages whose tree
-modtime differs. A page with unsynced local edits prints its local text (the Automerge copy),
-not the server text, on both clients. Images load through the usual loaders. Offline, images
+modtime differs. Each page's text comes in the order of section 5, flow step 1: a page with
+unsynced local edits prints its local text (the Automerge copy), not the server text, on both
+clients. Images load through the usual loaders. Offline, images
 that were never downloaded show the `.print-image-missing` box of section 4. Desktop memory is
 fine for these limits.
 
@@ -396,7 +415,7 @@ pipeline (`size=1024`, the largest size today), which keeps one render around 25
 | Phase | Repo | PR |
 |---|---|---|
 | 1 | web | `print.css` + `prepareForPrint()` in the renderer bundle; `@media print` for the document view; the "Print / save as PDF…" menu item with the hidden iframe |
-| 1 | Android | `make updatePreview` with the new bundle; `PrintPageUseCase`; `thumbnail` in `ResourceEntity`; "Print / save as PDF…" in the editor menu and the file browser with `PrintManager`; the offline image snackbar |
+| 1 | Android | `make updatePreview` with the new bundle; `PrintPageUseCase`; `thumbnail` in `ResourceEntity`; "Print / save as PDF…" in the editor menu and the file browser with `PrintManager`; the offline image dialog |
 | 2 | web, Android | folder PDFs (section 7) |
 | later | backend + clients | only if a trigger of section 9 applies |
 
