@@ -392,10 +392,15 @@ func TestReservationRejections(t *testing.T) {
 		t.Errorf("one page exists: %+v", res)
 	}
 
-	// a reservation id that is not a canonical UUID
+	// a reservation id that is not a canonical UUID: rejected for this item only
 	for _, id := range []string{"../../x", "0B6E0000-0000-4000-8000-000000000000", "0b6e00000000400080000000000000000"} {
-		if rec := e.registerRaw("alice", reservations.RegisterRequest{Items: []reservations.Item{fileItem(id, "y.png", small)}}); rec.Code != http.StatusBadRequest {
-			t.Errorf("reservationId %q: %d", id, rec.Code)
+		res := e.register("alice", fileItem(id, "y.png", small), fileItem(newReservationID(t), "y.png", small))
+		if res[0].Reason != reservations.ReasonInvalid || res[0].Field != "reservationId" || res[0].ReservationID != id ||
+			res[1].State != reservations.StateRegistered {
+			t.Errorf("reservationId %q: %+v %+v", id, res[0], res[1])
+		}
+		if e.reservation("alice", id) != nil {
+			t.Errorf("reservationId %q was stored", id)
 		}
 	}
 	// a page without its state is rejected on its own
@@ -407,8 +412,8 @@ func TestReservationRejections(t *testing.T) {
 	for _, size := range []int64{0, -1, reservations.MaxDeclaredSize + 1} {
 		it := fileItem(newReservationID(t), "z.png", small)
 		it.Size = size
-		if rec := e.registerRaw("bob", reservations.RegisterRequest{Items: []reservations.Item{it}}); rec.Code != http.StatusBadRequest {
-			t.Errorf("size %d: %d", size, rec.Code)
+		if res := e.register("bob", it)[0]; res.State != reservations.StateRejected || res.Reason != reservations.ReasonInvalid || res.Field != "size" {
+			t.Errorf("size %d: %+v", size, res)
 		}
 	}
 	// another account's reservation id: rejected for this item only, alice keeps it
@@ -934,5 +939,178 @@ func TestReservationCompletionNamesAndCommits(t *testing.T) {
 	e.upload("bob", id, data)
 	if body := e.git0("log", "-1", "--format=%B"); !strings.Contains(body, "Requested as guide/moved.png: its folder was moved.") {
 		t.Errorf("commit message %q", body)
+	}
+}
+
+// A malformed item is rejected on its own with invalid and the field, and nothing of it is
+// stored: the other items of the call are registered. Only a call with too many items or a body
+// that is no JSON answers 400.
+func TestReservationInvalidItems(t *testing.T) {
+	e := newSyncEnv(t)
+	small := []byte("small")
+	with := func(f func(it *reservations.Item)) reservations.Item {
+		it := fileItem(newReservationID(t), "ok.png", small)
+		f(&it)
+		return it
+	}
+	valid := newReservationID(t)
+	// registered and pending before; a malformed retry leaves it as it was
+	pending := newReservationID(t)
+	e.register("bob", fileItem(pending, "wartet.png", small))
+	before := e.reservation("bob", pending)
+	longID := "a" + strings.Repeat("ü", 100)
+	badPage := pageItem(newReservationID(t), "kaputt.md", newClientPage(t, "dd04", "x\n"))
+	badPage.Documents = []reservations.DocumentLink{{UUID: "x", ActorID: "not an actor", Path: "index.md", Destination: "y.png"}}
+	naming := fileItem(newReservationID(t), "named.png", small, reservations.DocumentLink{UUID: badPage.ReservationID,
+		ActorID: newTestClient(t, e, "bob").actorID, Path: "kaputt.md", Destination: "named.png"})
+	items := []reservations.Item{
+		with(func(it *reservations.Item) { it.Size = 0 }),
+		with(func(it *reservations.Item) { it.Path = strings.Repeat("a", 4097) }),
+		with(func(it *reservations.Item) { it.MimeType = "image/png\n" }),
+		with(func(it *reservations.Item) { it.SHA256 = "ABC" }),
+		with(func(it *reservations.Item) { it.Type = "video" }),
+		with(func(it *reservations.Item) { it.Mode = "append" }),
+		with(func(it *reservations.Item) {
+			it.Documents = []reservations.DocumentLink{{UUID: "u", ActorID: "", Path: "index.md", Destination: "ok.png"}}
+		}),
+		with(func(it *reservations.Item) { it.Base = &reservations.Base{SHA256: strings.Repeat("a", 64)} }),
+		with(func(it *reservations.Item) { it.Mode = reservations.ModeReplace }),
+		with(func(it *reservations.Item) { it.ReservationID = longID }),
+		func() reservations.Item {
+			it := fileItem(pending, "anders.png", small)
+			it.Size = 0
+			return it
+		}(),
+		badPage,
+		naming,
+		fileItem(valid, "gut.png", small),
+	}
+	want := []struct{ reason, field string }{
+		{reservations.ReasonInvalid, "size"},
+		{reservations.ReasonInvalid, "path"},
+		{reservations.ReasonInvalid, "mimeType"},
+		{reservations.ReasonInvalid, "sha256"},
+		{reservations.ReasonInvalid, "type"},
+		{reservations.ReasonInvalid, "mode"},
+		{reservations.ReasonInvalid, "documents[0].actorId"},
+		{reservations.ReasonInvalid, "base"},
+		{reservations.ReasonInvalid, "base.sha256"},
+		{reservations.ReasonInvalid, "reservationId"},
+		{reservations.ReasonInvalid, "size"},
+		{reservations.ReasonInvalid, "documents[0].actorId"},
+		{reservations.ReasonPageRejected, ""},
+		{"", ""},
+	}
+	results := e.register("bob", items...)
+	for i, r := range results {
+		id := items[i].ReservationID
+		if id == longID {
+			// echoed cut to 64 bytes, at a character
+			id = "a" + strings.Repeat("ü", 31)
+		}
+		if r.Reason != want[i].reason || r.Field != want[i].field || r.ReservationID != id {
+			t.Errorf("item %d: %+v, want %s %s", i, r.Result, want[i].reason, want[i].field)
+		}
+		if want[i].reason == reservations.ReasonInvalid && r.Message == "" {
+			t.Errorf("item %d has no message", i)
+		}
+	}
+	if r := e.reservation("bob", pending); r == nil || r.Path != before.Path || r.Size != before.Size ||
+		r.State != before.State || !r.UpdatedAt.Equal(before.UpdatedAt) {
+		t.Errorf("the malformed retry changed the pending reservation: %+v, was %+v", r, before)
+	}
+	if r := e.reservation("bob", valid); r == nil || r.State != reservations.StateRegistered {
+		t.Errorf("the valid item: %+v", r)
+	}
+	if n := len(e.listReservations("bob")); n != 3 {
+		t.Errorf("%d reservations stored, want 3 (wartet.png, the page-rejected file, gut.png)", n)
+	}
+	if e.exists("kaputt.md") {
+		t.Error("the malformed page was created")
+	}
+
+	// still 400: too many items, a body that is no JSON, a reservationId twice (a client bug);
+	// nothing of the call is registered
+	dup := newReservationID(t)
+	if rec := e.registerRaw("bob", reservations.RegisterRequest{Items: []reservations.Item{
+		fileItem(newReservationID(t), "vorher.png", small), fileItem(dup, "eins.png", small), fileItem(dup, "zwei.png", small),
+	}}); rec.Code != http.StatusBadRequest {
+		t.Errorf("a reservationId twice: %d", rec.Code)
+	}
+	if n := len(e.listReservations("bob")); n != 3 {
+		t.Errorf("%d reservations stored after the 400", n)
+	}
+	many := make([]reservations.Item, reservations.MaxItems+1)
+	for i := range many {
+		many[i] = fileItem(newReservationID(t), "viele.png", small)
+	}
+	if rec := e.registerRaw("bob", reservations.RegisterRequest{Items: many}); rec.Code != http.StatusBadRequest {
+		t.Errorf("too many items: %d", rec.Code)
+	}
+	if rec := e.doBody(http.MethodPost, "/reservations/", "bob", `{"items": [`); rec.Code != http.StatusBadRequest {
+		t.Errorf("no JSON: %d", rec.Code)
+	}
+}
+
+// Another account's reservation id answers 403 with the reason foreign-reservation on PUT, HEAD
+// and DELETE, so the client stages the file again with a new id; it learns nothing of the bytes
+func TestReservationForeignID(t *testing.T) {
+	e := newSyncEnv(t)
+	data := []byte("alice's file")
+	id := newReservationID(t)
+	e.register("alice", fileItem(id, "alices.png", data))
+	if _, err := e.rs.reservations.Receive(e.authn.UserByUsername("alice").ID, id,
+		&reservations.Range{First: 0, Last: 3, Total: int64(len(data))}, bytes.NewReader(data[:4])); err != nil {
+		t.Fatal(err)
+	}
+
+	rec, received := e.putContent("bob", id, "", data)
+	if rec.Code != http.StatusForbidden || recDetails(t, rec)["reason"] != reservations.ReasonForeignReservation || received != "" {
+		t.Errorf("PUT: %d %s, Reservation-Received %q", rec.Code, rec.Body.String(), received)
+	}
+
+	req, _ := http.NewRequest(http.MethodHead, e.http.URL+APIPrefix+"/reservations/"+id+"/", nil)
+	req.Header.Set("Authorization", authHeader(t, e.authn, "bob", testPasswords["bob"]))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden || resp.Header.Get("Reservation-Reason") != reservations.ReasonForeignReservation ||
+		resp.Header.Get(headerReservationReceived) != "" {
+		t.Errorf("HEAD: %d %v", resp.StatusCode, resp.Header)
+	}
+
+	del := e.doBody(http.MethodDelete, "/reservations/"+id+"/", "bob", "")
+	if del.Code != http.StatusForbidden || recDetails(t, del)["reason"] != reservations.ReasonForeignReservation {
+		t.Errorf("DELETE: %d %s", del.Code, del.Body.String())
+	}
+
+	// the uploader still gets her numbers
+	req.Header.Set("Authorization", authHeader(t, e.authn, "alice", testPasswords["alice"]))
+	if resp, err = http.DefaultClient.Do(req); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.Header.Get(headerReservationReceived) != "4" {
+		t.Errorf("HEAD of the uploader: %d %v", resp.StatusCode, resp.Header)
+	}
+
+	// an admin (alice) may check another account's reservation, as she may cancel it, but not
+	// upload to it
+	bobs := newReservationID(t)
+	e.register("bob", fileItem(bobs, "bobs.png", data))
+	adminHead, _ := http.NewRequest(http.MethodHead, e.http.URL+APIPrefix+"/reservations/"+bobs+"/", nil)
+	adminHead.Header.Set("Authorization", authHeader(t, e.authn, "alice", testPasswords["alice"]))
+	if resp, err = http.DefaultClient.Do(adminHead); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.Header.Get(headerReservationReceived) != "0" {
+		t.Errorf("HEAD of an admin: %d %v", resp.StatusCode, resp.Header)
+	}
+	rec, received = e.putContent("alice", bobs, "", data)
+	if rec.Code != http.StatusForbidden || recDetails(t, rec)["reason"] != reservations.ReasonForeignReservation || received != "" {
+		t.Errorf("PUT of an admin: %d %s, Reservation-Received %q", rec.Code, rec.Body.String(), received)
 	}
 }

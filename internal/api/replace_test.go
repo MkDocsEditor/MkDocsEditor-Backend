@@ -138,28 +138,36 @@ func TestReplaceMatchingBase(t *testing.T) {
 	if r := e.register("bob", replaceItem(newReservationID(t), "guide/image.png", data, original))[0]; r.State != reservations.StateDone {
 		t.Errorf("the same version: %+v", r.Result)
 	}
-	// a malformed replace is a malformed request
-	for name, it := range map[string]reservations.Item{
-		"without base": func() reservations.Item {
+	// a malformed replace is a malformed item
+	for name, c := range map[string]struct {
+		it    reservations.Item
+		field string
+	}{
+		"without base": {func() reservations.Item {
 			it := replaceItem(newReservationID(t), "guide/image.png", data, original)
 			it.Base = nil
 			return it
-		}(),
-		"base of a create": func() reservations.Item {
+		}(), "base.sha256"},
+		"bad base hash": {func() reservations.Item {
+			it := replaceItem(newReservationID(t), "guide/image.png", data, original)
+			it.Base.SHA256 = "ABC"
+			return it
+		}(), "base.sha256"},
+		"base of a create": {func() reservations.Item {
 			it := replaceItem(newReservationID(t), "guide/image.png", data, original)
 			it.Mode = reservations.ModeCreate
 			return it
-		}(),
-		"of a page": {ReservationID: newReservationID(t), Type: wiki.TypeDocument, Path: "index.md", Mode: reservations.ModeReplace,
-			Base: &reservations.Base{SHA256: sha256Hex(original)}},
-		"with pages": func() reservations.Item {
+		}(), "base"},
+		"of a page": {reservations.Item{ReservationID: newReservationID(t), Type: wiki.TypeDocument, Path: "index.md", Mode: reservations.ModeReplace,
+			Base: &reservations.Base{SHA256: sha256Hex(original)}}, "mode"},
+		"with pages": {func() reservations.Item {
 			it := replaceItem(newReservationID(t), "guide/image.png", data, original)
 			it.Documents = []reservations.DocumentLink{{UUID: "x", ActorID: "aa01", Path: "index.md", Destination: "guide/image.png"}}
 			return it
-		}(),
+		}(), "documents"},
 	} {
-		if rec := e.registerRaw("bob", reservations.RegisterRequest{Items: []reservations.Item{it}}); rec.Code != http.StatusBadRequest {
-			t.Errorf("%s: %d %s", name, rec.Code, rec.Body.String())
+		if r := e.register("bob", c.it)[0]; r.State != reservations.StateRejected || r.Reason != reservations.ReasonInvalid || r.Field != c.field {
+			t.Errorf("%s: %+v", name, r.Result)
 		}
 	}
 }

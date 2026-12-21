@@ -52,7 +52,9 @@ const (
 
 // Reasons of rejections, see docs/offline-resources.md section 13
 const (
-	ReasonTooLarge     = "too-large"
+	ReasonTooLarge = "too-large"
+	// ReasonInvalid is a malformed item: Field names the field. Nothing is stored.
+	ReasonInvalid      = "invalid"
 	ReasonQuota        = "quota"
 	ReasonInvalidName  = "invalid-name"
 	ReasonBlocked      = "blocked"
@@ -98,6 +100,10 @@ const (
 	maxDeviceLength = 64
 	// maxMimeTypeLength is the longest mime type a client may declare
 	maxMimeTypeLength = 255
+	// maxPathLength is the longest path of an item, in bytes
+	maxPathLength = 4096
+	// maxDocumentLinkLength is the longest page link of an item, its fields together in bytes
+	maxDocumentLinkLength = 8192
 	// maxFreeNameAttempts limits the search for a free name
 	maxFreeNameAttempts = 1000
 
@@ -801,13 +807,23 @@ func (m *Manager) List() []*Reservation {
 	return out
 }
 
-// Received returns the number of bytes received of a reservation
-func (m *Manager) Received(id string) (int64, bool) {
+// Received returns the number of bytes received of a reservation, for its uploader or an admin
+// (like Cancel); ok is false for an unknown reservation
+func (m *Manager) Received(accountID string, admin bool, id string) (received int64, ok bool, err error) {
 	r := m.get(id)
 	if r == nil {
-		return 0, false
+		return 0, false, nil
 	}
-	return r.Received, true
+	if r.AccountID != accountID && !admin {
+		return 0, true, foreignReservation()
+	}
+	return r.Received, true, nil
+}
+
+// foreignReservation is the error for a reservation of another account: the client stages its
+// file again with a new reservationId, see docs/offline-resources.md section 5
+func foreignReservation() *Error {
+	return &Error{Kind: KindForbidden, Reason: ReasonForeignReservation, Message: "the reservation belongs to another account"}
 }
 
 // Cancel gives up a file: the reservation and the received bytes are dropped. The uploader or an
@@ -837,7 +853,8 @@ func (m *Manager) Cancel(accountID string, admin bool, id string, sha string) er
 			subtle.ConstantTimeCompare([]byte(sha), []byte(r.SHA256)) == 1
 		if !byFile {
 			m.mu.Unlock()
-			return &Error{Kind: KindForbidden, Message: "only the uploader, an admin or a device with the file may cancel this upload"}
+			return &Error{Kind: KindForbidden, Reason: ReasonForeignReservation,
+				Message: "only the uploader, an admin or a device with the file may cancel this upload"}
 		}
 	}
 	c := r.clone()

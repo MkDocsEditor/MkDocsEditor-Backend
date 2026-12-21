@@ -24,6 +24,8 @@ const (
 	CodeHashMismatch = "hash-mismatch"
 	// headerReservationReceived tells how many bytes of a registered file the server has
 	headerReservationReceived = "Reservation-Received"
+	// headerReservationReason is the reason of a HEAD /reservations/{id}/ answered 403
+	headerReservationReason = "Reservation-Reason"
 	// maxRegistrationBodyBytes limits the body of POST /reservations/: room for a few pages
 	// with the largest state (4 MiB each, a third more in base64) and many files
 	maxRegistrationBodyBytes = 16 << 20
@@ -122,7 +124,10 @@ func (rs *RestService) reservationError(c *echo.Context, err error) error {
 	case reservations.KindNotFound:
 		return apiError(c, http.StatusNotFound, CodeNotFound, re.Message, nil)
 	case reservations.KindForbidden:
-		return apiError(c, http.StatusForbidden, CodeForbidden, re.Message, nil)
+		if len(details) == 0 {
+			details = nil
+		}
+		return apiError(c, http.StatusForbidden, CodeForbidden, re.Message, details)
 	case reservations.KindConflict:
 		details["received"] = re.Received
 		return apiError(c, http.StatusConflict, CodeConflict, re.Message, details)
@@ -241,14 +246,21 @@ func (rs *RestService) reservationResult(r *reservations.Result) *ReservationRes
 	return out
 }
 
-// HEAD /reservations/:id/: how many bytes the server has
+// HEAD /reservations/:id/: how many bytes the server has, for the uploader or an admin
 func (rs *RestService) headReservation(c *echo.Context) error {
 	if err := rs.requireWrite(c); err != nil {
 		return err
 	}
-	received, ok := rs.reservations.Received(c.Param(urlParamID))
+	user := UserFromContext(c)
+	received, ok, err := rs.reservations.Received(user.ID, user.IsAdmin(), c.Param(urlParamID))
 	if !ok {
 		return c.NoContent(http.StatusNotFound)
+	}
+	var re *reservations.Error
+	if errors.As(err, &re) && re.Kind == reservations.KindForbidden {
+		// a HEAD answer has no body: the reason is a header
+		c.Response().Header().Set(headerReservationReason, re.Reason)
+		return c.NoContent(http.StatusForbidden)
 	}
 	c.Response().Header().Set(headerReservationReceived, strconv.FormatInt(received, 10))
 	return c.NoContent(http.StatusOK)
@@ -283,7 +295,8 @@ func (rs *RestService) putReservationContent(c *echo.Context) error {
 	user := UserFromContext(c)
 	body := http.MaxBytesReader(c.Response(), c.Request().Body, reservations.MaxChunkBytes)
 	upload, err := rs.reservations.Receive(user.ID, id, rng, body)
-	if received, ok := rs.reservations.Received(id); ok {
+	// only the uploader may upload, also when an admin sends the bytes
+	if received, ok, rerr := rs.reservations.Received(user.ID, false, id); ok && rerr == nil {
 		c.Response().Header().Set(headerReservationReceived, strconv.FormatInt(received, 10))
 	}
 	if err != nil {
