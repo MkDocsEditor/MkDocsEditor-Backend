@@ -254,6 +254,10 @@ may have moved since), the epoch, and the heads adopted at the first registratio
 re-shrank a photo), else `409`. A `reservationId` belongs to the account that registered it.
 After an epoch rebase of a page (which gives the client a new actor id there), the client marks
 the items linked from that page `staged` again and registers them with the new `actorId`.
+A repeated registration is checked again like a new one (size limit, quota, the pages in
+`documents`, their actors): if it fails now, it is `rejected` with that reason, the reservation
+is released and received bytes are dropped. A rejected, expired or cancelled registration that
+is registered again is decided anew (section 6), possibly at another path.
 
 ### Send file bytes: `PUT /reservations/{reservationId}/content/`
 
@@ -690,7 +694,9 @@ them.
   activity (no chunk, no new registration): the partial bytes are deleted, the reservation is
   released, and it shows as `expired` for 24 hours. Then its links count as broken. The
   uploader's client still has the file and registers again with the same `reservationId`.
-- `done`, `rejected` and `cancelled` registrations leave the list after 24 hours. The table keeps
+- `done` and `cancelled` registrations leave the list after 24 hours. `rejected` ones stay in the
+  list (and count towards the limits) until the uploader cancels or registers them again, or they
+  expire after `pendingDays` like pending ones (sections 5 and 13). The table keeps
   `reservationId` → final path, id and sha256 for 90 days, so late retries are answered `done`.
 - On start, the server deletes partial files without a registration and resets registrations
   without their partial file to `received: 0`.
