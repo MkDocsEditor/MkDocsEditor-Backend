@@ -57,7 +57,9 @@ By this design:
 10. **Ids are never reused.** A deleted item's id stays in the registry as a tombstone. The one
     exception is decision 4.
 11. **Changes outside the server keep the id where the server can tell for sure** (section 5).
-    Otherwise the item gets a new id, which is what happens on every move today.
+    Otherwise the item gets a new id, which is what happens on every move today. Such changes are
+    rare (Markus and the family always use the clients), so this part (B3) has low priority and
+    ships after the release train, possibly simplified (section 5, "A simpler B3").
 12. **Clients choose ids only through reservations.** The `reservationId` of a page, folder or new
     file becomes its id (section 7).
 13. **A move changes no id.** `document-renamed`, close code `4009`, `items-moved`, `GET /moved/`,
@@ -213,12 +215,16 @@ sync server and the reservations start.
 `(path, type, dev, inode, size, mtime)` of every item. Then it calls `Registry.Reconcile`
 (section 5), which returns the id of every path, fills them in, and only then sets the section
 indexes and swaps the tree in. All under `buildLock`; the registry has its own mutex, the
-innermost lock (lock order: `s.mu` → `fsLock` → `buildLock` → session lock → registry). It never
-calls out while holding it.
+innermost lock. The lock order is `s.mu` → `fsLock` → session lock → `buildLock` → registry (a
+move holds session locks when it rebuilds the tree, `applyMoveLocked`). Nothing takes a session
+lock or `s.mu` while holding `buildLock`, and the registry never calls out while holding its
+mutex.
 
 Each tree snapshot gets maps by id and by path, so `GetDocument(id)` and friends are lookups
 instead of walks, and the `IDOfRelPath` call sites become `DocumentAt(path)`, `SectionAt(path)`,
-`ResourceAt(path)`. `GenerateID` and `IDOfRelPath` go.
+`ResourceAt(path)`. `GenerateID` and `IDOfRelPath` go in B1 and B2. Until then (B0), the places
+that predict the id of a path that does not exist yet keep the hash: the id of a pending file
+(`reservations.ID`) and `newId`/`moved[].newId` of the move plan.
 
 The tree change listeners get the external moves and deletes the build found:
 `func(oldTree, newTree *Section, changes ExternalChanges)` (section 5).
@@ -230,23 +236,35 @@ A watcher build can run at any moment while the server changes the docs folder, 
 **before** the disk is touched, as a row in `pending_ops`, and `Reconcile` honours it whenever it
 runs:
 
-- **Create** (`CreateDocument`, `CreateSection`, `CreateResource`, MCP uploads, reservations): a
-  `create` op with the new id (a new UUID or the `reservationId`) and path, written under `fsLock`
-  before the file or folder is created. A build that finds a new entry at that path gives it that
-  id and removes the op. If the creation fails, the op is removed.
+- **Create**: a `create` op with the new id (a new UUID or the `reservationId`) and path,
+  written under `fsLock` before the file or folder is created. A build that finds a new entry at
+  that path gives it that id and removes the op. If the creation fails, the op is removed. Every
+  write of a new item into the docs folder needs one: `CreateDocument`, `CreateSection`,
+  `CreateResource`, MCP uploads, folders made for reservations (`mkdir -p`), the completion of a
+  file reservation (the part file renamed into place), and `AdoptLocked` and the adoption recovery
+  writing a page.
 - **Move** (`moveOnDisk`): a `move` op with the old and the new path, before the `rename(2)`. A
   build that finds the old path gone and the new path there moves the rows of the item and of
   everything below it to their new paths, appends one `path_history` row per moved item
   (`cause: move`, the op's account), and removes the op. This is the server's own move: it is
-  **not** reported as an external move. After the `rename(2)`, the move engine calls
-  `FinishMove(op)`, which does the same if no build did yet; the undo path calls `CancelOp`. This
-  replaces `redirects.Append`. Reserved paths moved along (`reservationRedirects`) get
+  **not** reported as an external move. Right after the `rename(2)`, before `StateStore.Move`
+  and the other steps, the move engine calls `FinishMove(op)`, which does the same if no build did
+  yet. This replaces `redirects.Append`. Reserved paths moved along (`reservationRedirects`) get
   `path_history` rows with the reservation's id.
+  **Undo:** when a later step fails (`StateStore.Move`, the `mkdocs.yml` write, a reference edit),
+  the op may already be applied. So `CancelOp` reverts an applied op (the rows back to their old
+  paths, its `path_history` rows deleted) before the undo renames back, and removes an op that was
+  not applied. A failure of `FinishMove` itself is undone the same way.
 - **Delete**: a `delete` op before the removal. A build that finds the paths gone makes their rows
   `deleted` at once (no grace period, no external delete) and removes the op; `FinishDelete` after
   the removal does the same.
 - **Replace** of a file (MCP `upload_resource`, reservations with `mode: replace`): no op; the next
   build updates the fingerprint.
+
+An op lives only as long as its operation: the operation removes it when it returns, whatever the
+outcome, so a leftover op can never apply to an unrelated change made outside the server later.
+Ops older than one minute are dropped by every build, except at startup, where the first build
+applies or drops all of them (section 6).
 
 ### Fingerprints and hashes
 
@@ -263,10 +281,15 @@ had a 64 MiB limit: it capped the cost of hashing every resource in advance. Tha
 - **every file** (pages and resources, no size limit, empty files excepted) is hashed by a
   background worker of `itemids` once per size and modification time, one file at a time, outside
   `buildLock`;
+- a stored `sha256` counts only while the row's size and modification time are those it was taken
+  for; a changed file has no hash until the worker took it again;
 - a **new** file is hashed only when it is a candidate: unmatched, and a missing row of the same
-  size has a hash. Candidates are hashed during the build, up to 1 GiB per build; a build that
-  would hash more gives the rest new ids and logs it (a `git checkout` of thousands of files must
-  not hold `buildLock` for minutes).
+  size has a hash. Candidates are hashed during the build up to 1 GiB per build, so a
+  `git checkout` of thousands of files never holds `buildLock` for minutes. The rest are left out
+  of that tree: the worker hashes them outside `buildLock` and triggers another build, which
+  matches them or gives them new ids (at the latest when their candidates' 10 minutes of section 5
+  are over). Such files show up in the tree a few seconds later, but an id once shown never
+  changes.
 
 ## 5. Changes outside the server
 
@@ -338,6 +361,14 @@ that offline clients bring to the old path.
 | `x.txt` renamed to `x.md` on disk | a new document; the resource's id is deleted |
 | an empty folder renamed by git | new id |
 
+**A simpler B3.** Changes outside the clients are unlikely in this wiki, so B3 may ship in a
+reduced form: rules 4.2 (the same content) and 4.5 (restore by path) only, without inodes and
+without folder matching (4.1, 4.3, 4.4). A file moved on disk then keeps its id when its content
+is unchanged; a moved folder and the items in it get new ids. Everything else of this section
+(missing rows, the grace period, the listeners, sessions keyed by item id) stays the same. Until
+B3 ships at all, steps 1 to 3, 5 and 6 and rule 4.5 of B1 apply: a move on disk gives new ids, as
+today.
+
 **Loaded documents.** Today `CheckDisk` closes an open document whose file vanished with
 `document-deleted` (`4004`). A move recognised in the same build reaches the sync server as a move
 before `CheckDisk` looks at the session, so the session takes the new path and its connections
@@ -354,6 +385,14 @@ nothing.
   startup, the first build applies every op whose effect is on disk (the new path exists, the old
   one is gone) and drops the others. So a crash between the `rename(2)` and the registry update
   keeps the ids, without relying on inodes.
+- **The rest of a move after a crash.** The state store, the reservations and the rename records
+  are keyed by path and move after the registry. So after applying the ops at startup, the sync
+  server lines the Automerge sidecars up with the registry: a sidecar whose `itemId` is live at
+  another path moves there (`StateStore.Move`). A `move` op also records the reservations to move
+  and the pages whose rename records need `PageMoved`; the startup runs `reservations.Move` and
+  `PageMoved` again for an op it applies (both are idempotent for the same old and new path).
+  `mkdocs.yml` and the reference edits are not repaired: they are text, and broken links show up
+  in `GET /references/broken/`, as after any interrupted move today.
 - **A failing write** of the registry (disk full) during a build: the build still swaps the tree
   in with the ids it computed, logs the error, counts it in a metric, and writes the rows again at
   the next build. Ids of new items exist only in memory until then.
@@ -464,8 +503,15 @@ The first start of the new backend finds no `items.db` and seeds it (the rebuild
    chain of later moves). An entry whose item no longer exists is dropped: the late fix only
    repairs links to items that exist. The file is renamed to `redirects.json.migrated`, kept for
    a rebuild and never read otherwise.
-5. Every Automerge sidecar, active and deleted, gets `itemId`: the id of the item at its path, or,
-   for deleted states, of the tombstone the migration writes for it (the hash of its path).
+5. Every Automerge sidecar, active and deleted, gets `itemId`:
+   - an active state: the id of the document at its path (a state whose path holds no document
+     gets no `itemId` and is archived by the first build);
+   - a deleted state whose path holds a live document without an active state: that document's id,
+     so the state still comes back when the page is opened, as today;
+   - a deleted state whose path holds a live document with its own active state: no `itemId`. It
+     can never come back, since it belongs to an earlier item;
+   - a deleted state at a free path: a tombstone row with the hash of its path, and that id. If
+     two deleted states share a free path, the newest gets the hash, the others fresh UUIDs.
 6. Existing reservations get `item_id` = the hash of their current path, which is the id their
    clients were told.
 
@@ -532,10 +578,13 @@ edits work as before.
   `Archive`; the migration backfills it (section 8). State files keep the uuid as their name;
   epochs and the compaction archives of PR #153 stay keyed by the uuid. `itemId` links a state to
   its item.
-- **Restore only for the same item:** `openSession` restores a deleted state only when its
+- **A state only for the same item:** `openSession` restores a deleted state only when its
   `itemId` is the id of the item being opened, and `StateStore.deleted` holds every deleted state
-  of a path, not only the newest. So a page deleted and created again through the API starts a new
-  lineage, and a file that came back by rule 4.5 gets its old lineage.
+  of a path, not only the newest. It checks the **active** state at the path too: one with another
+  `itemId` (left behind by a page moved outside the server while it was not loaded, before B3) is
+  archived, and the page starts fresh. When a missing row becomes a tombstone, its state is
+  archived as well. So a page deleted and created again through the API starts a new lineage, and
+  a file that came back by rule 4.5 gets its old lineage.
 - **External moves (B3):** `s.sessions` and the state store's index are keyed by item id, the path
   becomes an attribute. A `hello` for a document whose file moved externally finds the existing
   session by id, so no second session at the new path starts a new lineage; a swap
@@ -660,11 +709,16 @@ One release train (decision 3). The backend ships first, the clients right after
 
 **Order:**
 
-1. The backend with B0 to B2 (B3 and B4 may follow later, in any order). It migrates at its first
-   start (section 8). Old clients keep working (section 8).
+1. The backend with B0 to B2. It migrates at its first start (section 8). Old clients keep
+   working (section 8). B3 (low priority) and B4 follow after the train, in any order.
 2. Web (W-ids) and Android (A-ids), right after. Clients without the re-key code expect a backend
    that sends no `document-renamed`, so they must never run against the old backend.
 3. B5 (the old fields of the move answer) once both clients are updated.
+
+**No rollback.** After the migration, the old backend cannot run on the state directory again
+(it does not know `items.db`, the renamed `redirects.json` or the new ids). Going back means
+restoring the backup of step 4 and the old backend together, which loses everything changed since
+the deploy. Updated clients must never meet the old backend.
 
 ## 14. Phases, PRs and tests
 
@@ -673,7 +727,7 @@ One release train (decision 3). The backend ships first, the clients right after
 | B0 | backend | refactor without behaviour change: tree snapshots with maps by id and path; `DocumentAt`/`SectionAt`/`ResourceAt` replace the `IDOfRelPath` call sites; the late fix, reservations and broken references ask a `PathHistory` interface (still backed by `redirects.json`) for old paths instead of `ResolveRedirect(IDOfRelPath(…))`; `NewTreeManager` without a build in the constructor |
 | B1 | backend | `internal/itemids`: `items.db`, `pending_ops`, the seed (migration and `--rebuild-item-ids`, the startup refusal), ids in the tree build with steps 1 to 3, 5 and 6 and rule 4.5 of section 5 (server operations, same path, missing with the grace period, restore by path), `path_history` from `redirects.json`, `DocumentMeta.itemId` with the backfill, restore of a deleted state only for the same item; the old redirect protocol removed (`document-renamed`, `4009`, `items-moved`, `GET /moved/`, `movedTo`, the epoch rule), sessions stay connected through a move; metrics; docs (this file, references.md section 7, sync-protocol.md, OpenAPI, `internal/itemids` in the package table of AGENTS.md) |
 | B2 | backend | reservations: `item_id`, the `reservationId` as id with the joins of section 7, `id-exists` with the account check, retries of the same reservation, `documents[]` by `id`, offline-resources.md. **Deployed together with B1**: B1 alone would give pending uploads, whose clients were told `hash(final path)`, another id at completion |
-| B3 | backend | external changes: rules 4.1 to 4.4, the hash worker and candidate hashing, sessions and the state index keyed by item id, the `ExternalChanges` queue, the flush's path lookup, listeners (state, sessions, activity, rename records), `External change` feed entries, archiving the state of unloaded deleted documents |
+| B3 | backend | low priority, after the release train, possibly in the simpler form of section 5: external changes: rules 4.1 to 4.4, the hash worker and candidate hashing, sessions and the state index keyed by item id, the `ExternalChanges` queue, the flush's path lookup, listeners (state, sessions, activity, rename records), `External change` feed entries, archiving the state of unloaded deleted documents |
 | B4 | backend | feed `item_id` and the backfill |
 | B5 | backend | after the client updates: remove `oldId`, `newId`, `moved[].oldId`/`newId`, `documents[].newDocumentId` from the move answer |
 | A-ids | Android | delete the re-key code; `documents[]` without `epoch` (section 11) |
@@ -695,8 +749,12 @@ Offline pages and staged-file ids against stable ids (A3, W2) are up to each cli
   for an API creation at the same path, and that page gets a new lineage;
 - `pending_ops`: a watcher build during a move (between the `rename(2)` and `FinishMove`, forced
   in the test) keeps the ids, writes no external move and no feed entry; the same for a delete and
-  a create; a crash after the `rename(2)` (the op applied at startup) and before it (the op
-  dropped);
+  a create (also a reservation completion and an adoption); a move that fails after a build
+  applied its op keeps the ids at the old paths (`CancelOp` reverts it); a crash after the
+  `rename(2)` (the op applied at startup, the sidecars, reservations and rename records lined up)
+  and before it (the op dropped); a leftover op does not apply to a later external change;
+- states: an API create at a path whose active state has another `itemId` starts a new lineage;
+  the migration gives no live id to a second row;
 - a missing row does not block its path: a type change, an API create or move and a reservation
   into it succeed and tombstone the row;
 - `path_history`: the late fix repairs a link to an old path, also after a second move and after
