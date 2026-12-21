@@ -30,6 +30,7 @@ func historyServer(t *testing.T) (*SyncServer, *wiki.Document, string) {
 	}
 	t.Cleanup(func() { _ = authn.Close() })
 	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs)
+	tm.CreateItemTree()
 	s, err := NewSyncServer(tm, authn, stateDir, nil)
 	if err != nil {
 		t.Fatal(err)
