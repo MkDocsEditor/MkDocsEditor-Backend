@@ -75,7 +75,7 @@ func (m *Manager) Receive(accountID string, id string, rng *Range, body io.Reade
 		return nil, &Error{Kind: KindNotFound, Message: "unknown reservation " + id}
 	}
 	if r.AccountID != accountID {
-		return nil, &Error{Kind: KindForbidden, Message: "the reservation belongs to another account"}
+		return nil, foreignReservation()
 	}
 	if r.State == StateDone {
 		res := m.lockedResult(r)

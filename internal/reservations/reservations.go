@@ -808,12 +808,21 @@ func (m *Manager) List() []*Reservation {
 }
 
 // Received returns the number of bytes received of a reservation
-func (m *Manager) Received(id string) (int64, bool) {
+func (m *Manager) Received(accountID string, id string) (int64, bool, error) {
 	r := m.get(id)
 	if r == nil {
-		return 0, false
+		return 0, false, nil
 	}
-	return r.Received, true
+	if r.AccountID != accountID {
+		return 0, true, foreignReservation()
+	}
+	return r.Received, true, nil
+}
+
+// foreignReservation is the error for a reservation of another account: the client stages its
+// file again with a new reservationId, see docs/offline-resources.md section 5
+func foreignReservation() *Error {
+	return &Error{Kind: KindForbidden, Reason: ReasonForeignReservation, Message: "the reservation belongs to another account"}
 }
 
 // Cancel gives up a file: the reservation and the received bytes are dropped. The uploader or an
@@ -843,7 +852,8 @@ func (m *Manager) Cancel(accountID string, admin bool, id string, sha string) er
 			subtle.ConstantTimeCompare([]byte(sha), []byte(r.SHA256)) == 1
 		if !byFile {
 			m.mu.Unlock()
-			return &Error{Kind: KindForbidden, Message: "only the uploader, an admin or a device with the file may cancel this upload"}
+			return &Error{Kind: KindForbidden, Reason: ReasonForeignReservation,
+				Message: "only the uploader, an admin or a device with the file may cancel this upload"}
 		}
 	}
 	c := r.clone()

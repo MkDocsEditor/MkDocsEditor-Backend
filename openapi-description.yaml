@@ -3609,7 +3609,12 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
-          $ref: "#/components/responses/Forbidden"
+          description: "A reader, or the reservation of another account: then the header `Reservation-Reason` is `foreign-reservation`, and the client stages the file again with a new reservationId"
+          headers:
+            Reservation-Reason:
+              schema:
+                type: string
+                enum: [ foreign-reservation ]
         "404":
           description: "Unknown reservation"
     delete:
@@ -3620,7 +3625,8 @@ paths:
 
         Another editor may cancel a `registered` or `receiving` file with `sha256`, the hash of
         the file: a device that discards the staged files of another account
-        (docs/offline-resources.md section 16). A wrong or missing hash answers `403`.
+        (docs/offline-resources.md section 16). A wrong or missing hash answers `403` with
+        `details.reason: "foreign-reservation"`.
       operationId: deleteReservation
       tags: [ Reservations ]
       parameters:
@@ -3714,7 +3720,11 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
-          $ref: "#/components/responses/Forbidden"
+          description: "A reader, or the reservation of another account: then `details.reason` is `foreign-reservation`, and the client stages the file again with a new reservationId"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Error"
         "404":
           $ref: "#/components/responses/NotFound"
         "409":

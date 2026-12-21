@@ -302,15 +302,20 @@ Every `409` of a `PUT` has `details.reason` and `details.received`:
 | `parent-is-file`, `blocked`, `invalid-name` | at completion (section 6): the registration is rejected now | final, the user acts |
 
 `404` means the server does not know the reservation (never registered, or removed 90 days after
-it ended); the client registers again with the same `reservationId`, as after `state`.
+it ended); the client registers again with the same `reservationId`, as after `state`. `403`
+with `details.reason: "foreign-reservation"` means the `reservationId` belongs to another
+account: the client stages the file again with a new `reservationId`, as after the same reason at
+registration. `HEAD` answers it with `403` and the header `Reservation-Reason:
+foreign-reservation` (a `HEAD` answer has no body), and `DELETE` without the file's `sha256`
+(section 16) with `403` and the same `details.reason`.
 
 Each chunk is answered with `204` and `Reservation-Received`. The last chunk is answered once the
 server has checked size and sha256 and written, committed and indexed the file: `201` with the
 resource JSON. A wrong sha256 gives `422` with `reason: "hash-mismatch"` and drops the received
 bytes; clients retry from 0 at most 3 times, then mark the item rejected. A `PUT` after `done`
 answers `200` with the resource JSON, or with the reservation's result (`state: done`, `path`,
-`id`) when the file has left the tree since. Every answer for a known reservation has
-`Reservation-Received`.
+`id`) when the file has left the tree since. Every answer for a known reservation of the account
+has `Reservation-Received`.
 
 ### List: `GET /reservations/`
 

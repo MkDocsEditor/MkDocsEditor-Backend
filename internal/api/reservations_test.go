@@ -1023,3 +1023,48 @@ func TestReservationInvalidItems(t *testing.T) {
 		t.Errorf("no JSON: %d", rec.Code)
 	}
 }
+
+// Another account's reservation id answers 403 with the reason foreign-reservation on PUT, HEAD
+// and DELETE, so the client stages the file again with a new id; it learns nothing of the bytes
+func TestReservationForeignID(t *testing.T) {
+	e := newSyncEnv(t)
+	data := []byte("alice's file")
+	id := newReservationID(t)
+	e.register("alice", fileItem(id, "alices.png", data))
+	if _, err := e.rs.reservations.Receive(e.authn.UserByUsername("alice").ID, id,
+		&reservations.Range{First: 0, Last: 3, Total: int64(len(data))}, bytes.NewReader(data[:4])); err != nil {
+		t.Fatal(err)
+	}
+
+	rec, received := e.putContent("bob", id, "", data)
+	if rec.Code != http.StatusForbidden || recDetails(t, rec)["reason"] != reservations.ReasonForeignReservation || received != "" {
+		t.Errorf("PUT: %d %s, Reservation-Received %q", rec.Code, rec.Body.String(), received)
+	}
+
+	req, _ := http.NewRequest(http.MethodHead, e.http.URL+APIPrefix+"/reservations/"+id+"/", nil)
+	req.Header.Set("Authorization", authHeader(t, e.authn, "bob", testPasswords["bob"]))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusForbidden || resp.Header.Get("Reservation-Reason") != reservations.ReasonForeignReservation ||
+		resp.Header.Get(headerReservationReceived) != "" {
+		t.Errorf("HEAD: %d %v", resp.StatusCode, resp.Header)
+	}
+
+	del := e.doBody(http.MethodDelete, "/reservations/"+id+"/", "bob", "")
+	if del.Code != http.StatusForbidden || recDetails(t, del)["reason"] != reservations.ReasonForeignReservation {
+		t.Errorf("DELETE: %d %s", del.Code, del.Body.String())
+	}
+
+	// the uploader still gets her numbers
+	req.Header.Set("Authorization", authHeader(t, e.authn, "alice", testPasswords["alice"]))
+	if resp, err = http.DefaultClient.Do(req); err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || resp.Header.Get(headerReservationReceived) != "4" {
+		t.Errorf("HEAD of the uploader: %d %v", resp.StatusCode, resp.Header)
+	}
+}

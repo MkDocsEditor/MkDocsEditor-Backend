@@ -458,7 +458,7 @@ func corsConfig(conf configuration.CorsConfiguration) middleware.CORSConfig {
 		AllowHeaders: []string{
 			echo.HeaderAuthorization, echo.HeaderContentType, echo.HeaderAccept, "X-Requested-With", "Content-Range", headerIfMatch,
 		},
-		ExposeHeaders: []string{echo.HeaderContentDisposition, "Retry-After", headerETag, headerReservationReceived},
+		ExposeHeaders: []string{echo.HeaderContentDisposition, "Retry-After", headerETag, headerReservationReceived, headerReservationReason},
 		MaxAge:        3600,
 	}
 	if len(c.AllowMethods) == 0 {
