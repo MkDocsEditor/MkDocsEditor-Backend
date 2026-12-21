@@ -30,6 +30,8 @@ const (
 	ResultEmpty = "empty"
 	// ResultExpired is a refresh of the git host connection whose grant is gone
 	ResultExpired = "expired"
+	// ResultAborted is a compaction whose page changed while it ran
+	ResultAborted = "aborted"
 )
 
 // Values of the label "direction"
@@ -213,6 +215,55 @@ var (
 		Name:      "document_state_size_bytes",
 		Help:      "Size of the saved Automerge state at each flush.",
 		Buckets:   sizeBuckets,
+	})
+
+	DocumentOperations = factory.NewHistogram(prometheus.HistogramOpts{
+		Namespace: Namespace,
+		Name:      "document_operations",
+		Help:      "Operations of the saved Automerge state at each save.",
+		Buckets:   prometheus.ExponentialBuckets(1000, 4, 9),
+	})
+
+	DocumentOperationsMax = factory.NewGauge(prometheus.GaugeOpts{
+		Namespace: Namespace,
+		Name:      "document_operations_max",
+		Help:      "Operations of the largest active document.",
+	})
+
+	DocumentCompactions = factory.NewCounterVec(prometheus.CounterOpts{
+		Namespace: Namespace,
+		Name:      "document_compactions_total",
+		Help:      "Compactions of large histories into a new epoch, by result (ok, aborted, error).",
+	}, []string{"result"})
+
+	DocumentArchives = factory.NewGauge(prometheus.GaugeOpts{
+		Namespace: Namespace,
+		Name:      "document_archives",
+		Help:      "Archived epochs on disk.",
+	})
+
+	DocumentArchiveBytes = factory.NewGauge(prometheus.GaugeOpts{
+		Namespace: Namespace,
+		Name:      "document_archive_bytes",
+		Help:      "Bytes of the archived states on disk.",
+	})
+
+	DocumentArchiveTransfers = factory.NewCounterVec(prometheus.CounterOpts{
+		Namespace: Namespace,
+		Name:      "document_archive_transfers_total",
+		Help:      "Transfers from an archived epoch into the epoch that replaced it, by result.",
+	}, []string{"result"})
+
+	DocumentArchivesUntransferred = factory.NewGauge(prometheus.GaugeOpts{
+		Namespace: Namespace,
+		Name:      "document_archives_untransferred",
+		Help:      "Archived epochs whose changes could not be transferred yet.",
+	})
+
+	DocumentArchivesExpired = factory.NewCounter(prometheus.CounterOpts{
+		Namespace: Namespace,
+		Name:      "document_archives_expired_total",
+		Help:      "Archived epochs deleted after their retention.",
 	})
 
 	TreeRebuilds = factory.NewCounter(prometheus.CounterOpts{

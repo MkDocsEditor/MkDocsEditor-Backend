@@ -11,6 +11,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -21,8 +22,12 @@ import (
 const (
 	stateDocumentsDir = "documents"
 	stateDeletedDir   = "deleted"
+	stateArchiveDir   = "archive"
 	stateDocSuffix    = ".automerge"
 	stateMetaSuffix   = ".json"
+	// stateNextSuffix marks the files of a compaction that is being committed, see
+	// CommitCompaction
+	stateNextSuffix = ".next"
 	// stateAuthorshipSuffix is the authorship snapshot. It can be recomputed from the document,
 	// so not having one is never an error.
 	stateAuthorshipSuffix = ".authorship"
@@ -51,6 +56,26 @@ type DocumentMeta struct {
 	// by that account is answered from them, see docs/offline-resources.md section 7.
 	AdoptedBy    string   `json:"adoptedBy,omitempty"`
 	AdoptedHeads []string `json:"adoptedHeads,omitempty"`
+	// AdoptedEpoch is the epoch the adopted heads belong to: a compaction may have started
+	// another epoch since. Empty for states adopted before it was recorded: then Epoch.
+	AdoptedEpoch string `json:"adoptedEpoch,omitempty"`
+	// PreviousEpochs are the epochs that compactions replaced, oldest first. A client of one of
+	// them holds this document, see docs/sync-protocol.md "History size and compaction".
+	PreviousEpochs []string `json:"previousEpochs,omitempty"`
+	// CompactedAt is the time of the last compaction
+	CompactedAt time.Time `json:"compactedAt,omitzero"`
+	// Operations is the number of operations of the saved state, as the pre-load scan counts
+	// them. 0 means not counted yet.
+	Operations int64 `json:"operations,omitempty"`
+	// TransferMarkers caches the hash of the last transfer marker of each previous epoch whose
+	// changes were carried over into this document. The document itself is the truth.
+	TransferMarkers map[string]string `json:"transferMarkers,omitempty"`
+}
+
+// HasEpoch reports whether a client holding the epoch holds this document: the current epoch
+// or one that a compaction replaced
+func (m *DocumentMeta) HasEpoch(epoch string) bool {
+	return epoch != "" && (epoch == m.Epoch || slices.Contains(m.PreviousEpochs, epoch))
 }
 
 // InstanceGhost is where a client instance was when it left
@@ -77,11 +102,17 @@ type LastPosition struct {
 //	<dir>/documents/<uuid>.authorship  authorship snapshot, optional
 //	<dir>/documents/deleted/...        state of deleted documents
 //
-// State files are never deleted: corrupt files are renamed, deleted documents are moved.
+//	<dir>/documents/archive/...        epochs that compactions replaced, see archive.go
+//
+// State files are never deleted: corrupt files are renamed, deleted documents are moved. The
+// exceptions are archives after their retention and the state of an adoption that failed.
 type StateStore struct {
 	dir string
 
 	lock sync.Mutex
+	// generations counts the writes of the state of each uuid, so a compaction can tell that
+	// nothing changed while it built the new epoch
+	generations map[string]uint64
 	// active documents: path -> meta
 	index map[string]*DocumentMeta
 	// deleted documents: path -> meta (the most recently deleted one)
@@ -91,11 +122,19 @@ type StateStore struct {
 // NewStateStore opens (and creates) the state directory and indexes the saved documents
 func NewStateStore(dir string) (*StateStore, error) {
 	s := &StateStore{
-		dir:     dir,
-		index:   map[string]*DocumentMeta{},
-		deleted: map[string]*DocumentMeta{},
+		dir:         dir,
+		index:       map[string]*DocumentMeta{},
+		deleted:     map[string]*DocumentMeta{},
+		generations: map[string]uint64{},
 	}
 	if err := os.MkdirAll(filepath.Join(dir, stateDocumentsDir, stateDeletedDir), 0o750); err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(filepath.Join(dir, stateDocumentsDir, stateArchiveDir), 0o750); err != nil {
+		return nil, err
+	}
+	// a compaction cut off by a crash is finished or dropped before anything is indexed
+	if err := s.recoverCompactions(); err != nil {
 		return nil, err
 	}
 	if err := s.scan(filepath.Join(dir, stateDocumentsDir), s.index); err != nil {
@@ -104,7 +143,56 @@ func NewStateStore(dir string) (*StateStore, error) {
 	if err := s.scan(filepath.Join(dir, stateDocumentsDir, stateDeletedDir), s.deleted); err != nil {
 		return nil, err
 	}
+	if err := s.cleanupArchives(); err != nil {
+		return nil, err
+	}
 	return s, nil
+}
+
+// bumpLocked records a write of the state of a uuid. Caller holds lock.
+func (s *StateStore) bumpLocked(uuid string) {
+	s.generations[uuid]++
+}
+
+// Generation returns the number of writes of the state of a uuid since the start
+func (s *StateStore) Generation(uuid string) uint64 {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	return s.generations[uuid]
+}
+
+// MaxOperations returns the largest operation count of an active document
+func (s *StateStore) MaxOperations() int64 {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	var most int64
+	for _, meta := range s.index {
+		most = max(most, meta.Operations)
+	}
+	return most
+}
+
+// Metas returns copies of the metas of all active documents
+func (s *StateStore) Metas() []*DocumentMeta {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	out := make([]*DocumentMeta, 0, len(s.index))
+	for _, meta := range s.index {
+		out = append(out, copyMeta(meta))
+	}
+	return out
+}
+
+// DeletedByUUID returns a copy of the meta of the deleted document with the given uuid, or nil
+func (s *StateStore) DeletedByUUID(uuid string) *DocumentMeta {
+	s.lock.Lock()
+	defer s.lock.Unlock()
+	for _, meta := range s.deleted {
+		if meta.UUID == uuid {
+			return copyMeta(meta)
+		}
+	}
+	return nil
 }
 
 // Dir returns the state directory
@@ -167,11 +255,11 @@ func (s *StateStore) LoadAuthorship(uuid string) ([]byte, error) {
 
 // SaveAuthorship writes the authorship snapshot of a document. It does nothing if the document was
 // deleted or got a new epoch since, so a job that finishes late leaves no file behind.
-func (s *StateStore) SaveAuthorship(uuid string, data []byte) error {
+func (s *StateStore) SaveAuthorship(uuid string, epoch string, data []byte) error {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 	for _, meta := range s.index {
-		if meta.UUID == uuid {
+		if meta.UUID == uuid && meta.Epoch == epoch {
 			return wiki.WriteFile(s.authorshipFile(s.activeDir(), uuid), data)
 		}
 	}
@@ -251,6 +339,8 @@ func (s *StateStore) Discard(meta *DocumentMeta) error {
 	if current, ok := s.index[meta.Path]; ok && current.UUID == meta.UUID {
 		delete(s.index, meta.Path)
 	}
+	s.bumpLocked(meta.UUID)
+	s.removeLeftoverMetaLocked(meta.UUID, s.activeDir())
 	for _, f := range []func(string, string) string{s.docFile, s.metaFile, s.authorshipFile} {
 		if err := os.Remove(f(s.activeDir(), meta.UUID)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return err
@@ -281,6 +371,7 @@ func (s *StateStore) RestoreDeleted(relPath string) (bool, error) {
 	}
 	delete(s.deleted, relPath)
 	s.index[relPath] = meta
+	s.bumpLocked(meta.UUID)
 	return true, nil
 }
 
@@ -288,6 +379,7 @@ func (s *StateStore) RestoreDeleted(relPath string) (bool, error) {
 func (s *StateStore) Save(meta *DocumentMeta, doc []byte) error {
 	s.lock.Lock()
 	defer s.lock.Unlock()
+	s.bumpLocked(meta.UUID)
 	if err := wiki.WriteFile(s.docFile(s.activeDir(), meta.UUID), doc); err != nil {
 		return err
 	}
@@ -307,6 +399,7 @@ func (s *StateStore) SaveMeta(meta *DocumentMeta) error {
 	if !ok || current.UUID != meta.UUID {
 		return nil
 	}
+	s.bumpLocked(meta.UUID)
 	if err := s.writeMeta(s.activeDir(), meta); err != nil {
 		return err
 	}
@@ -319,7 +412,27 @@ func (s *StateStore) writeMeta(dir string, meta *DocumentMeta) error {
 	if err != nil {
 		return err
 	}
-	return wiki.WriteFile(s.metaFile(dir, meta.UUID), data)
+	name := s.metaFile(dir, meta.UUID)
+	if err = wiki.WriteFile(name, data); err != nil {
+		return err
+	}
+	// a compaction whose meta could not be renamed left it (CommitCompaction): the next start
+	// must not put that older meta back
+	s.removeLeftoverMetaLocked(meta.UUID, dir)
+	return nil
+}
+
+// removeLeftoverMetaLocked removes the new meta a compaction could not rename
+// (<uuid>.json.next), so the next start cannot put it back over a later meta or revive a page
+// that is gone. Compactions only run on uuids that may name an archive. Caller holds s.lock.
+func (s *StateStore) removeLeftoverMetaLocked(uuid string, dir string) {
+	if !archivePart.MatchString(uuid) {
+		return
+	}
+	name := filepath.Join(dir, uuid+stateMetaSuffix+stateNextSuffix)
+	if err := os.Remove(name); err != nil && !errors.Is(err, fs.ErrNotExist) {
+		log.Printf("Unable to remove the leftover %s: %v", name, err)
+	}
 }
 
 // Move updates the path of the document at oldPath, or of every document below it for a folder
@@ -333,6 +446,7 @@ func (s *StateStore) Move(oldPath string, newPath string) error {
 		}
 		updated := copyMeta(meta)
 		updated.Path = moved
+		s.bumpLocked(meta.UUID)
 		if err := s.writeMeta(s.activeDir(), updated); err != nil {
 			return err
 		}
@@ -351,6 +465,8 @@ func (s *StateStore) Archive(relPath string) error {
 		if !wiki.IsInside(p, relPath) {
 			continue
 		}
+		s.bumpLocked(meta.UUID)
+		s.removeLeftoverMetaLocked(meta.UUID, s.activeDir())
 		for _, f := range []func(string, string) string{s.docFile, s.metaFile, s.authorshipFile} {
 			if err := os.Rename(f(s.activeDir(), meta.UUID), f(s.deletedDir(), meta.UUID)); err != nil && !errors.Is(err, fs.ErrNotExist) {
 				return err
@@ -366,6 +482,8 @@ func (s *StateStore) Archive(relPath string) error {
 func (s *StateStore) MarkCorrupt(meta *DocumentMeta) error {
 	s.lock.Lock()
 	defer s.lock.Unlock()
+	s.bumpLocked(meta.UUID)
+	s.removeLeftoverMetaLocked(meta.UUID, s.activeDir())
 	suffix := ".corrupt-" + time.Now().UTC().Format("20060102T150405Z")
 	for _, f := range []func(string, string) string{s.docFile, s.metaFile, s.authorshipFile} {
 		name := f(s.activeDir(), meta.UUID)
@@ -383,6 +501,8 @@ func copyMeta(m *DocumentMeta) *DocumentMeta {
 	c.AdoptedHeads = append([]string(nil), m.AdoptedHeads...)
 	c.LastPositions = maps.Clone(m.LastPositions)
 	c.Ghosts = maps.Clone(m.Ghosts)
+	c.PreviousEpochs = slices.Clone(m.PreviousEpochs)
+	c.TransferMarkers = maps.Clone(m.TransferMarkers)
 	return &c
 }
 

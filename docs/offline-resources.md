@@ -492,8 +492,9 @@ Creating a page goes local-first on both clients, online too ("New page…" no l
 
 A repeated registration with the same `reservationId` answers as in section 5 (current path and
 id, the heads adopted first). It is answered from the state too: an active state with that uuid
-adopted for the same account (`adoptedBy`) answers `done` with its path, epoch and adopted
-heads, also when the registration row was never stored (a disk error or a crash after the
+adopted for the same account (`adoptedBy`) answers `done` with its path, the epoch of the
+adoption (`adoptedEpoch`: a compaction may have started a new epoch since, see
+[sync-protocol.md](sync-protocol.md#history-size-and-compaction)) and adopted heads, also when the registration row was never stored (a disk error or a crash after the
 state was saved). A file missing after such a crash is written again from the state, but only
 while the state is still the adopted one (its heads and the disk base are the adopted heads)
 and its folder is there: otherwise the file was deleted outside the server (`git pull`) while

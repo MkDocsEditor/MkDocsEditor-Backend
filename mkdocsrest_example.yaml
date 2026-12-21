@@ -160,6 +160,18 @@ mkdocs:
   # Must be writable and outside docsPath. Never delete it while clients may hold offline edits.
   # defaults to "<projectPath>/.mkdocseditor" (added to .git/info/exclude automatically)
   stateDir: "/home/markus/documents/Wiki/.mkdocseditor"
+  # (optional) Size limits of the Automerge histories, see docs/sync-protocol.md
+  # "History size and compaction"
+  history:
+    # log pages with at least this many operations
+    warnOperations: 500000
+    # compact pages with at least this many operations into a new epoch; 0 never compacts
+    # (the default until the clients support archived epochs)
+    compactOperations: 0
+    # least days between two compactions of a page
+    compactIntervalDays: 30
+    # days an archived epoch is kept, so offline edits against it still merge precisely
+    archiveDays: 183
   # (optional) List of files and directories to exclude from the document tree
   blacklist:
     - "stylesheets"

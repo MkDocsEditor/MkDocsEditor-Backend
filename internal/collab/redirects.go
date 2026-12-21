@@ -102,9 +102,9 @@ func (rs *RedirectStore) hasEntries() bool {
 
 // redirectResolver answers where an item is now
 type redirectResolver struct {
-	// stateByUUID returns the current path and epoch of a document's Automerge state, ok is
-	// false if it is not active (deleted or unknown)
-	stateByUUID func(uuid string) (path string, epoch string, ok bool)
+	// stateByUUID returns the current path and the meta of a document's Automerge state, ok
+	// is false if it is not active (deleted or unknown)
+	stateByUUID func(uuid string) (path string, meta *DocumentMeta, ok bool)
 	// exists reports whether an item of the type exists at the path
 	exists func(itemType string, relPath string) bool
 }
@@ -138,8 +138,9 @@ func (rs *RedirectStore) resolveLocked(indexes []int, epoch string, r redirectRe
 
 		e := rs.entries[i]
 		if e.UUID != "" && r.stateByUUID != nil {
-			if p, ep, ok := r.stateByUUID(e.UUID); ok && (epoch == "" || ep == epoch) && r.exists(e.Type, p) {
-				return resolved{Entry: e, Path: p, Epoch: ep}, true
+			// an epoch a compaction replaced still names the document
+			if p, meta, ok := r.stateByUUID(e.UUID); ok && (epoch == "" || meta.HasEpoch(epoch)) && r.exists(e.Type, p) {
+				return resolved{Entry: e, Path: p, Epoch: meta.Epoch}, true
 			}
 			continue
 		}
@@ -183,12 +184,12 @@ func (s *SyncServer) ResolveRedirectIn(lookup *references.TreeLookup, id string,
 // redirectResolver resolves redirect entries against the active Automerge states and a tree
 func (s *SyncServer) redirectResolver(itemAt func(itemType string, p string) *references.ItemRef) redirectResolver {
 	return redirectResolver{
-		stateByUUID: func(uuid string) (string, string, bool) {
+		stateByUUID: func(uuid string) (string, *DocumentMeta, bool) {
 			meta := s.store.ByUUID(uuid)
 			if meta == nil {
-				return "", "", false
+				return "", nil, false
 			}
-			return meta.Path, meta.Epoch, true
+			return meta.Path, meta, true
 		},
 		exists: func(itemType string, p string) bool { return itemAt(itemType, p) != nil },
 	}
@@ -231,7 +232,7 @@ func (s *SyncServer) documentRedirect(documentID string, epoch string) string {
 		}
 		return ""
 	}
-	if epoch == "" || s.documentEpoch(d) == epoch {
+	if epoch == "" || s.documentHasEpoch(d, epoch) {
 		return ""
 	}
 	// the client holds another lineage: the document that moved away from this path
@@ -241,24 +242,9 @@ func (s *SyncServer) documentRedirect(documentID string, epoch string) string {
 	return ""
 }
 
-// documentEpoch returns the epoch of a document's Automerge state, or "" if it has none
-func (s *SyncServer) documentEpoch(d *wiki.Document) string {
-	rel, err := s.relPath(d.Path)
-	if err != nil {
-		return ""
-	}
-	s.mu.Lock()
-	session := s.sessions[rel]
-	s.mu.Unlock()
-	if session != nil {
-		session.mu.Lock()
-		defer session.mu.Unlock()
-		if !session.closed {
-			return session.meta.Epoch
-		}
-	}
-	if meta := s.store.Meta(rel); meta != nil {
-		return meta.Epoch
-	}
-	return ""
+// documentHasEpoch reports whether the epoch is the one of a document's Automerge state, or
+// one a compaction of it replaced
+func (s *SyncServer) documentHasEpoch(d *wiki.Document, epoch string) bool {
+	meta := s.documentMeta(d)
+	return meta != nil && meta.HasEpoch(epoch)
 }

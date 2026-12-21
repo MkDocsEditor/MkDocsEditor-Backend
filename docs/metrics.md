@@ -58,6 +58,14 @@ are exposed too.
 | `document_flushes_total` | `result` | Writes to the file and the state directory, retried on error |
 | `document_flush_duration_seconds` | | Duration of those writes |
 | `document_state_size_bytes` | | Size of the saved Automerge state at each flush |
+| `document_operations` | | Operations of the saved Automerge state at each save |
+| `document_operations_max` | | Operations of the largest active document |
+| `document_compactions_total` | `result` (`ok`, `aborted`, `error`) | Compactions of a history into a new epoch; `aborted` when the page changed meanwhile |
+| `document_archives` | | Archived epochs on disk |
+| `document_archive_bytes` | | Bytes of the archived states on disk |
+| `document_archive_transfers_total` | `result` | Transfers of changes from an archived epoch into the epoch that replaced it |
+| `document_archives_untransferred` | | Archives whose changes could not be transferred yet |
+| `document_archives_expired_total` | | Archives deleted after their retention |
 | `authorship_replays_total` | `mode` (`full`, `resume`) | Authorship replays in the background: the whole history, or from the snapshot |
 | `authorship_replay_duration_seconds` | `mode` | Duration of those replays |
 | `authorship_snapshots_rejected_total` | | Authorship snapshots that could not be used, so the whole history was replayed |
@@ -115,6 +123,9 @@ With `eventLog: true`, each event is one JSON line on stdout. The normal log goe
 | `flushed`, `flush-failed` | The document was written to its file and the state directory |
 | `document-loaded`, `document-load-failed`, `document-unloaded`, `document-deleted` | The document entered or left memory |
 | `state-corrupt` | The saved state could not be loaded, the document starts a new epoch |
+| `compacted` | The history was compacted into a new epoch |
+| `archive-transfer` | Changes of an archived epoch were carried over. Has `changes` (text changes) |
+| `archive-expired` | An archived epoch was deleted after its retention |
 
 `heads` above 1 means there are concurrent edits that no later change has merged yet. Sync messages
 that change nothing and presence messages are only counted, not logged.

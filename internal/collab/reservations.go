@@ -43,6 +43,9 @@ type Reservations interface {
 	// PageMoved notes that a page moved, with its heads at the move, for its rename records.
 	// Caller holds s.mu and fsLock.
 	PageMoved(pageUUID string, heads []string)
+	// CopyRenameActor copies the rename records of an actor in a page to another actor of the
+	// same subject: a transfer of an archived epoch writes its changes with a fresh actor
+	CopyRenameActor(pageUUID string, from string, to string)
 }
 
 // SetReservations connects the reservations: moves take them along and the late fix leaves
@@ -104,7 +107,7 @@ func (s *SyncServer) DocumentPathByUUID(uuid string) (string, bool) {
 // called with fsLock held.
 func (s *SyncServer) DocumentByID(id string, epoch string) (string, string, bool) {
 	p := ""
-	if d := s.treeManager.GetDocument(id); d != nil && s.documentEpoch(d) == epoch {
+	if d := s.treeManager.GetDocument(id); d != nil && s.documentHasEpoch(d, epoch) {
 		p = d.RelPath
 	} else if item, _, ok := s.ResolveRedirect(id, epoch); ok && item.Type == wiki.TypeDocument {
 		p = item.Path

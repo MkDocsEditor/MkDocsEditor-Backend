@@ -20,8 +20,8 @@ from the `ETag` header of `GET /document/{id}/content/`, or from the answer of a
 It sends the revision back as `baseRevision` to say which text a change refers to.
 
 A revision stays valid as long as the document keeps its Automerge history. After a new
-epoch (lost or damaged state, [sync-protocol.md](sync-protocol.md) section 5), old
-revisions are unknown. A change based on one is refused with `409 unknown-revision`.
+epoch (lost or damaged state, [sync-protocol.md](sync-protocol.md) section 5, or a
+compaction of a very large history, section 9), old revisions are unknown. A change based on one is refused with `409 unknown-revision`.
 The client then reads the document again.
 
 ## 2. Reading

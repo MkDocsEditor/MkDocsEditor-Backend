@@ -1,6 +1,7 @@
 package collab
 
 import (
+	"cmp"
 	"errors"
 	"fmt"
 	"log"
@@ -199,8 +200,9 @@ func (s *SyncServer) AdoptLocked(cd *ClientDocument, uuid string, relPath string
 			return "", err
 		}
 	}
-	meta := &DocumentMeta{UUID: uuid, Path: relPath, Epoch: newRandomID(), DiskBaseHeads: cd.Heads,
-		AdoptedBy: accountID, AdoptedHeads: cd.Heads}
+	epoch := newRandomID()
+	meta := &DocumentMeta{UUID: uuid, Path: relPath, Epoch: epoch, DiskBaseHeads: cd.Heads,
+		AdoptedBy: accountID, AdoptedHeads: cd.Heads, AdoptedEpoch: epoch}
 	// the client still has the page and registers it again
 	discard := func(what string, cause error) {
 		if derr := s.store.Discard(meta); derr != nil {
@@ -243,7 +245,8 @@ func (s *SyncServer) RecoverAdoptionLocked(uuid string, accountID string) (*Adop
 	if meta == nil || meta.AdoptedBy == "" || meta.AdoptedBy != accountID {
 		return nil, false, nil
 	}
-	a := &Adoption{Path: meta.Path, Epoch: meta.Epoch, Heads: meta.AdoptedHeads}
+	// the adopted heads belong to the epoch of the adoption, also after a compaction
+	a := &Adoption{Path: meta.Path, Epoch: cmp.Or(meta.AdoptedEpoch, meta.Epoch), Heads: meta.AdoptedHeads}
 	if meta.Epoch != "" && s.sessions[meta.Path] == nil {
 		abs, err := s.absPath(meta.Path)
 		if err != nil {

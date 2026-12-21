@@ -126,6 +126,13 @@ func runServer(cmd *cobra.Command, _ []string) error {
 	if gitRemote != nil {
 		restService.SetGitRemote(gitRemote)
 	}
+	history := conf.MkDocs.History
+	syncServer.StartHistory(collab.HistoryLimits{
+		WarnOperations:    history.WarnOperations,
+		CompactOperations: history.CompactOperations,
+		CompactInterval:   time.Duration(history.CompactIntervalDays) * 24 * time.Hour,
+		ArchiveRetention:  time.Duration(history.ArchiveDays) * 24 * time.Hour,
+	})
 	if metricsServer != nil {
 		metrics.Registry.MustRegister(api.NewMetricsCollector(syncServer, treeManager, gitCommitter))
 	}

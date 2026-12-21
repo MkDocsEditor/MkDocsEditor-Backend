@@ -542,7 +542,10 @@ with its `epoch`, as today. The server decides after authenticating the `hello`:
    `hello`, then sends `document-renamed` with the current id and closes with `4009`.
    (Without a redirect it still answers `404` before the upgrade.)
 2. **The id names a document, and `hello.epoch` is the epoch of that document**, or the
-   `hello` has no epoch: normal connection.
+   `hello` has no epoch: normal connection. An epoch from the document's `previousEpochs`
+   (a compaction, [sync-protocol.md](sync-protocol.md#history-size-and-compaction)) counts
+   as its epoch here and in step 3: if that epoch's archive still exists, the server asks
+   the client for its changes against it (`archived-epoch`), else it gets the current epoch.
 3. **The id names a document, `hello.epoch` is set but differs, and a redirect of this id
    leads to an existing document whose epoch is `hello.epoch`:** the client holds the old
    document that moved away, and a new document was created at its old path. The server

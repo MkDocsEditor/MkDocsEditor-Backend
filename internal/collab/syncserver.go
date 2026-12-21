@@ -11,6 +11,7 @@ import (
 	"log"
 	"net/http"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -61,6 +62,15 @@ type SyncServer struct {
 	// or focus
 	AgentFocusLifetime time.Duration
 	HelloTimeout       time.Duration
+	// CompactionDelay is how long a page with a large history waits before it is compacted,
+	// MaintenancePeriod how often archives expire
+	CompactionDelay   time.Duration
+	MaintenancePeriod time.Duration
+	// ArchiveUploadTimeout limits the exchange with a client of an archived epoch
+	ArchiveUploadTimeout time.Duration
+
+	// history is the compaction of large histories and the archives, see history.go
+	history historyState
 
 	// OnFileWritten is called (with the session lock held) after the server wrote a document file
 	OnFileWritten func(relPath string)
@@ -162,6 +172,9 @@ func NewSyncServer(treeManager *wiki.TreeManager, authenticator *auth.Service, s
 		AgentPresenceLifetime: defaultAgentPresenceLifetime,
 		AgentFocusLifetime:    defaultAgentFocusLifetime,
 		HelloTimeout:          10 * time.Second,
+		CompactionDelay:       defaultCompactionDelay,
+		MaintenancePeriod:     defaultMaintenancePeriod,
+		ArchiveUploadTimeout:  archiveUploadTimeout,
 		sessions:              map[string]*docSession{},
 		treeChanges:           make(chan struct{}, 1),
 		stop:                  make(chan struct{}),
@@ -582,6 +595,7 @@ func (s *SyncServer) Close() {
 	}
 	s.mu.Unlock()
 	close(s.stop)
+	s.stopHistory()
 	s.authorshipWorkers.Wait()
 	<-s.workerDone
 	<-s.eventsDone
@@ -684,6 +698,7 @@ func (s *SyncServer) withSession(d *wiki.Document, f func(session *docSession) e
 		} else {
 			session.snapshotAuthorshipLocked()
 			session.closed = true
+			s.noteUnloaded(session.meta)
 		}
 	}
 	return err
@@ -734,6 +749,7 @@ func (s *SyncServer) leave(conn *wsConn) {
 		delete(s.sessions, session.meta.Path)
 	}
 	s.logSyncEvent(SyncEvent{Kind: SyncEventUnloaded, Path: session.meta.Path})
+	s.noteUnloaded(session.meta)
 }
 
 // wsConn is one websocket connection to a document
@@ -779,6 +795,9 @@ type wsConn struct {
 	// connection. Unlike LastPosition, other connections of the account do not overwrite them.
 	ownSelections json.RawMessage
 	ownViewport   json.RawMessage
+	// baseHeads go into initial-content after the changes of an archived epoch were merged,
+	// see mergeArchived. Set before the connection joins its session.
+	baseHeads []string
 }
 
 type outgoingMessage struct {
@@ -1019,6 +1038,17 @@ func (c *wsConn) openDocument(documentID string, hello *HelloMessage) bool {
 		c.close(CloseNotFound, "document not found")
 		return false
 	}
+	// a client of an epoch a compaction replaced uploads its changes first; readers and
+	// clients without the feature take the coarse path
+	if hello.Epoch != "" && c.user.CanWrite() && slices.Contains(hello.Features, FeatureArchivedEpoch) {
+		if uuid, ok := c.server.archivedEpochOf(d, hello.Epoch); ok {
+			heads, ok := c.mergeArchived(documentID, uuid, hello.Epoch)
+			if !ok {
+				return false
+			}
+			c.baseHeads = heads
+		}
+	}
 	if _, err := c.server.join(c, d); err != nil {
 		log.Printf("%s: unable to open %s: %v", c.clientID, d.Path, err)
 		if errors.Is(err, ErrNotUTF8) {
@@ -1111,7 +1141,9 @@ func (c *wsConn) attachLocked(session *docSession) error {
 		ReadOnly:      readOnly,
 		You:           c.userInfo(),
 		Actors:        c.server.Actors(),
+		BaseHeads:     c.baseHeads,
 	})
+	c.baseHeads = nil
 	peers := make([]PresenceMessage, 0, len(session.conns))
 	for other := range session.conns {
 		peers = append(peers, other.presenceLocked())
