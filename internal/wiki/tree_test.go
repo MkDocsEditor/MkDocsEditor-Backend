@@ -262,6 +262,43 @@ func TestCreateDocumentFrontMatter(t *testing.T) {
 	}
 }
 
+// Creations through the tree manager refuse the paths of files on their way to the server; a
+// folder that a reserved file needs may be created
+func TestCreateRefusesReservedPaths(t *testing.T) {
+	wikitest.New(t)
+	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs)
+	reserved := map[string]bool{"guide/pic.png": true, "guide/sub": true, "guide/page.md": true}
+	// guide/needed is the folder of a reserved file
+	above := map[string]bool{"guide/needed": true}
+	var asked []string
+	tm.SetReservedPaths(func(rel string, folder bool) bool {
+		asked = append(asked, rel)
+		return reserved[rel] || !folder && above[rel]
+	})
+	guide := tm.GenerateID(filepath.Join(tm.RootPath(), "guide"))
+	if _, err := tm.CreateResource(guide, "pic.png", strings.NewReader("x")); !errors.Is(err, wiki.ErrAlreadyExists) {
+		t.Errorf("CreateResource: %v", err)
+	}
+	if _, err := tm.CreateSection(guide, "sub"); !errors.Is(err, wiki.ErrAlreadyExists) {
+		t.Errorf("CreateSection: %v", err)
+	}
+	if _, err := tm.CreateDocument(guide, "page"); !errors.Is(err, wiki.ErrAlreadyExists) {
+		t.Errorf("CreateDocument: %v", err)
+	}
+	if _, err := tm.CreateResource(guide, "needed", strings.NewReader("x")); !errors.Is(err, wiki.ErrAlreadyExists) {
+		t.Errorf("CreateResource at a needed folder: %v", err)
+	}
+	if _, err := tm.CreateSection(guide, "needed"); err != nil {
+		t.Errorf("CreateSection of a needed folder: %v", err)
+	}
+	if _, err := tm.CreateResource(guide, "free.png", strings.NewReader("x")); err != nil {
+		t.Errorf("a free path: %v", err)
+	}
+	if want := "guide/free.png"; asked[len(asked)-1] != want {
+		t.Errorf("asked %v, want %s last", asked, want)
+	}
+}
+
 // The url of a document is where MkDocs serves its page: index.md and README.md are the page of
 // their folder, also without use_directory_urls
 func TestDocumentURL(t *testing.T) {
@@ -339,33 +376,5 @@ func TestTreeDocumentURLs(t *testing.T) {
 		"guide/README.md": "guide/README.html", "Smart/README.md": "Smart/index.html", "Smart/devices.md": "Smart/devices.html"}
 	if got := urls(tm); !maps.Equal(got, want) {
 		t.Errorf("without directory urls: %v, want %v", got, want)
-	}
-}
-
-// Creations through the tree manager refuse the paths of files on their way to the server
-func TestCreateRefusesReservedPaths(t *testing.T) {
-	wikitest.New(t)
-	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs)
-	reserved := map[string]bool{"guide/pic.png": true, "guide/sub": true, "guide/page.md": true}
-	var asked []string
-	tm.SetReservedPaths(func(rel string) bool {
-		asked = append(asked, rel)
-		return reserved[rel]
-	})
-	guide := tm.GenerateID(filepath.Join(tm.RootPath(), "guide"))
-	if _, err := tm.CreateResource(guide, "pic.png", strings.NewReader("x")); !errors.Is(err, wiki.ErrAlreadyExists) {
-		t.Errorf("CreateResource: %v", err)
-	}
-	if _, err := tm.CreateSection(guide, "sub"); !errors.Is(err, wiki.ErrAlreadyExists) {
-		t.Errorf("CreateSection: %v", err)
-	}
-	if _, err := tm.CreateDocument(guide, "page"); !errors.Is(err, wiki.ErrAlreadyExists) {
-		t.Errorf("CreateDocument: %v", err)
-	}
-	if _, err := tm.CreateResource(guide, "free.png", strings.NewReader("x")); err != nil {
-		t.Errorf("a free path: %v", err)
-	}
-	if want := "guide/free.png"; asked[len(asked)-1] != want {
-		t.Errorf("asked %v, want %s last", asked, want)
 	}
 }

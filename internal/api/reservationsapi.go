@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"net/http"
+	"path"
 	"path/filepath"
 	"strconv"
 	"time"
@@ -241,17 +242,31 @@ func (rs *RestService) putReservationContent(c *echo.Context) error {
 	if upload.Completed {
 		status = http.StatusCreated
 	}
-	if upload.Written && upload.Resource != nil {
-		body := ""
-		if upload.Resource.RelPath != upload.RequestedPath {
-			body = "Renamed from " + upload.RequestedPath + ": the name was taken."
-		}
-		rs.commitTreeWithBody(user, "Upload %s", body, upload.Resource.Path)
+	if upload.Completed && upload.Resource != nil {
+		// also when the file was there already: after a crash or a failed commit, the retry
+		// finds it with the same sha256 and commits it now (a commit without changes is none)
+		rs.commitTreeWithBody(user, "Upload %s", uploadCommitBody(upload.RequestedPath, upload.Resource.RelPath), upload.Resource.Path)
 	}
 	if upload.Resource == nil {
 		return c.JSONPretty(status, upload.Result, jsonIndent)
 	}
 	return c.JSONPretty(status, upload.Resource, jsonIndent)
+}
+
+// uploadCommitBody says why a file is not at the path its uploader asked for
+func uploadCommitBody(requested string, final string) string {
+	if requested == final {
+		return ""
+	}
+	movedFolder := path.Dir(requested) != path.Dir(final)
+	renamed := path.Base(requested) != path.Base(final)
+	switch {
+	case movedFolder && renamed:
+		return "Requested as " + requested + ": its folder was moved and the name was taken."
+	case movedFolder:
+		return "Requested as " + requested + ": its folder was moved."
+	}
+	return "Renamed from " + requested + ": the name was taken."
 }
 
 // commitTreeWithBody is commitTreeAs with a message body

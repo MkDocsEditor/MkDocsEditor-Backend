@@ -94,6 +94,14 @@ func (e *syncEnv) putContent(user string, id string, contentRange string, data [
 	return r, resp.Header.Get(headerReservationReceived)
 }
 
+// upload sends the whole file of a reservation; it must complete
+func (e *syncEnv) upload(user string, id string, data []byte) {
+	e.t.Helper()
+	if rec, _ := e.putContent(user, id, "", data); rec.Code != http.StatusCreated {
+		e.t.Fatalf("upload: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
 // listReservations returns GET /reservations/
 func (e *syncEnv) listReservations(user string) []*ReservationEntry {
 	e.t.Helper()
@@ -252,10 +260,13 @@ func TestReservationChunkedUpload(t *testing.T) {
 	if rec, _ = e.putContent("bob", id, fmt.Sprintf("bytes 5000-%d/%d", len(data)-1, len(data)), data[5000:]); rec.Code != http.StatusOK {
 		t.Errorf("PUT after done: %d %s", rec.Code, rec.Body.String())
 	}
-	// other bytes for a done reservation are a conflict
+	// other bytes for a done reservation reject the item; the reservation stays done
 	other := fileItem(id, "garten/bilder/beet-3fa2.png", []byte("other"))
-	if rec := e.registerRaw("bob", reservations.RegisterRequest{Items: []reservations.Item{other}}); rec.Code != http.StatusConflict {
-		t.Errorf("changed bytes after done: %d", rec.Code)
+	if res := e.register("bob", other)[0]; res.State != reservations.StateRejected || res.Reason != reservations.ReasonChanged {
+		t.Errorf("changed bytes after done: %+v", res)
+	}
+	if r := e.reservation("bob", id); r == nil || r.State != reservations.StateDone {
+		t.Errorf("after the changed registration: %+v", r)
 	}
 }
 
@@ -372,12 +383,23 @@ func TestReservationRejections(t *testing.T) {
 	if rec := e.registerRaw("alice", reservations.RegisterRequest{Items: []reservations.Item{pageItem}}); rec.Code != http.StatusBadRequest {
 		t.Errorf("page: %d", rec.Code)
 	}
-	// another account's reservation id
+	// sizes that no file has
+	for _, size := range []int64{0, -1, reservations.MaxDeclaredSize + 1} {
+		it := fileItem(newReservationID(t), "z.png", small)
+		it.Size = size
+		if rec := e.registerRaw("bob", reservations.RegisterRequest{Items: []reservations.Item{it}}); rec.Code != http.StatusBadRequest {
+			t.Errorf("size %d: %d", size, rec.Code)
+		}
+	}
+	// another account's reservation id: rejected for this item only, alice keeps it
 	id := newReservationID(t)
 	e.register("alice", fileItem(id, "mine.png", small))
-	if rec := e.registerRaw("bob", reservations.RegisterRequest{Items: []reservations.Item{fileItem(id, "mine.png", small)}}); rec.Code != http.StatusConflict ||
-		errorReason(t, rec) != reservations.ConflictForeignReservation {
-		t.Errorf("another account's reservation id: %d %s", rec.Code, rec.Body.String())
+	res := e.register("bob", fileItem(id, "mine.png", small), fileItem(newReservationID(t), "other.png", small))
+	if res[0].State != reservations.StateRejected || res[0].Reason != reservations.ReasonForeignReservation || res[1].State != reservations.StateRegistered {
+		t.Errorf("another account's reservation id: %+v %+v", res[0], res[1])
+	}
+	if r := e.reservation("alice", id); r == nil || r.Uploader.DisplayName != "alice" || r.State != reservations.StateRegistered {
+		t.Errorf("alice's reservation: %+v", r)
 	}
 	cancel := e.doBody(http.MethodDelete, "/reservations/"+id+"/", "bob", "")
 	if cancel.Code != http.StatusForbidden {
@@ -385,7 +407,8 @@ func TestReservationRejections(t *testing.T) {
 	}
 }
 
-// The limits of an account count pending and rejected registrations, by number and by bytes
+// The limits of an account count pending registrations by number and bytes, rejected ones by
+// number only
 func TestReservationQuota(t *testing.T) {
 	e := newSyncEnv(t, func(c *configuration.Configuration) {
 		c.Server.MaxUploadBytes = 1000
@@ -412,11 +435,29 @@ func TestReservationQuota(t *testing.T) {
 		t.Errorf("after a cancel: %+v", res)
 	}
 
-	if res := e.register("alice", fileItem(newReservationID(t), "a1.bin", bytes.Repeat([]byte("a"), 900)))[0]; res.State != reservations.StateRegistered {
+	a1 := newReservationID(t)
+	if res := e.register("alice", fileItem(a1, "a1.bin", bytes.Repeat([]byte("a"), 900)))[0]; res.State != reservations.StateRegistered {
 		t.Errorf("alice: %+v", res)
 	}
 	if res := e.register("alice", fileItem(newReservationID(t), "a2.bin", bytes.Repeat([]byte("b"), 900)))[0]; res.Reason != reservations.ReasonQuota {
 		t.Errorf("over the bytes: %+v", res)
+	}
+
+	// a file that is too large does not lock alice's account out of uploads: rejected
+	// registrations hold no bytes, and huge declared sizes cannot add up
+	if rec := e.doBody(http.MethodDelete, "/reservations/"+a1+"/", "alice", ""); rec.Code != http.StatusNoContent {
+		t.Fatalf("cancel: %d", rec.Code)
+	}
+	huge := fileItem(newReservationID(t), "video.mp4", small)
+	huge.Size = reservations.MaxDeclaredSize
+	for range 2 {
+		huge.ReservationID = newReservationID(t)
+		if res := e.register("alice", huge)[0]; res.Reason != reservations.ReasonTooLarge {
+			t.Errorf("huge: %+v", res)
+		}
+	}
+	if res := e.register("alice", fileItem(newReservationID(t), "tiny.png", small))[0]; res.State != reservations.StateRegistered {
+		t.Errorf("after too-large rejections: %+v", res)
 	}
 }
 
@@ -467,6 +508,16 @@ func TestReservationBlocksCreation(t *testing.T) {
 	}
 	if rec = e.doBody(http.MethodDelete, "/reservations/"+id+"/", "bob", ""); rec.Code != http.StatusNoContent {
 		t.Errorf("second cancel: %d", rec.Code)
+	}
+
+	// the folder a pending file needs may be created again after someone deleted it
+	e.register("bob", fileItem(newReservationID(t), "guide/needed/x.png", []byte("bytes")))
+	if err := os.Remove(filepath.Join(e.project, "docs", "guide", "needed")); err != nil {
+		t.Fatal(err)
+	}
+	e.tm.CreateItemTree()
+	if rec = e.doBody(http.MethodPost, "/section/", "alice", `{"parent":"`+guide+`","name":"needed"}`); rec.Code != http.StatusOK {
+		t.Errorf("POST /section/ of a needed folder = %d %s", rec.Code, rec.Body.String())
 	}
 }
 
@@ -652,5 +703,78 @@ func TestReservationSurvivesRestart(t *testing.T) {
 	}
 	if rec, _ := e.putContent("bob", id, "bytes 1000-2999/3000", data[1000:]); rec.Code != http.StatusCreated {
 		t.Errorf("last chunk: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+// Moves rewrite links to files that are still on their way like links to files that are there:
+// a page moved alone keeps pointing at the pending file, and so do links into a moved folder
+func TestMoveRewritesLinksToPendingFiles(t *testing.T) {
+	e := newSyncEnv(t)
+	e.writeFile("guide/beete.md", "# Beete\n\n![Beet](bilder/x.png)\n")
+	e.writeFile("index.md", "# Home\n\n![Beet](guide/bilder/x.png)\n")
+	e.tm.CreateItemTree()
+	id := newReservationID(t)
+	data := []byte("pending picture")
+	e.register("bob", fileItem(id, "guide/bilder/x.png", data))
+
+	// the page alone into another folder
+	if err := os.MkdirAll(filepath.Join(e.project, "docs", "haus"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e.tm.CreateItemTree()
+	e.postMove("alice", collab.MoveRequest{Type: wiki.TypeDocument, ID: e.docID("guide/beete.md"), Parent: e.docID("haus")})
+	if got, want := e.serverText("haus/beete.md"), "# Beete\n\n![Beet](../guide/bilder/x.png)\n"; got != want {
+		t.Errorf("moved page = %q, want %q", got, want)
+	}
+	if e.exists("haus/bilder") {
+		t.Error("a stray folder was created")
+	}
+
+	// the folder of the pending file
+	e.postMove("alice", collab.MoveRequest{Type: wiki.TypeSection, ID: e.docID("guide"), Parent: wiki.RootSectionID, Name: "Handbuch"})
+	if got, want := e.serverText("index.md"), "# Home\n\n![Beet](Handbuch/bilder/x.png)\n"; got != want {
+		t.Errorf("link into the moved folder = %q, want %q", got, want)
+	}
+	if got, want := e.serverText("haus/beete.md"), "# Beete\n\n![Beet](../Handbuch/bilder/x.png)\n"; got != want {
+		t.Errorf("link of the moved page = %q, want %q", got, want)
+	}
+	e.upload("bob", id, data)
+	if e.readFile("Handbuch/bilder/x.png") != string(data) {
+		t.Error("the file is not where the links point")
+	}
+}
+
+// At completion a taken registered name counts on (beet-2.png becomes beet-3.png); a file that
+// is already there with the same bytes (a crash after writing) is committed then
+func TestReservationCompletionNamesAndCommits(t *testing.T) {
+	e := newGitEnv(t, gitstore.CommitterOptions{})
+	e.writeFile("guide/beet.png", "someone else's")
+	e.tm.CreateItemTree()
+	data := []byte("mine")
+	id := newReservationID(t)
+	if res := e.register("bob", fileItem(id, "guide/beet.png", data))[0]; res.Path != "guide/beet-2.png" {
+		t.Fatalf("registration = %+v", res)
+	}
+	e.writeFile("guide/beet-2.png", "from git pull")
+	e.upload("bob", id, data)
+	if r := e.reservation("bob", id); r == nil || r.Path != "guide/beet-3.png" {
+		t.Errorf("reservation = %+v", r)
+	}
+
+	id = newReservationID(t)
+	e.register("bob", fileItem(id, "guide/crash.png", data))
+	e.writeFile("guide/crash.png", string(data))
+	e.upload("bob", id, data)
+	if subject := strings.TrimSpace(e.git0("log", "-1", "--format=%s", "--", "docs/guide/crash.png")); subject != "Upload guide/crash.png" {
+		t.Errorf("commit of a file that was there = %q", subject)
+	}
+
+	// the folder was moved: the commit says so, not that the name was taken
+	e.postMove("alice", collab.MoveRequest{Type: wiki.TypeSection, ID: e.docID("guide"), Parent: wiki.RootSectionID, Name: "Handbuch"})
+	id = newReservationID(t)
+	e.register("bob", fileItem(id, "guide/moved.png", data))
+	e.upload("bob", id, data)
+	if body := e.git0("log", "-1", "--format=%B"); !strings.Contains(body, "Requested as guide/moved.png: its folder was moved.") {
+		t.Errorf("commit message %q", body)
 	}
 }

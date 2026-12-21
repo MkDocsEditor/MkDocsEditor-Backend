@@ -3,6 +3,7 @@ package reservations
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -22,6 +23,8 @@ type fakeCollab struct {
 	mu      sync.Mutex
 	actors  map[string]string
 	changed int
+	// pages maps state uuids to paths
+	pages map[string]string
 }
 
 func (f *fakeCollab) BindActor(actorID string, accountID string) error {
@@ -40,7 +43,13 @@ func (f *fakeCollab) ActorOwner(actorID string) string {
 	return f.actors[actorID]
 }
 
-func (f *fakeCollab) DocumentPathByUUID(string) (string, bool)       { return "", false }
+func (f *fakeCollab) DocumentPathByUUID(uuid string) (string, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	p, ok := f.pages[uuid]
+	return p, ok
+}
+
 func (f *fakeCollab) DocumentPathByID(string, string) (string, bool) { return "", false }
 func (f *fakeCollab) ResolveRedirect(string, string) (*references.ItemRef, collab.RedirectEntry, bool) {
 	return nil, collab.RedirectEntry{}, false
@@ -106,6 +115,7 @@ const (
 	id1 = "0b6e0000-0000-4000-8000-000000000001"
 	id2 = "0b6e0000-0000-4000-8000-000000000002"
 	id3 = "0b6e0000-0000-4000-8000-000000000003"
+	id4 = "0b6e0000-0000-4000-8000-000000000004"
 )
 
 func TestParseContentRange(t *testing.T) {
@@ -278,13 +288,31 @@ func TestRepeatedRegistrationAndActors(t *testing.T) {
 	if _, err := e.m.Receive("bob", id1, &Range{First: 0, Last: 2, Total: 7}, strings.NewReader("sma")); err != nil {
 		t.Fatal(err)
 	}
-	_, err := e.m.Register("bob", &RegisterRequest{Items: []Item{{ReservationID: id1, Type: wiki.TypeResource, Path: "a.png", SHA256: hashOf([]byte("x")), Size: 1}}})
-	if re, ok := err.(*Error); !ok || re.Kind != KindConflict || re.Reason != ConflictChanged || re.Received != 3 {
-		t.Errorf("changed after bytes: %v", err)
+	// another file after bytes: rejected for this item only, the reservation keeps its bytes
+	res, err := e.m.Register("bob", &RegisterRequest{Items: []Item{
+		{ReservationID: id1, Type: wiki.TypeResource, Path: "a.png", SHA256: hashOf([]byte("x")), Size: 1},
+		{ReservationID: id4, Type: wiki.TypeResource, Path: "d.png", SHA256: hashOf([]byte("d")), Size: 1},
+	}})
+	if err != nil || res[0].State != StateRejected || res[0].Reason != ReasonChanged || res[0].Received == nil || *res[0].Received != 3 {
+		t.Errorf("changed after bytes: %+v %v", res, err)
+	}
+	if err == nil && res[1].State != StateRegistered {
+		t.Errorf("the other item: %+v", res[1])
+	}
+	if r := e.m.get(id1); r.State != StateReceiving || r.Received != 3 || r.Size != 7 {
+		t.Errorf("the reservation changed: %+v", r)
+	}
+	// another account's reservation id: rejected, the reservation stays bob's
+	res, err = e.m.Register("alice", &RegisterRequest{Items: []Item{{ReservationID: id1, Type: wiki.TypeResource, Path: "a.png", SHA256: hashOf([]byte("x")), Size: 1}}})
+	if err != nil || res[0].Reason != ReasonForeignReservation {
+		t.Errorf("foreign reservation: %+v %v", res, err)
+	}
+	if r := e.m.get(id1); r.AccountID != "bob" || r.State != StateReceiving {
+		t.Errorf("the reservation changed: %+v", r)
 	}
 
 	e.sync.actors["aa11"] = "alice"
-	res, err := e.m.Register("bob", &RegisterRequest{Items: []Item{{ReservationID: id2, Type: wiki.TypeResource, Path: "b.png", SHA256: hashOf([]byte("b")), Size: 1,
+	res, err = e.m.Register("bob", &RegisterRequest{Items: []Item{{ReservationID: id2, Type: wiki.TypeResource, Path: "b.png", SHA256: hashOf([]byte("b")), Size: 1,
 		Documents: []DocumentLink{{UUID: "0123456789abcdef0123456789abcdef", ActorID: "aa11"}}}}})
 	if err != nil || res[0].Reason != ReasonForeignActor {
 		t.Errorf("foreign actor: %+v %v", res, err)
@@ -317,5 +345,46 @@ func TestMove(t *testing.T) {
 	e.reopen()
 	if !e.m.IsReserved("Garten/bilder/a.png") {
 		t.Error("the move is not stored")
+	}
+}
+
+// A page deleted between finding it and placing the item does not count: the item is rejected
+// page-deleted and no folder is created
+func TestRegistrationChecksPagesUnderTheTreeLock(t *testing.T) {
+	e := newTestEnv(t)
+	e.sync.pages = map[string]string{"0123456789abcdef0123456789abcdef": "gone.md", "fedcba9876543210fedcba9876543210": "index.md"}
+	gone := DocumentLink{UUID: "0123456789abcdef0123456789abcdef", ActorID: "bb22"}
+	res, err := e.m.Register("bob", &RegisterRequest{Items: []Item{{ReservationID: id1, Type: wiki.TypeResource, Path: "neu/a.png",
+		SHA256: hashOf([]byte("a")), Size: 1, Documents: []DocumentLink{gone}}}})
+	if err != nil || res[0].Reason != ReasonPageDeleted {
+		t.Errorf("deleted page: %+v %v", res, err)
+	}
+	if _, err := os.Stat(filepath.Join(e.project, "docs", "neu")); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("the folder was created: %v", err)
+	}
+	there := DocumentLink{UUID: "fedcba9876543210fedcba9876543210", ActorID: "bb22"}
+	res, err = e.m.Register("bob", &RegisterRequest{Items: []Item{{ReservationID: id2, Type: wiki.TypeResource, Path: "neu/a.png",
+		SHA256: hashOf([]byte("a")), Size: 1, Documents: []DocumentLink{gone, there}}}})
+	if err != nil || res[0].State != StateRegistered {
+		t.Errorf("one page is there: %+v %v", res, err)
+	}
+}
+
+func TestNextNameOf(t *testing.T) {
+	for _, c := range []struct {
+		requested, registered, name string
+		first                       int
+	}{
+		{"beet.png", "beet.png", "beet.png", 2},
+		{"beet.png", "beet-2.png", "beet.png", 3},
+		{"beet.png", "beet-17.png", "beet.png", 18},
+		{"beet.png", "beet-02.png", "beet-02.png", 2},
+		{"beet", "beet-3", "beet", 4},
+		{"beet-2.png", "beet-2.png", "beet-2.png", 2},
+	} {
+		name, first := nextNameOf(c.requested, c.registered)
+		if name != c.name || first != c.first {
+			t.Errorf("nextNameOf(%q, %q) = %q, %d; want %q, %d", c.requested, c.registered, name, first, c.name, c.first)
+		}
 	}
 }

@@ -86,13 +86,13 @@ func reject(reason string, format string, args ...any) *rejection {
 }
 
 // Register registers the items of an account, see docs/offline-resources.md section 5. The
-// results are in the order of the items. A malformed request (KindInvalid) or one that does not
-// fit existing reservations (KindConflict) changes nothing.
+// results are in the order of the items. A malformed request (KindInvalid) changes nothing;
+// everything else is answered per item.
 func (m *Manager) Register(accountID string, req *RegisterRequest) ([]*Result, error) {
 	if len(req.Items) > MaxItems {
 		return nil, invalid("at most %d items per registration", MaxItems)
 	}
-	if err := m.validate(accountID, req.Items); err != nil {
+	if err := m.validate(req.Items); err != nil {
 		return nil, err
 	}
 	device := cleanDevice(req.Device)
@@ -136,7 +136,7 @@ func (m *Manager) Register(accountID string, req *RegisterRequest) ([]*Result, e
 }
 
 // validate checks the form of the items and that they fit the reservations the table has
-func (m *Manager) validate(accountID string, items []Item) error {
+func (m *Manager) validate(items []Item) error {
 	seen := map[string]bool{}
 	for i := range items {
 		it := &items[i]
@@ -167,8 +167,8 @@ func (m *Manager) validate(accountID string, items []Item) error {
 		if !sha256Pattern.MatchString(it.SHA256) {
 			return invalid("item %d: sha256 must be 64 lowercase hex digits", i)
 		}
-		if it.Size <= 0 {
-			return invalid("item %d: size must be positive", i)
+		if it.Size <= 0 || it.Size > MaxDeclaredSize {
+			return invalid("item %d: size must be positive and at most %d", i, int64(MaxDeclaredSize))
 		}
 		if len(it.MimeType) > maxMimeTypeLength || strings.ContainsFunc(it.MimeType, unicode.IsControl) {
 			return invalid("item %d: invalid mimeType", i)
@@ -185,17 +185,6 @@ func (m *Manager) validate(accountID string, items []Item) error {
 			}
 			if len(d.UUID)+len(d.ID)+len(d.Epoch)+len(d.Path)+len(d.Destination) > 8192 {
 				return invalid("item %d, document %d: too long", i, j)
-			}
-		}
-		if existing := m.get(it.ReservationID); existing != nil {
-			if existing.AccountID != accountID {
-				return &Error{Kind: KindConflict, Reason: ConflictForeignReservation,
-					Message: "reservation " + it.ReservationID + " belongs to another account"}
-			}
-			changed := existing.SHA256 != it.SHA256 || existing.Size != it.Size
-			if changed && (existing.State == StateDone || existing.pending() && existing.Received > 0) {
-				return &Error{Kind: KindConflict, Reason: ConflictChanged, Received: existing.Received,
-					Message: "reservation " + it.ReservationID + " already has bytes of another file: cancel it first"}
 			}
 		}
 	}
@@ -249,6 +238,29 @@ func (m *Manager) prepare(accountID string, it *Item) *prepared {
 	return p
 }
 
+// recheckDocuments checks again, under fsLock, that the pages the item names are still there: one
+// deleted since prepare no longer counts. It returns page-deleted when none is left. Caller holds
+// fsLock.
+func (m *Manager) recheckDocuments(p *prepared) *rejection {
+	if len(p.documents) == 0 {
+		return nil
+	}
+	found := 0
+	for i := range p.documents {
+		d := &p.documents[i]
+		if d.CurrentPath != "" && m.tm.GetDocument(m.tm.IDOfRelPath(d.CurrentPath)) == nil {
+			d.CurrentPath = ""
+		}
+		if d.CurrentPath != "" {
+			found++
+		}
+	}
+	if found == 0 {
+		return reject(ReasonPageDeleted, "every page that links to the file was deleted")
+	}
+	return nil
+}
+
 // place decides the state of an item: the current state of a repeated registration, or a new
 // reservation. created is true when it created folders. Caller holds fsLock: every change that
 // takes a path holds it, so a path that is free here stays free until the item is saved. mu is
@@ -263,8 +275,23 @@ func (m *Manager) place(accountID string, device string, it *Item, p *prepared) 
 	if current != nil {
 		existing = current.clone()
 	}
+	// checked here, under fsLock, so a registration of the same id at the same time cannot slip
+	// in between; neither answer changes the stored reservation
+	if existing != nil && existing.AccountID != accountID {
+		return &Result{ReservationID: it.ReservationID, State: StateRejected, Reason: ReasonForeignReservation,
+			Message: "the reservation id belongs to another account"}, false
+	}
+	changed := existing != nil && (existing.SHA256 != it.SHA256 || existing.Size != it.Size)
+	if changed && (existing.State == StateDone || existing.pending() && existing.Received > 0) {
+		received := existing.Received
+		return &Result{ReservationID: it.ReservationID, State: StateRejected, Reason: ReasonChanged, Received: &received,
+			Message: "the reservation already has bytes of another file: cancel it first, or register with a new reservationId"}, false
+	}
 	if existing != nil && existing.State == StateDone {
 		return m.lockedResult(existing), false
+	}
+	if p.rejected == nil {
+		p.rejected = m.recheckDocuments(p)
 	}
 	r := &Reservation{
 		ReservationID: it.ReservationID,
@@ -301,7 +328,7 @@ func (m *Manager) place(accountID string, device string, it *Item, p *prepared) 
 	}
 
 	// a new reservation, or a new try of a rejected, expired or cancelled one
-	decision, rej := m.decidePath(it.Path, it.SHA256, r.ReservationID)
+	decision, rej := m.decidePath(it.Path, it.SHA256, it.Size, r.ReservationID, 1)
 	if rej != nil {
 		return m.storeRejection(r, current, rej), decision.created
 	}
@@ -371,11 +398,15 @@ func (m *Manager) result(r *Reservation) *Result {
 
 // checkQuotaLocked checks the limits of the account with the new registration. Caller holds mu.
 func (m *Manager) checkQuotaLocked(r *Reservation) *rejection {
-	count, bytes := 1, r.Size
+	count, bytes := 1, min(r.Size, m.cfg.MaxUploadBytes)
 	for _, other := range m.items {
-		if other.AccountID == r.AccountID && other.ReservationID != r.ReservationID && other.counts() {
-			count++
-			bytes += other.Size
+		if other.AccountID != r.AccountID || other.ReservationID == r.ReservationID || !other.counts() {
+			continue
+		}
+		count++
+		if other.pending() {
+			// rejected registrations hold no path and no bytes: they count only by number
+			bytes += min(other.Size, m.cfg.MaxUploadBytes)
 		}
 	}
 	if count > m.cfg.MaxPending {
@@ -414,8 +445,9 @@ type pathDecision struct {
 // decidePathLocked decides the final path of a file, see docs/offline-resources.md section 6:
 // the requested folder mapped through the redirect table, missing folders created, a taken name
 // replaced by the next free one. The same file at the requested path is no conflict: the item is
-// done. except is the reservation itself. Caller holds fsLock, not mu.
-func (m *Manager) decidePath(requested string, sha string, except string) (pathDecision, *rejection) {
+// done. except is the reservation itself; first is the first number to try (1 is the name
+// itself, 2 is name-2). Caller holds fsLock, not mu.
+func (m *Manager) decidePath(requested string, sha string, size int64, except string, first int) (pathDecision, *rejection) {
 	if _, rej := validatePath(requested); rej != nil {
 		return pathDecision{}, rej
 	}
@@ -432,7 +464,7 @@ func (m *Manager) decidePath(requested string, sha string, except string) (pathD
 	}
 	var decision pathDecision
 	stem, ext := splitName(name)
-	for i := 1; ; i++ {
+	for i := max(first, 1); ; i++ {
 		if i > maxFreeNameAttempts {
 			return pathDecision{}, reject(ReasonInvalidName, "no free name for %s", rel)
 		}
@@ -447,7 +479,8 @@ func (m *Manager) decidePath(requested string, sha string, except string) (pathD
 		if !missing {
 			info, err := os.Lstat(m.abs(p))
 			if err == nil {
-				if i == 1 && info.Mode().IsRegular() && sha != "" && fileHash(m.abs(p)) == sha {
+				// only a file of the same size is hashed: this runs under fsLock
+				if i == 1 && info.Mode().IsRegular() && sha != "" && info.Size() == size && fileHash(m.abs(p)) == sha {
 					return pathDecision{path: p, done: true}, nil
 				}
 				continue

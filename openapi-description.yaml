@@ -3515,6 +3515,11 @@ paths:
         never reserves a second path; `sha256` and `size` may change while nothing was received.
         Only files (`type: resource`, `mode: create`) can be registered yet; pages, folders and
         replacing a file answer `400`. Needs the role editor or admin (app tokens: `write`).
+
+        Every item is answered on its own: an item that cannot be registered is a `rejected`
+        result with its `reason`, the other items of the call are registered. `400` is only for
+        a malformed request (no item is registered then), `403` only for the account (its role
+        or the token's scope), never for a single item.
       operationId: postReservations
       tags: [ Reservations ]
       requestBody:
@@ -3535,12 +3540,7 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
         "403":
-          $ref: "#/components/responses/Forbidden"
-        "409":
-          description: |
-            An item does not fit its existing registration, nothing was changed: `details.reason`
-            is `foreign-reservation` (the reservationId belongs to another account) or `changed`
-            (other bytes after the server received some, `details.received`)
+          description: "The account is a reader, or the app token has the scope `read`"
           content:
             application/json:
               schema:
@@ -3596,8 +3596,13 @@ paths:
         must start where the server is (`Reservation-Received`, also from
         `HEAD /reservations/{reservationId}/`); a request without `Content-Range` starts the
         file again from the first byte. The bytes of a request that breaks off are kept. Every
-        answer has the header `Reservation-Received`. Only the account that registered the file
-        may send it.
+        answer for a known reservation has the header `Reservation-Received` (always on `204`).
+        Only the account that registered the file may send it.
+
+        A reservation that expired, was cancelled or was rejected answers `409` with reason
+        `state`; `404` means the server does not know the reservation (never registered, or
+        removed 90 days after it ended). In both cases the client registers again with the same
+        `reservationId`; the server decides the path anew.
       operationId: putReservationContent
       tags: [ Reservations ]
       parameters:
@@ -3616,13 +3621,20 @@ paths:
               format: binary
       responses:
         "200":
-          description: "The file was done before"
+          description: |
+            The file was done before: the resource, or the reservation's result (state `done`,
+            its `path` and `id`) when the file is no longer in the tree (deleted or moved since)
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Resource"
+                oneOf:
+                  - $ref: "#/components/schemas/Resource"
+                  - $ref: "#/components/schemas/ReservationResult"
         "201":
-          description: "The last chunk: the file was checked, written, committed and is in the tree"
+          description: |
+            The last chunk: the file was checked, written, committed and is in the tree. The
+            resource, or the reservation's result in the rare case that the file left the tree
+            right away
           headers:
             Reservation-Received:
               schema:
@@ -3630,7 +3642,9 @@ paths:
           content:
             application/json:
               schema:
-                $ref: "#/components/schemas/Resource"
+                oneOf:
+                  - $ref: "#/components/schemas/Resource"
+                  - $ref: "#/components/schemas/ReservationResult"
         "204":
           description: "The chunk was stored"
           headers:
@@ -3647,10 +3661,18 @@ paths:
           $ref: "#/components/responses/NotFound"
         "409":
           description: |
-            `details.reason`: `offset` (the chunk does not start at `details.received`), `size`
-            (another total in `Content-Range`), `state` (the registration was rejected, expired or
-            cancelled: register again), `changed` (the registration changed meanwhile),
-            `parent-is-file` (a folder of the path became a file: the registration is rejected)
+            Always with `details.reason` and `details.received`. Register again with the same
+            `reservationId` after `state`, `size` and `changed`; resume at `details.received`
+            after `offset`. The others are final: the registration is rejected with that reason,
+            and only the user can act (another name or folder, then register again).
+
+            - `offset`: the chunk does not start at `details.received`
+            - `size`: another total in `Content-Range`, or more bytes than registered
+            - `state`: the registration was rejected, expired or cancelled
+            - `changed`: the registration changed during the upload (another sha256 or size)
+            - `parent-is-file`: at completion, a folder of the path became a file
+            - `blocked`: at completion, a folder of the path became a symbolic link
+            - `invalid-name`: at completion, no free name or the folder cannot be read or made
           content:
             application/json:
               schema:
@@ -4737,6 +4759,8 @@ components:
           type: integer
           format: int64
           minimum: 1
+          maximum: 1099511627776
+          description: "Above `server.maxUploadBytes` the item is rejected `too-large`; above 1 TiB the request is malformed (`400`)"
         mimeType:
           type: string
         mode:
@@ -4782,13 +4806,18 @@ components:
         received:
           type: integer
           format: int64
-          description: "Only for `registered`: the bytes the server has, to resume"
+          description: "For `registered`: the bytes the server has, to resume. For `rejected` with `changed`: the bytes of the other file"
         resource:
           $ref: "#/components/schemas/Resource"
         reason:
           type: string
-          enum: [ too-large, quota, invalid-name, blocked, page-deleted, parent-is-file, foreign-actor ]
-          description: "Only for `rejected`"
+          enum: [ too-large, quota, invalid-name, blocked, page-deleted, parent-is-file, foreign-actor, foreign-reservation, changed ]
+          description: |
+            Only for `rejected`. `foreign-reservation` (the reservationId belongs to another
+            account) and `changed` (the reservation has bytes of another file, or is done with
+            another file) leave the stored reservation as it was: they are not listed and do not
+            count towards the limits; the client cancels the old reservation or uses a new
+            reservationId. All other rejections are stored and listed until they expire.
         message:
           type: string
     ReservationResults:

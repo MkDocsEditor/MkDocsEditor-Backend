@@ -59,20 +59,27 @@ const (
 	ReasonParentIsFile = "parent-is-file"
 	ReasonForeignActor = "foreign-actor"
 	ReasonHashMismatch = "hash-mismatch"
+	// ReasonForeignReservation and ReasonChanged reject an item without changing the stored
+	// reservation: its id belongs to another account, or it has bytes of another file
+	ReasonForeignReservation = "foreign-reservation"
+	ReasonChanged            = "changed"
 )
 
-// Reasons of conflicts (409) of whole requests
+// Reasons of conflicts (409) of PUT .../content/; rejections at completion use the reasons of
+// rejections (parent-is-file, blocked, invalid-name)
 const (
-	ConflictForeignReservation = "foreign-reservation"
-	ConflictChanged            = "changed"
-	ConflictOffset             = "offset"
-	ConflictSize               = "size"
-	ConflictState              = "state"
+	ConflictChanged = "changed"
+	ConflictOffset  = "offset"
+	ConflictSize    = "size"
+	ConflictState   = "state"
 )
 
 const (
 	// MaxItems is the largest number of items of one registration
 	MaxItems = 100
+	// MaxDeclaredSize is the largest size a registration may declare at all (1 TiB); above
+	// maxUploadBytes it is rejected too-large, above this the request is malformed
+	MaxDeclaredSize = 1 << 40
 	// MaxDocuments is the largest number of pages one item may name
 	MaxDocuments = 100
 	// MaxChunkBytes is the largest body of one PUT of file bytes
@@ -193,7 +200,8 @@ func (r *Reservation) pending() bool {
 	return r.State == StateRegistered || r.State == StateReceiving
 }
 
-// counts reports whether the reservation counts towards the limits of its account
+// counts reports whether the reservation counts towards the limits of its account: pending ones
+// by number and size, rejected ones only by number
 func (r *Reservation) counts() bool {
 	return r.pending() || r.State == StateRejected && r.Reason != ReasonQuota
 }
@@ -485,8 +493,18 @@ func (m *Manager) IsReserved(relPath string) bool {
 	return ok
 }
 
+// ReservedFor reports whether something new may not be created at the path: nothing at a
+// reserved path, and no file or page where a reserved file needs its folder. A folder there is
+// fine. It is the ReservedPaths hook of the tree manager.
+func (m *Manager) ReservedFor(relPath string, folder bool) bool {
+	if folder {
+		return m.IsReserved(relPath)
+	}
+	return m.Blocks(relPath)
+}
+
 // Blocks reports whether the path is reserved or a reservation lies below it: nothing else may
-// be created there
+// be created or moved there
 func (m *Manager) Blocks(relPath string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()

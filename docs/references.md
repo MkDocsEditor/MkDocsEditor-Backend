@@ -385,7 +385,9 @@ path of `D`) and the target path `T` (the path as resolved in step 3 of
 This covers references to the moved item from everywhere, references inside the moved
 item to the outside (relative paths change when the source moves), and references
 between items that move together (they stay as they are). Broken references are left
-alone, except for the [late fixes](#late-fixes).
+alone, except for the [late fixes](#late-fixes). A link to a file that a client registered
+and is still sending is no broken reference here: it moves like a link to a file that is
+there ([offline-resources.md](offline-resources.md) section 9).
 
 A folder link (`folder/`) follows the folder: if only `folder/index.md` moves, the folder
 link stays and now points to the folder without its index document.

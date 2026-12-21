@@ -38,13 +38,14 @@ type ConfigEdit struct {
 
 // ReferenceEdits computes the edits of the references of a document text for a move, see
 // docs/references.md section 6. oldSource and newSource are the document's paths before and
-// after the move, lookup is the tree before the move, mapPath maps a path through the move.
+// after the move, lookup is the tree before the move (with the pending files, if it knows them),
+// mapPath maps a path through the move.
 func ReferenceEdits(text string, oldSource string, newSource string, lookup *TreeLookup, mapPath func(string) string) []TextEdit {
 	var edits []TextEdit
 	for _, r := range ParseReferences(text) {
 		raw := r.DestinationText()
 		d, ok := ParseDestination(oldSource, raw)
-		if !ok || d.Outside || lookup.Resolve(d.Path) == nil {
+		if !ok || d.Outside || !lookup.exists(d.Path) {
 			// external, same-document and broken references stay as they are
 			continue
 		}

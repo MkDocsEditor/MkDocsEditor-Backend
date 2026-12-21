@@ -161,6 +161,8 @@ func (s *SyncServer) Move(req *MoveRequest, user *auth.User) (*MoveResult, *Comp
 	defer unlock()
 
 	lookup := references.NewTreeLookup(tm.Root())
+	// links to files on their way move like links to files that are there
+	lookup.Pending = s.isReserved
 	op, err := s.validateMove(lookup, req)
 	if err != nil {
 		return nil, nil, err

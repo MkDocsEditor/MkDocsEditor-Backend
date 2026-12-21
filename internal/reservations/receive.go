@@ -10,6 +10,7 @@ import (
 	"path"
 	"regexp"
 	"strconv"
+	"strings"
 
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/metrics"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
@@ -222,12 +223,14 @@ func (m *Manager) complete(r *Reservation) (*Upload, error) {
 		}
 	}
 	movedAtCompletion := target != cur.Path
+	// the file is in the tree before the path is released: a late fix in between must not take
+	// a link to the path for the item that moved away from there
+	m.tm.CreateItemTree()
 	cur.Path, cur.State, cur.Received, cur.Renamed, cur.UpdatedAt = target, StateDone, cur.Size, target != cur.RequestedPath, m.now().UTC()
 	m.mu.Lock()
 	err := m.saveLocked(cur)
 	res := m.result(cur)
 	m.mu.Unlock()
-	m.tm.CreateItemTree()
 	res.Resource = m.tm.GetResource(res.ID)
 	m.tm.UnlockFS()
 	if err != nil {
@@ -266,15 +269,36 @@ func (m *Manager) completionPath(r *Reservation) (target string, done bool, crea
 	if errors.Is(err, fs.ErrNotExist) {
 		return r.Path, false, false, nil
 	}
-	if err == nil && info.Mode().IsRegular() && fileHash(m.abs(r.Path)) == r.SHA256 {
+	// only a file of the same size is hashed: this runs under fsLock
+	if err == nil && info.Mode().IsRegular() && info.Size() == r.Size && fileHash(m.abs(r.Path)) == r.SHA256 {
 		return r.Path, true, false, nil
 	}
-	// a file appeared outside the server (an edit on disk, git pull): the next free name
-	decision, rej := m.decidePath(r.Path, "", r.ReservationID)
+	// a file appeared outside the server (an edit on disk, git pull): the next free name,
+	// counted on from the name of the registration (beet-2.png becomes beet-3.png)
+	name, first := nextNameOf(path.Base(r.RequestedPath), path.Base(r.Path))
+	decision, rej := m.decidePath(path.Join(path.Dir(r.Path), name), "", 0, r.ReservationID, first)
 	if rej != nil {
 		return "", false, false, rej
 	}
 	return decision.path, false, decision.created, nil
+}
+
+// nextNameOf returns the name to count from and the first number to try when the registered
+// name is taken at completion: the requested name and the number after the one the
+// registration got, or the registered name itself and 2 when it is no numbered requested name
+func nextNameOf(requested string, registered string) (string, int) {
+	if requested == registered {
+		return requested, 2
+	}
+	stem, ext := splitName(requested)
+	if n, ok := strings.CutPrefix(registered, stem+"-"); ok {
+		if n, ok = strings.CutSuffix(n, ext); ok {
+			if i, err := strconv.Atoi(n); err == nil && i >= 2 && strconv.Itoa(i) == n {
+				return requested, i + 1
+			}
+		}
+	}
+	return registered, 2
 }
 
 // writeFile copies the received bytes to their path in the docs folder, atomically

@@ -132,7 +132,7 @@ func NewRestService(
 		return nil, fmt.Errorf("unable to open the reservations: %w", err)
 	}
 	// creations through the tree manager and moves refuse the paths of files on their way
-	treeManager.SetReservedPaths(res.Blocks)
+	treeManager.SetReservedPaths(res.ReservedFor)
 	syncServer.SetReservations(res)
 	rs := &RestService{
 		reservations:   res,

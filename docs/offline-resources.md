@@ -224,9 +224,18 @@ as `crypto.randomUUID()` and `java.util.UUID` write it); anything else answers `
 a file name on the server (the state files of a page, section 7, and `<reservationId>.part`), so
 it is never used unchecked. Server-made uuids are 32 hex digits without dashes, so the two kinds
 cannot be equal by chance. A `reservationId` that the reservations table already has for the
-same account is a repeated registration (below). Otherwise a page whose `reservationId` exists
-as a state uuid at all, among the active **or** the deleted states, answers `409`
-(`uuid-exists`); `ByUUID` sees only active states, so the state store gets a lookup over both.
+same account is a repeated registration (below); one of another account is `rejected` with
+`foreign-reservation`, and the stored reservation stays as it is. Otherwise a page whose
+`reservationId` exists as a state uuid at all, among the active **or** the deleted states, is
+`rejected` with `uuid-exists`; `ByUUID` sees only active states, so the state store gets a
+lookup over both.
+
+**Every item is answered on its own.** Clients send all staged items on every reconnect
+(section 10), so one item must never block the others: whatever is wrong with an item is a
+`rejected` result with its `reason`, and the other items of the call are registered. `400` is
+only for a malformed request (bad JSON, a `reservationId` that is no canonical UUID, the same
+`reservationId` twice, a size of 0 or above 1 TiB, unknown `type` or `mode`), and then nothing
+is registered. `403` is only for the account (a reader, a token with `read`), never for an item.
 
 Answer `200`, one result per item in the same order:
 
@@ -251,7 +260,11 @@ Answer `200`, one result per item in the same order:
 Registering again with the same `reservationId` returns the current state and never reserves a
 second path. For a page that is the current path and id (`ByUUID(reservationId).Path`, the page
 may have moved since), the epoch, and the heads adopted at the first registration (section 7). A changed `sha256` or `size` is allowed while nothing has been received (the user
-re-shrank a photo), else `409`. A `reservationId` belongs to the account that registered it.
+re-shrank a photo); after bytes arrived, or once the file is done, the item is `rejected` with
+`changed` (with `received`), and the stored reservation keeps its bytes or its file: the client
+cancels it first or uses a new `reservationId`. `foreign-reservation` and `changed` are not
+stored, so they are not listed and do not count towards the limits. A `reservationId` belongs
+to the account that registered it.
 After an epoch rebase of a page (which gives the client a new actor id there), the client marks
 the items linked from that page `staged` again and registers them with the new `actorId`.
 A repeated registration is checked again like a new one (size limit, quota, the pages in
@@ -267,11 +280,26 @@ registered size, bytes beyond it are refused, and a chunk must start at the curr
 `409` with `details.received`. One lock per `reservationId` serialises concurrent `PUT`s.
 `HEAD /reservations/{reservationId}/` answers `Reservation-Received: <bytes>`.
 
+Every `409` of a `PUT` has `details.reason` and `details.received`:
+
+| `reason` | Meaning | Client |
+|---|---|---|
+| `offset` | the chunk does not start at `details.received` | resume there |
+| `size` | another total in `Content-Range`, or more bytes than registered | register again |
+| `state` | the registration was rejected, expired or cancelled | register again (same `reservationId`) |
+| `changed` | the registration changed during the upload | register again |
+| `parent-is-file`, `blocked`, `invalid-name` | at completion (section 6): the registration is rejected now | final, the user acts |
+
+`404` means the server does not know the reservation (never registered, or removed 90 days after
+it ended); the client registers again with the same `reservationId`, as after `state`.
+
 Each chunk is answered with `204` and `Reservation-Received`. The last chunk is answered once the
 server has checked size and sha256 and written, committed and indexed the file: `201` with the
 resource JSON. A wrong sha256 gives `422` with `reason: "hash-mismatch"` and drops the received
 bytes; clients retry from 0 at most 3 times, then mark the item rejected. A `PUT` after `done`
-answers `200` with the resource JSON.
+answers `200` with the resource JSON, or with the reservation's result (`state: done`, `path`,
+`id`) when the file has left the tree since. Every answer for a known reservation has
+`Reservation-Received`.
 
 ### List: `GET /reservations/`
 
@@ -295,9 +323,11 @@ The uploader (or an admin) gives up a file: the reservation and the received byt
 
 - `server.maxUploadBytes` (default 64 MiB) for each file: registrations above it are rejected
   `too-large`.
-- Per account: `server.reservations.maxPendingBytes` (1 GiB of declared sizes) and
-  `server.reservations.maxPending` (500 registrations). Rejected registrations count until they
-  are cancelled or expire, so names cannot be squatted with tiny or failing registrations.
+- Per account: `server.reservations.maxPendingBytes` (1 GiB of the declared sizes of pending
+  files, each counted at most as `maxUploadBytes`) and `server.reservations.maxPending` (500
+  registrations, pending and rejected). Rejected registrations count by number until they are
+  cancelled or expire, so names cannot be squatted with tiny or failing registrations, but they
+  hold no bytes: a rejected 2 GiB video does not block the account's next photo.
 - A page's `documentState` is at most 4 MiB.
 
 ### Existing routes
@@ -337,9 +367,12 @@ no REST or MCP creation can take the path between the check and the reservation:
 
 **At completion** (the last chunk of a file), the server checks again under the tree lock. A
 file that appeared meanwhile outside the server's control (an edit on disk, `git pull`) cannot be
-blocked. If the path is taken now, the upload gets the next free name, the server rewrites links
+blocked. If the path is taken now, the upload gets the next free name, counted on from the
+registered one (`beet-2.jpg` becomes `beet-3.jpg`, not `beet-2-2.jpg`); the server rewrites links
 as in section 8 and sends `reservations-changed`. If a parent has become a file, the upload is
-rejected with `parent-is-file`.
+rejected with `parent-is-file`. An existing file is only hashed when its size is the registered
+size (this runs under the tree lock). The file is in the tree before its path is released, so a
+late fix in between does not take a link to the path for an item that moved away from there.
 
 **Folders** (`type: section`) are created at registration (`done` at once). Git does not track
 empty folders, as for online folder creation today. Pages and files name their folder by path,
@@ -404,7 +437,8 @@ Creating a page goes local-first on both clients, online too ("New page…" no l
    change arrives through normal sync).
 
 A repeated registration with the same `reservationId` answers as in section 5 (current path and
-id, the heads adopted first). A uuid that exists otherwise is `409` (section 5).
+id, the heads adopted first). A uuid that exists otherwise is `rejected` with `uuid-exists`
+(section 5).
 
 **After the answer** (a rule for both clients, because a wrong epoch would make the client rebase
 the text and lose the adopted history):
@@ -507,10 +541,18 @@ without a second download and without a flicker.
 
 **Enforcement.** Reservations live in `wiki`'s path checks: `newChildPath` (used by
 `CreateResource`, `CreateSection`, `CreateDocument`) asks a `ReservedPaths` hook, so every
-creation through the tree manager refuses a reserved path with `ErrAlreadyExists`. The hook is
-called with `fsLock` held, and the reservations package answers from memory without taking
-`fsLock` (Go mutexes are not reentrant). Move validation treats reserved paths as taken
-(`MoveReasonExists`). Writes outside the server (disk, `git pull`) cannot be blocked; section 6
+creation through the tree manager refuses a reserved path with `ErrAlreadyExists`, and files and
+pages also a path above one (where a reserved file needs its folder). A folder there may be
+created: someone may have deleted the empty folder a pending file needs. The hook is called with
+`fsLock` held, and the reservations package answers from memory without taking `fsLock` (Go
+mutexes are not reentrant). Move validation treats reserved paths, and paths above them, as
+taken (`MoveReasonExists`).
+
+**Links to pending files move** like links to files that are there: the move engine's tree lookup
+(`references.TreeLookup.Pending`) treats reserved paths as existing targets. A page that moves
+alone keeps pointing at the pending file (`bilder/x.jpg` becomes `../garten/bilder/x.jpg`), and
+links into a moved folder follow it. Without that the link would point at a path that was never
+an old path, which neither the redirect table nor the late fix could repair. Writes outside the server (disk, `git pull`) cannot be blocked; section 6
 "At completion" handles them.
 
 **Moves** of a folder that holds reservations:
@@ -616,7 +658,7 @@ panel (web) until dismissed, and a badge points to them.
 
 | `reason` | When | Retry? |
 |---|---|---|
-| `forbidden` | the account is a reader now, or the token only has `read` | no |
+| `forbidden` | the account is a reader now, or the token only has `read`: the whole request answers `403`, it is no per-item result | no |
 | `too-large` | above `server.maxUploadBytes` | with a smaller file |
 | `quota` | above `maxPendingBytes` or `maxPending` | later |
 | `invalid-name`, `blocked` | section 6 step 5 | with another name |
@@ -626,6 +668,9 @@ panel (web) until dismissed, and a badge points to them.
 | `page-rejected` | every page a file names was rejected in the same call (section 5) | automatically, with the page |
 | `foreign-actor` | an actor bound to another account | no |
 | `hash-mismatch` | from `PUT` | automatically, at most 3 times |
+| `foreign-reservation` | the `reservationId` belongs to another account (not stored) | with a new `reservationId` |
+| `changed` | other bytes for a reservation that has received bytes or is done (not stored) | after cancelling it, or with a new `reservationId` |
+| `uuid-exists` | a page whose `reservationId` is the uuid of an existing or deleted state (section 5) | with a new `reservationId` |
 
 **The server never removes link text.** The uploader's client marks the item and shows the reason
 on the image and in its uploads list, with actions: **Try again**, **Use a smaller version**
@@ -695,7 +740,7 @@ them.
   released, and it shows as `expired` for 24 hours. Then its links count as broken. The
   uploader's client still has the file and registers again with the same `reservationId`.
 - `done` and `cancelled` registrations leave the list after 24 hours. `rejected` ones stay in the
-  list (and count towards the limits) until the uploader cancels or registers them again, or they
+  list (and count towards `maxPending`, not the bytes) until the uploader cancels or registers them again, or they
   expire after `pendingDays` like pending ones (sections 5 and 13). The table keeps
   `reservationId` → final path, id and sha256 for 90 days, so late retries are answered `done`.
 - On start, the server deletes partial files without a registration and resets registrations
@@ -915,9 +960,13 @@ queue has no tab-only state, so a service worker could drive it later.
   states, and every `reservationId` is checked as a canonical UUID before it is used in a path
   (section 5).
 - **Completion** of a file under the tree lock: check the reservation (section 6), write the file
-  atomically (`wiki.WriteFileFrom`), rebuild the tree, commit ("Upload garten/bilder/beet-3fa2.jpg",
-  the uploader as author, "renamed from …" in the body when renamed), `tree-changed`. No audit
-  entry, as for REST uploads today. Git LFS rules apply as for every file.
+  atomically (`wiki.WriteFileFrom`), rebuild the tree, then mark it done. After the tree lock:
+  commit ("Upload garten/bilder/beet-3fa2.jpg", the uploader as author, "Renamed from …: the name
+  was taken." or "Requested as …: its folder was moved." in the body), `tree-changed`. The commit
+  runs on every completion, also when the file was there already: after a crash between writing
+  and committing, or a failed commit, the retry finds the file with the same sha256 and commits it
+  then (a commit without changes is none). No audit entry, as for REST uploads today. Git LFS
+  rules apply as for every file.
 - **Configuration:** `server.maxUploadBytes` (exists) for all uploads;
   `server.reservations.maxPendingBytes` (1 GiB), `server.reservations.maxPending` (500),
   `server.reservations.pendingDays` (30).
