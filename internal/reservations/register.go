@@ -363,15 +363,24 @@ func (m *Manager) place(accountID string, device string, it *Item, p *prepared) 
 // same time), and returns the answer for the reservation as it is now
 func (m *Manager) store(r *Reservation, current *Reservation) *Result {
 	m.mu.Lock()
-	defer m.mu.Unlock()
 	if now := m.items[r.ReservationID]; now != current && now != nil {
+		defer m.mu.Unlock()
 		return m.result(now)
 	}
 	if err := m.saveLocked(r); err != nil {
+		m.mu.Unlock()
 		log.Printf("Unable to save reservation %s: %v", r.ReservationID, err)
 		return &Result{ReservationID: r.ReservationID, State: StateRejected, Reason: "internal", Message: "the server cannot store the registration"}
 	}
-	return m.result(r)
+	var pages []string
+	if r.Renamed && r.State != StateRejected {
+		// the client's links to the requested path get the final path, see section 8
+		pages = m.recordRenamesLocked(r, "")
+	}
+	res := m.result(r)
+	m.mu.Unlock()
+	m.schedule(pages)
+	return res
 }
 
 // storeRejection stores a rejected registration; a reservation it had is released

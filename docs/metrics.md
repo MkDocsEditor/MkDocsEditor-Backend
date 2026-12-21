@@ -77,6 +77,7 @@ are exposed too.
 | `reservation_bytes_received_total` | | Bytes of registered files received |
 | `reservation_completions_total` | | Registered files completely received and written into the wiki |
 | `reservation_renames_total` | `when` (`registration`, `completion`) | Registered items that got another path than requested |
+| `reservation_link_rewrites_total` | | Links of uploaders that the rename worker pointed to the final path of a renamed file |
 | `reservation_rejections_total` | `reason` | Rejected registrations and uploads (`too-large`, `quota`, `hash-mismatch`, ...) |
 | `http_requests_total` | `method`, `route`, `status` | Finished requests |
 | `http_request_duration_seconds` | `method`, `route` | Duration of requests, without websockets |

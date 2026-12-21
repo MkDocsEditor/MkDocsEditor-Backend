@@ -76,6 +76,10 @@ type SyncServer struct {
 	// reservations are the paths of files on their way to the server, nil without them. See
 	// SetReservations.
 	reservations Reservations
+	// renames are the pages the rename worker has to look at; renamesDone is closed when it
+	// stopped
+	renames     renameQueue
+	renamesDone chan struct{}
 
 	mu sync.Mutex
 	// loaded documents by path relative to the docs folder
@@ -167,6 +171,8 @@ func NewSyncServer(treeManager *wiki.TreeManager, authenticator *auth.Service, s
 		onlineChanges:         make(chan struct{}, 1),
 		feedChanges:           make(chan struct{}, 1),
 		reservationChanges:    make(chan struct{}, 1),
+		renames:               renameQueue{pages: map[string]struct{}{}, wake: make(chan struct{}, 1)},
+		renamesDone:           make(chan struct{}),
 		eventsDone:            make(chan struct{}),
 	}
 	treeManager.AddTreeChangeListener(func(_, _ *wiki.Section) {
@@ -183,6 +189,7 @@ func NewSyncServer(treeManager *wiki.TreeManager, authenticator *auth.Service, s
 	activityStore.OnFeedChanged(s.feedChanged)
 	go s.treeWorker()
 	go s.eventsWorker()
+	go s.renameWorker()
 	authenticator.OnRevoke(s.onRevoke)
 	authenticator.OnAccessRequestsChanged(s.accessRequestsChanged)
 	return s, nil
@@ -576,6 +583,7 @@ func (s *SyncServer) Close() {
 	s.authorshipWorkers.Wait()
 	<-s.workerDone
 	<-s.eventsDone
+	<-s.renamesDone
 	if err := s.activity.Close(); err != nil {
 		log.Printf("Unable to close the activity database: %v", err)
 	}
@@ -1223,6 +1231,7 @@ func (c *wsConn) handleSync(m SyncMessage) bool {
 	session.countChangesLocked(changes)
 	session.scheduleFlushLocked()
 	session.broadcastSyncLocked()
+	session.renameActorsChangedLocked(changes)
 	return true
 }
 

@@ -24,8 +24,18 @@ type Reservations interface {
 	Blocks(relPath string) bool
 	// ReservedBelow returns the reserved paths at or below dir
 	ReservedBelow(dir string) []string
-	// Move moves the reservations at or below oldRel to newRel. Caller holds s.mu and fsLock.
+	// Move moves the reservations at or below oldRel to newRel, and the paths of the rename
+	// records. Caller holds s.mu and fsLock.
 	Move(oldRel string, newRel string)
+	// RenameRecords returns the active rename records of a page (by the uuid of its state)
+	RenameRecords(pageUUID string) []RenameRecord
+	// StoreRename stores the heads and ranges of a run of the rename worker
+	StoreRename(r RenameRecord)
+	// RenamedFrom reports whether a path is one a client's links in the page may point to
+	// while an active rename record takes them to another path
+	RenamedFrom(pageUUID string, relPath string) bool
+	// HasRenameActor reports whether the page has an active rename record of one of the actors
+	HasRenameActor(pageUUID string, actors []string) bool
 }
 
 // SetReservations connects the reservations: moves take them along and the late fix leaves
@@ -37,6 +47,16 @@ func (s *SyncServer) SetReservations(r Reservations) {
 // isReserved reports whether a file is on its way to the path
 func (s *SyncServer) isReserved(relPath string) bool {
 	return s.reservations != nil && s.reservations.IsReserved(relPath)
+}
+
+// renamedFrom reports whether a path is one a client's links in the document at sourcePath
+// may point to while a rename record takes them elsewhere
+func (s *SyncServer) renamedFrom(sourcePath string, relPath string) bool {
+	if s.reservations == nil {
+		return false
+	}
+	meta := s.store.Meta(sourcePath)
+	return meta != nil && s.reservations.RenamedFrom(meta.UUID, relPath)
 }
 
 // ReservationsChanged schedules a reservations-changed message, at most one per second. It

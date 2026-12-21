@@ -14,7 +14,7 @@ Dependencies point one way, top to bottom:
 | `internal/api` | REST API, websocket endpoints, auth middleware, end-to-end tests |
 | `internal/collab` | Automerge sync, presence, document state, authorship, the move engine |
 | `internal/gitstore` | Git repository access, file history, the committer |
-| `internal/reservations` | Files clients register before sending them (offline uploads): the table (`reservations.db`), partial files, where an item goes, expiry |
+| `internal/reservations` | Files clients register before sending them (offline uploads): the table (`reservations.db`), partial files, where an item goes, expiry, rename records |
 | `internal/modelrender` | 3D models: OpenSCAD renders, STL thumbnails, their cache |
 | `internal/push` | Web Push: VAPID, encryption, who gets a push |
 | `internal/activity` | Pins, the change feed, push subscriptions, QR code scans and the search history (`activity.db`) |

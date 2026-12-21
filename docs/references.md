@@ -439,7 +439,10 @@ above. Such fixes are committed with the next edit commit of the document. A pat
 exists again (a new item was created there) is not broken and never rewritten. Neither is a
 path that a client registered a file for and is still sending
 ([offline-resources.md](offline-resources.md) section 9): Anna's offline link to her new
-`beet.jpg`, at a path that Bob's moved file freed, means Anna's file.
+`beet.jpg`, at a path that Bob's moved file freed, means Anna's file. The same holds in a page
+for the path a client asked for when the server put the file elsewhere (an active rename
+record of that page): the rename worker takes the client's links to the final path instead
+(offline-resources.md section 8).
 
 Only documents that have changed through the sync protocol are checked, because only those
 are written by the backend. A file changed on disk by something else (a `git pull`, an

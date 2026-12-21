@@ -158,6 +158,8 @@ type Collab interface {
 	ResolveRedirect(id string, epoch string) (*references.ItemRef, collab.RedirectEntry, bool)
 	// ReservationsChanged sends reservations-changed (debounced)
 	ReservationsChanged()
+	// ScheduleRenames asks the rename worker to apply the rename records of a page
+	ScheduleRenames(pageUUID string)
 }
 
 // DocumentLink names a page that links to a registered file: by the uuid of its state, or by
@@ -258,9 +260,11 @@ type Manager struct {
 	// now is the clock, replaced in tests
 	now func() time.Time
 
-	// mu guards items and reserved, and the writes of the table
+	// mu guards items, reserved and renames, and the writes of the tables
 	mu    sync.Mutex
 	items map[string]*Reservation
+	// renames are the rename records, see renames.go
+	renames map[renameKey]*collab.RenameRecord
 	// reserved maps the paths of pending reservations to their ids
 	reserved map[string]string
 
@@ -294,6 +298,21 @@ CREATE TABLE reservations (
 	renamed        INTEGER NOT NULL DEFAULT 0,
 	created_at     INTEGER NOT NULL,
 	updated_at     INTEGER NOT NULL
+);
+`,
+	// 2: the rename records
+	`
+CREATE TABLE rename_records (
+	page_uuid      TEXT NOT NULL,
+	reservation_id TEXT NOT NULL,
+	actor_id       TEXT NOT NULL,
+	page_path      TEXT NOT NULL DEFAULT '',
+	from_paths     TEXT NOT NULL DEFAULT '[]',
+	earlier_paths  TEXT NOT NULL DEFAULT '[]',
+	final_path     TEXT NOT NULL,
+	heads          TEXT NOT NULL DEFAULT '[]',
+	ranges         TEXT NOT NULL DEFAULT '[]',
+	PRIMARY KEY (page_uuid, reservation_id, actor_id)
 );
 `,
 }
@@ -337,10 +356,15 @@ func open(stateDir string, tm *wiki.TreeManager, sync Collab, cfg Config, now fu
 		now:      now,
 		items:    map[string]*Reservation{},
 		reserved: map[string]string{},
+		renames:  map[renameKey]*collab.RenameRecord{},
 		stop:     make(chan struct{}),
 		done:     make(chan struct{}),
 	}
 	if err = m.load(); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("%s: %w", dbPath, err)
+	}
+	if err = m.loadRenames(); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("%s: %w", dbPath, err)
 	}
@@ -587,10 +611,12 @@ func (m *Manager) Move(oldRel string, newRel string) {
 		}
 		changed = changed || moved.pending()
 	}
+	pages := m.moveRenamesLocked(oldRel, newRel)
 	m.mu.Unlock()
 	if changed {
 		m.sync.ReservationsChanged()
 	}
+	m.schedule(pages)
 }
 
 // ID returns the item id of a path
@@ -715,6 +741,7 @@ func (m *Manager) cleanup() {
 			}
 		}
 	}
+	m.cleanupRenamesLocked()
 	m.mu.Unlock()
 	for _, id := range expired {
 		m.removePart(id)

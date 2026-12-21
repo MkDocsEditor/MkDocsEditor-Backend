@@ -1,7 +1,7 @@
 # Offline files and pages (design draft)
 
-Status: agreed design. Implemented: B1 (file reservations in the backend, section 23); the
-exact API is in `openapi-description.yaml`. Written by the backend session together with the
+Status: agreed design. Implemented: B1 (file reservations in the backend) and B2 (rename records
+and the link rewrite worker), section 23; the exact API is in `openapi-description.yaml`. Written by the backend session together with the
 Android and web sessions. Companion design: [pdf.md](pdf.md).
 
 MkDocsEditor must be usable offline: that is why documents are Automerge documents. Text already
@@ -515,18 +515,26 @@ used for this: it skips links that are broken, which these are until the item ex
 
 **When and how:**
 
-- A **rename record** is stored per (page uuid, `reservationId`): requested path, final path,
-  actor id. Records are created at registration and at completion when a path changes.
-- A background worker in `collab` applies the records of a page: at registration if the page is
-  loaded, after the page receives changes from that actor, and at completion. It takes the
-  session lock, computes the authorship of the current text (inline for up to 100 new changes,
-  otherwise it waits for the authorship snapshot job and runs again), finds the matching links,
-  applies them as one server change, and stores the rewritten ranges and the heads in the record.
+- A **rename record** is stored per (page uuid, `reservationId`, `actorId`), in the
+  reservations database: the requested path (and where folder moves took it), earlier final
+  paths, the final path, and the page's path as the client knew it (its relative links are
+  written from there; a link is also matched from the page's current path). Records are created
+  at registration and at completion when a path changes; a repeated registration with a new
+  actor (after an epoch rebase) adds that actor's record. A rename at completion adds the old
+  final path to the earlier ones, so links the worker wrote before are rewritten again.
+- A background worker in `collab` applies the records of a page: at registration (it loads the
+  page if nobody has it open), after the page receives changes from that actor, at completion,
+  and after a folder move changed a record. It takes the session lock, computes the authorship
+  of the current text (inline for up to 100 new changes, otherwise it waits for the authorship
+  snapshot job and runs again), finds the matching links, applies them as one server change
+  ("update links to uploads the server renamed"), and stores the rewritten ranges and the heads
+  in the record.
 - **No re-checks.** A rewritten link points to the final path and never matches again. Later runs
   only look at links inserted after the stored heads, which covers a link the user pasted again.
   If authorship is not available, the worker keeps the page dirty and retries; it never rewrites
   unscoped.
-- A rename record stays active until 30 days after the item is done.
+- A rename record stays active while its file is pending and until 30 days after it is done;
+  cancelled, rejected and expired registrations end it, and the cleanup removes it.
 
 The worker does not run inside `flushLocked`: the late fix there stays as it is (section 9).
 
@@ -563,7 +571,8 @@ an old path, which neither the redirect table nor the late fix could repair. Wri
   the tree, so this helps only after the file is done: a late request for the old id then gets
   `404` with `movedTo`. While the file is pending, clients learn the new path and id from
   `reservations-changed`;
-- map the requested and final paths of the rename records of section 8 the same way;
+- map the requested and final paths of the rename records of section 8 the same way (the
+  mapped requested path is added, the old one kept: the client's links may point to either);
 - send `reservations-changed`. Clients re-key by `reservationId`, never by id.
 
 **The late fix** (`collab/latefix.go`) rewrites links to paths that are not in the tree but are
@@ -991,9 +1000,9 @@ ignore unknown event types and the new `uuid` field. The two routes go once both
 | Phase | Repo | PR |
 |---|---|---|
 | B1 | backend | `internal/reservations` for files: register/list/cancel, chunked `PUT`, hashing on demand, limits, expiry, the path decision of section 6, the `ReservedPaths` hook, reservations in moves (redirects, `reservations-changed`) and in the late fix and broken links; the `POST /resource/…` limit |
-| B2 | backend | rename records and the scoped rewrite worker (section 8), completion-time renames, keep-both for replace (section 12) |
+| B2 | backend | rename records and the scoped rewrite worker (section 8), completion-time renames |
 | B3 | backend | pages and folders: adoption with actor checks, `uuid` in `initial-content`, the page template in page-meta.md and in Go with the shared fixture, outgoing link rewrite of a page in a moved folder |
-| B4 | backend | replace with a base hash, conditional `DELETE /resource/{id}/`, `GET /references/resources/` |
+| B4 | backend | replace with a base hash and keep-both (section 12), conditional `DELETE /resource/{id}/`, `GET /references/resources/` |
 | B5 | backend | remove `POST /resource/{sectionId}/{name}/` and `POST /document/` |
 | A1 | Android | resource store per server scope, prefetch work and settings |
 | A2a | Android | staging store, stage/send split (direct upload goes), worker, gate |

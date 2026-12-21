@@ -19,9 +19,10 @@ func (s *SyncServer) MovedTarget(sourcePath string, d references.Destination) (m
 	if d.Outside || !s.redirects.hasEntries() {
 		return movedReference{}, false
 	}
-	if s.isReserved(d.Path) {
-		// a file is on its way to the path: the link means that file, not the item that moved
-		// away from there, see docs/offline-resources.md section 9
+	if s.isReserved(d.Path) || s.renamedFrom(sourcePath, d.Path) {
+		// a file is on its way to the path, or a client's link to the path means a file the
+		// server renamed: not the item that moved away from there, see
+		// docs/offline-resources.md section 9
 		return movedReference{}, false
 	}
 	id := s.treeManager.IDOfRelPath(d.Path)
