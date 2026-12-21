@@ -9,6 +9,7 @@ import (
 	"log"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"time"
@@ -58,13 +59,15 @@ func (s *StateStore) archiveDir() string {
 	return filepath.Join(s.dir, stateDocumentsDir, stateArchiveDir)
 }
 
+// archivePart is what a uuid or an epoch in the name of an archive may hold
+var archivePart = regexp.MustCompile(`^[0-9A-Za-z_-]{1,64}$`)
+
 // archiveName is the name of the files of an archived epoch without suffix. Epochs and uuids
-// are hex or canonical UUIDs, never path separators; anything else is refused.
+// are hex or canonical UUIDs, never path separators; anything else is refused (the epoch may
+// come from a client's hello).
 func (s *StateStore) archiveName(uuid string, epoch string) (string, error) {
-	for _, part := range []string{uuid, epoch} {
-		if part == "" || strings.ContainsAny(part, `*?[]\/.`) {
-			return "", fmt.Errorf("invalid archive name %q", part)
-		}
+	if !archivePart.MatchString(uuid) || !archivePart.MatchString(epoch) {
+		return "", fmt.Errorf("invalid archive name %q.%q", uuid, epoch)
 	}
 	return filepath.Join(s.archiveDir(), uuid+"."+epoch), nil
 }
