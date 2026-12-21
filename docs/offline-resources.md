@@ -408,9 +408,14 @@ the text and lose the adopted history):
    After a lost answer and a registration with newer bytes, the server still answers with the
    heads of the bytes it adopted first, and the edits in between must stay unsynced. The client
    checks that its document contains those heads (`getHeads`/`hasHeads`). If not (it should not
-   happen), it logs the error and takes the existing epoch-rebase path: it connects without a
-   valid epoch, receives `initial-content` and merges its text into the server's as a lossless
-   text merge, as for any stored copy of an outdated epoch;
+   happen), it logs the error, connects without a valid epoch and receives `initial-content`.
+   Because its `serverHeads` are not usable, the rebase takes the server's text as the base
+   (`base = loaded.content`), so the result is exactly the client's local text. The normal
+   rebase would not do: with `serverHeads = []` it takes the local text as the base, finds no
+   unsynced edits and drops every edit made after the adopted bytes. Changes others made to the
+   new page in that moment would be overwritten, which is accepted for a case that should not
+   happen. Both clients add this branch to their rebase with a flag "serverHeads unusable",
+   never through the empty-heads shortcut;
 2. re-key the copy from `local:<reservationId>` to the final id, like a move. **A page that is
    open is re-keyed through its live session**, never behind it in the store: the session holds
    the newest edits and persists with its own id, epoch and heads, so a store-only re-key would
@@ -818,8 +823,9 @@ queue has no tab-only state, so a service worker could drive it later.
   record: every tab that claims a `local:` copy first applies a stored answer (section 7).
 - **A local page open in a second tab:** that tab has no claim on the stored copy, and there is
   no server document to sync with, so edits there would be kept nowhere. It shows the page
-  read-only from the record, with "This page is open in another tab"; it takes the claim and
-  becomes editable when the other tab closes.
+  read-only from the record, with "This page is open in another tab", refreshed from the record
+  when the claiming tab broadcasts a save; it takes the claim and becomes editable when the
+  other tab closes.
 - **Pages created offline:** "New page…" (`components/tree/CreateDialogs.vue`) creates the page
   locally, online too. An `offlineStore` record under `local:<reservationId>` with the placeholder
   epoch (`automergeSession.ts` persists only with an epoch and must not send it in
@@ -925,11 +931,11 @@ ignore unknown event types and the new `uuid` field. The two routes go once both
 | A1 | Android | resource store per server scope, prefetch work and settings |
 | A2a | Android | staging store, stage/send split (direct upload goes), worker, gate |
 | A2b | Android | merged tree, placeholders, uploads screen with notices, `reservations-changed`, sign-out and removal dialogs |
-| A3 | Android | pages and folders created offline, the page template in Kotlin, `adoptRegistration` for open pages, `uuid` in `StoredDocument` |
+| A3 | Android | pages and folders created offline, the page template in Kotlin, `adoptRegistration` for open pages, `uuid` in `StoredDocument`, the "serverHeads unusable" rebase branch |
 | A4 | Android | replace and delete offline |
 | W1a | web | `mkdocseditor-uploads`, stage/send split, runner + gate, overlay for own items, Files panel and folder states, sign-out dialog |
 | W1b | web | others' pending items: `GET /reservations/`, `reservations-changed`, placeholders, notices |
-| W2 | web | pages and folders created offline, the page template in TypeScript, `uuid` in stored copies |
+| W2 | web | pages and folders created offline, the page template in TypeScript, `uuid` in stored copies, the "serverHeads unusable" rebase branch in `automergeSession.ts` |
 | W3 | web | replace and delete offline |
 
 **B1 and B2 deploy together** (B1 alone has no answer to a rename), before A2a and W1a. B3 before
@@ -975,7 +981,8 @@ A3 and W2, B4 before A1, A4 and W3, B5 last.
 every connect, its timeout and stay-open rule; resume; re-keying after a rename and after a move of
 a reservation; a staged file is not dropped on a path match without `done`; a page created offline,
 re-keyed with epoch and heads from the answer, syncs later edits without a rebase; a failed
-heads check falls back to the epoch rebase without losing text; a stored answer is applied by
+heads check falls back to the epoch rebase and the local text survives, including edits made
+after the adopted bytes (a unit test on both clients); a stored answer is applied by
 the next tab or app start that opens the copy; `local:` routes redirect after registration;
 discard after a lost answer finds the page on the server; tree refreshes keep the search entries
 of local pages; a local page open in a second tab is read-only (web); a lost
