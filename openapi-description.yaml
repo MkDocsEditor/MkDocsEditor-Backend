@@ -4934,7 +4934,8 @@ components:
             state, and not the reservation's own; register with a new reservationId. A live
             folder or file that a reservation of the same account created with this id is
             joined instead (`done` at its current path, also after the stored reservation was
-            pruned), and so is a page the same account registered before. `page-deleted` for a page:
+            pruned; a file only with the registered sha256, else `changed`), and so is a page
+            the same account registered before. `page-deleted` for a page:
             it was created and deleted since; no path or id is given, the client keeps its copy
             and may create it again with a new reservationId. `internal`: the server could not
             save the page's state or file; nothing stays, register it again. All other

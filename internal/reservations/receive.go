@@ -234,11 +234,14 @@ func (m *Manager) complete(r *Reservation) (*Upload, error) {
 		if rej == nil && !done {
 			// the id of the file may be in the registry: from an earlier try of this completion
 			// whose store failed, or from someone else
-			join, idRej := m.checkID(cur.AccountID, wiki.TypeResource, cur.ReservationID)
-			if idRej != nil {
-				rej = idRej
-			} else if join != "" {
-				target, done = join, true
+			target, done, rej, err = m.completionJoin(cur, target)
+			if err != nil {
+				// the bytes stay: a retry of the last chunk completes it
+				if created {
+					m.tm.CreateItemTree()
+				}
+				m.tm.UnlockFS()
+				return nil, err
 			}
 		}
 	}
@@ -365,6 +368,23 @@ func nextNameOf(requested string, registered string) (string, int) {
 		}
 	}
 	return registered, 2
+}
+
+// completionJoin checks the registry before a completion writes the file of r with its
+// reservation id: a file an earlier try of this completion wrote (its store failed) is joined,
+// done at its path; an id of someone else's item rejects it. An error is a registry that cannot
+// be read: the completion is tried again. Caller holds fsLock.
+func (m *Manager) completionJoin(r *Reservation, target string) (string, bool, *rejection, error) {
+	join, rej := m.checkID(r.AccountID, wiki.TypeResource, r.ReservationID)
+	switch {
+	case rej != nil && rej.reason == ReasonInternal:
+		return "", false, nil, errors.New(rej.message)
+	case rej != nil:
+		return "", false, rej, nil
+	case join != "":
+		return join, true, nil, nil
+	}
+	return target, false, nil, nil
 }
 
 // writeFile copies the received bytes to their path in the docs folder, atomically

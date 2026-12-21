@@ -586,9 +586,20 @@ func (m *Manager) place(accountID string, device string, it *Item, p *prepared) 
 		return m.storeRejection(r, current, rej), false
 	}
 	if join != "" {
-		// the file of an earlier try is there, maybe moved since
+		// the file of an earlier try is there, maybe moved since: joined only if it has the
+		// registered bytes, else the client's version would be lost
+		sha, size, err := m.fileAt(join)
+		if err != nil {
+			log.Printf("Unable to hash %s for reservation %s: %v", join, r.ReservationID, err)
+			return internalResult(r.ReservationID), false
+		}
+		if sha != it.SHA256 {
+			return &Result{ReservationID: it.ReservationID, State: StateRejected, Reason: ReasonChanged, Path: join,
+				ID: it.ReservationID, Message: "the file of this reservation id has other bytes: replace it, or register with a new reservationId"}, false
+		}
 		r.Path, r.Renamed, r.ItemID = join, join != it.Path, it.ReservationID
-		r.State, r.Received = StateDone, r.Size
+		r.SHA256, r.Size = sha, size
+		r.State, r.Received = StateDone, size
 		return m.store(r, current), false
 	}
 
@@ -639,8 +650,37 @@ func (m *Manager) store(r *Reservation, current *Reservation) *Result {
 	return res
 }
 
+// fileAt returns the sha256 and the size of the file at a path of the docs folder. Caller holds
+// fsLock.
+func (m *Manager) fileAt(rel string) (sha string, size int64, err error) {
+	abs, err := m.abs(rel)
+	if err != nil {
+		return "", 0, err
+	}
+	info, err := os.Lstat(abs)
+	if err != nil {
+		return "", 0, err
+	}
+	if !info.Mode().IsRegular() {
+		return "", 0, fmt.Errorf("%s is no regular file", rel)
+	}
+	sha, err = wiki.FileSHA256(abs)
+	return sha, info.Size(), err
+}
+
+// internalResult is the answer for an item the server could not decide: nothing is stored, the
+// client registers it again
+func internalResult(id string) *Result {
+	return &Result{ReservationID: id, State: StateRejected, Reason: ReasonInternal,
+		Message: "the server cannot store the registration: register it again"}
+}
+
 // storeRejection stores a rejected registration; a reservation it had is released
 func (m *Manager) storeRejection(r *Reservation, current *Reservation, rej *rejection) *Result {
+	if rej.reason == ReasonInternal {
+		// not stored: the reservation stays as it was, the client registers again
+		return &Result{ReservationID: r.ReservationID, State: StateRejected, Reason: ReasonInternal, Message: rej.message}
+	}
 	r.State, r.Reason, r.Message, r.Received = StateRejected, rej.reason, rej.message, 0
 	// the path a client asked for, for the list, unless it is no valid path
 	if rej.reason != ReasonInvalidName && rej.reason != ReasonBlocked {
@@ -660,7 +700,11 @@ func (m *Manager) storeRejection(r *Reservation, current *Reservation, rej *reje
 // was written, before the registration was stored): join is its current path, and nothing is
 // created. Any other row, a missing or deleted one too, gives id-exists. Caller holds fsLock.
 func (m *Manager) checkID(accountID string, itemType string, id string) (join string, rej *rejection) {
-	item, ok := m.tm.Registry().Item(id)
+	item, ok, err := m.tm.Registry().Item(id)
+	if err != nil {
+		log.Printf("Unable to check the reservation id %s: %v", id, err)
+		return "", reject(ReasonInternal, "the server cannot check the id: register it again later")
+	}
 	if ok {
 		if item.State == itemids.StateLive && item.Origin == itemids.OriginReservation && item.AccountID == accountID &&
 			item.Type == itemType {

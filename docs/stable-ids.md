@@ -444,10 +444,13 @@ repeated one of a stored reservation) is decided by the registry row of its id, 
 reservations table. A **live** row of the same type whose origin is a reservation **of the same
 account** (`account_id`) is the item of an earlier try whose answer was lost (a crash between
 writing the item and storing the registration, or a pruned reservation): the registration joins
-it, `done` at the row's current path with that id, and creates nothing. Any other row (live,
-missing or deleted) answers `id-exists`. For pages the adoption recovery (`RecoverAdoptionLocked`,
+it, `done` at the row's current path with that id, and creates nothing. A file is joined only
+when the file there has the registered sha256; other bytes answer `changed` (not stored), so a
+new version under an old id is never lost. Any other row (live, missing or deleted) answers
+`id-exists`, and a registry that cannot be read answers `internal`. For pages the adoption recovery (`RecoverAdoptionLocked`,
 through the adopted state's `adoptedBy`) answers the retry first; a registry row after it is
-always `id-exists`. The completion of a file checks the registry the same way before it writes. `id-exists` replaces `uuid-exists` (a state uuid with that value, active or
+always `id-exists`. The completion of a file checks the registry the same way before it writes, also the copy of
+a replace that keeps both and a recreated file. `id-exists` replaces `uuid-exists` (a state uuid with that value, active or
 deleted, counts as well). The other rules stay: `foreign-reservation` for another account's
 `reservationId`, the repeated registration of the same account answered from the reservation or
 the adopted state.

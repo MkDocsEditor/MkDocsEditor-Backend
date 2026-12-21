@@ -242,7 +242,8 @@ same account is a repeated registration (below); one of another account is `reje
 a document state (active or deleted), is `rejected` with `id-exists`. The exceptions: a live
 folder or file of the same type that a reservation of the same account created with this id
 (an earlier try whose answer was lost, also after its reservation was pruned) is joined, `done`
-at its current path, and nothing is created; a page the adoption recovery finds as adopted for
+at its current path, and nothing is created; a file only if it has the registered sha256, else
+the item is `rejected` with `changed` and not stored; a page the adoption recovery finds as adopted for
 the same account is answered the same way (section 7).
 
 **Every item is answered on its own.** Clients send all staged items on every reconnect
