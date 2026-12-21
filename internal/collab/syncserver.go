@@ -1176,6 +1176,26 @@ func (c *wsConn) handleSync(m SyncMessage) bool {
 	}
 	metrics.SyncMessages.WithLabelValues(metrics.DirectionReceived).Inc()
 	metrics.SyncBytes.WithLabelValues(metrics.DirectionReceived).Add(float64(len(raw)))
+	// the changes are counted before automerge decodes and applies them: a small change can
+	// hold millions of operations
+	counts, err := scanSyncMessage(raw, syncMessageLimits())
+	if errors.Is(err, errSyncMessageTooLarge) {
+		log.Printf("%s: %v", c.clientID, err)
+		c.rejectSync(metrics.RejectTooLarge, "")
+		c.sendError(ErrCodeTooLarge, err.Error())
+		c.close(CloseMessageTooBig, "sync message too large")
+		return false
+	}
+	if err != nil {
+		c.rejectSync(metrics.RejectInvalidMessage, "")
+		c.fail(CloseProtocolError, ErrCodeBadRequest, "invalid sync message")
+		return false
+	}
+	if counts.ops > heavySyncMessageOps {
+		// taken before the session lock, see loadSlots
+		loadSlots <- struct{}{}
+		defer func() { <-loadSlots }()
+	}
 	decoded, err := automerge.LoadSyncMessage(raw)
 	if err != nil {
 		c.rejectSync(metrics.RejectInvalidMessage, "")

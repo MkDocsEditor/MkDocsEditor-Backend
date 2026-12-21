@@ -56,6 +56,7 @@ const (
 	RejectApplyFailed    = "apply-failed"
 	RejectForeignActor   = "foreign-actor"
 	RejectReadOnly       = "read-only"
+	RejectTooLarge       = "too-large"
 )
 
 var (

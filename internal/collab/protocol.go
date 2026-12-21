@@ -32,12 +32,14 @@ const (
 	ErrCodeForeignActor = "foreign-actor"
 	ErrCodeReadOnly     = "read-only"
 	ErrCodeInternal     = "internal"
+	ErrCodeTooLarge     = "too-large"
 )
 
 // Websocket close codes
 const (
 	CloseNormal          = 1000
 	CloseGoingAway       = 1001
+	CloseMessageTooBig   = 1009
 	CloseInternalError   = 1011
 	CloseUnauthorized    = 4001
 	CloseForbidden       = 4003

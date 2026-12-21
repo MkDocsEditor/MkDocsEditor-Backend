@@ -35,8 +35,11 @@ var (
 	maxClientDocumentInflated = 16 << 20
 )
 
-// clientDocumentParses limits how many client documents are loaded at the same time
-var clientDocumentParses = make(chan struct{}, 2)
+// loadSlots limits the heavy Automerge work that runs at the same time outside the lock of the
+// sync server: client documents that are scanned and loaded, and large sync messages that are
+// decoded and applied. A holder takes no lock of the sync server; it may take the lock of one
+// session.
+var loadSlots = make(chan struct{}, 2)
 
 // ErrInvalidDocument is a client document that the server does not adopt
 var ErrInvalidDocument = errors.New("invalid document")
@@ -69,8 +72,8 @@ func ParseClientDocument(state []byte) (*ClientDocument, error) {
 	if len(state) > MaxClientDocumentBytes {
 		return nil, invalidDocument("the document state is larger than %d bytes", MaxClientDocumentBytes)
 	}
-	clientDocumentParses <- struct{}{}
-	defer func() { <-clientDocumentParses }()
+	loadSlots <- struct{}{}
+	defer func() { <-loadSlots }()
 	if _, err := scanDocument(state, docLimits{ops: int64(maxClientDocumentOps), changes: int64(maxClientDocumentChanges),
 		actors: int64(maxClientDocumentActors), inflated: int64(maxClientDocumentInflated)}); err != nil {
 		return nil, invalidDocument("%v", err)
