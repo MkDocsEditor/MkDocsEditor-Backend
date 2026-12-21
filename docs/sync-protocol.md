@@ -1000,9 +1000,9 @@ work holds an authorship slot and a load slot at once. Session loads do not take
 waiting for one while holding the lock would stop all editing behind work that holds no
 lock.
 
-Epochs and archives belong to the document's uuid. The stable ids being designed in another
-pull request (`docs/stable-ids.md`) may become the document identity instead; then they are
-keyed by that.
+Epochs and archives belong to the document's uuid. With the stable ids
+([stable-ids.md](stable-ids.md)) they stay keyed by it; the redirect checks that accept previous
+epochs go away there, the epoch checks of the sync stay.
 
 #### Counting operations
 
@@ -1332,7 +1332,6 @@ transfer relies on that and the server checks it.
 - Content API edits against a revision of an archived epoch could be applied to the archive
   and transferred, instead of `409 unknown-revision`. Not planned: agents read and edit
   within seconds, and a compaction needs a page nobody has open.
-- The document identity, if the stable ids (`docs/stable-ids.md`) replace the uuid.
 
 ## 10. Git integration
 
