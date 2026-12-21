@@ -2,7 +2,9 @@ package reservations
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
+	"log"
 	"os"
 
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/metrics"
@@ -43,9 +45,69 @@ type replaceDecision struct {
 	keptBoth *KeptBoth
 }
 
+// fileHashes are the hashes of files, taken before fsLock: hashing a large file under the lock
+// would hold up every change of the tree (and DeleteItem waits for it while it holds the lock of
+// the sync server). Under the lock a hash is reused while the file is the same file with the
+// same size and modification time, as resourceVersionCheck of the API does.
+type fileHashes map[string]hashedFile
+
+type hashedFile struct {
+	info os.FileInfo
+	sha  string
+}
+
+// add hashes the regular file at abs; an error is left to the hash under the lock
+func (h fileHashes) add(abs string) {
+	info, err := os.Lstat(abs)
+	if err != nil || !info.Mode().IsRegular() {
+		return
+	}
+	sha, err := wiki.FileSHA256(abs)
+	if err != nil {
+		log.Printf("Unable to hash %s: %v", abs, err)
+		return
+	}
+	h[abs] = hashedFile{info: info, sha: sha}
+}
+
+// hash returns the sha256 of the file at abs, whose current info is info: the one taken before
+// the lock if the file did not change since, else hashed now
+func (h fileHashes) hash(abs string, info os.FileInfo) (string, error) {
+	if before, ok := h[abs]; ok && os.SameFile(before.info, info) && before.info.Size() == info.Size() &&
+		before.info.ModTime().Equal(info.ModTime()) {
+		return before.sha, nil
+	}
+	return wiki.FileSHA256(abs)
+}
+
+// hashReplace hashes, before fsLock, the files a replace of the file the client knew at
+// requested may target
+func (m *Manager) hashReplace(requested string) fileHashes {
+	h := fileHashes{}
+	for _, c := range m.replaceCandidates(requested) {
+		h.add(c.abs)
+	}
+	return h
+}
+
+// errUnreadable is a file that cannot be hashed: the registration or the completion is tried
+// again
+var errUnreadable = errors.New("the file cannot be read")
+
+// unreadable is the answer to a registration whose target file cannot be hashed. Nothing is
+// stored: the client registers again.
+func unreadable(it *Item) *Result {
+	return &Result{ReservationID: it.ReservationID, State: StateRejected, Reason: ReasonInternal,
+		Message: "the server cannot read the file to replace: register it again"}
+}
+
 // placeReplace decides a new registration of a replace. Caller holds fsLock.
-func (m *Manager) placeReplace(r *Reservation, current *Reservation, it *Item) (*Result, bool) {
-	d, rej := m.decideReplace(it.Path, r.SHA256, r.Size, r.Base, r.ReservationID)
+func (m *Manager) placeReplace(r *Reservation, current *Reservation, it *Item, hashes fileHashes) (*Result, bool) {
+	d, rej, err := m.decideReplace(it.Path, r.SHA256, r.Size, r.Base, r.ReservationID, hashes)
+	if err != nil {
+		log.Printf("Unable to check the file %s replaces: %v", it.Path, err)
+		return unreadable(it), false
+	}
 	if rej != nil {
 		return m.storeRejection(r, current, rej), d.created
 	}
@@ -63,27 +125,34 @@ func (m *Manager) placeReplace(r *Reservation, current *Reservation, it *Item) (
 }
 
 // decideReplace decides a replace of the file the client knew at requested: where it is now
-// (also after a move), and whether it still has the base version. Caller holds fsLock.
-func (m *Manager) decideReplace(requested string, sha string, size int64, base string, except string) (replaceDecision, *rejection) {
-	target, info := m.replaceTarget(requested)
-	if target == "" {
+// (also after a move), and whether it still has the base version. The file at the path comes
+// first; when it has another version, a file the path was moved to that has the base or the new
+// version is the target. Caller holds fsLock.
+func (m *Manager) decideReplace(requested string, sha string, size int64, base string, except string, hashes fileHashes) (replaceDecision, *rejection, error) {
+	candidates := m.replaceCandidates(requested)
+	if len(candidates) == 0 {
 		// deleted: the new version at the old path
 		d, rej := m.decidePath(requested, sha, size, except, 1, nil)
-		return replaceDecision{path: d.path, outcome: OutcomeRecreated, done: d.done, created: d.created}, rej
+		return replaceDecision{path: d.path, outcome: OutcomeRecreated, done: d.done, created: d.created}, rej, nil
 	}
-	abs, err := m.abs(target)
-	if err != nil {
-		return replaceDecision{}, reject(ReasonInvalidName, "%v", err)
+	var first string
+	for i, c := range candidates {
+		current, err := hashes.hash(c.abs, c.info)
+		if err != nil {
+			return replaceDecision{}, nil, fmt.Errorf("%w: %s: %v", errUnreadable, c.path, err)
+		}
+		switch current {
+		case sha:
+			return replaceDecision{path: c.path, outcome: OutcomeReplace, done: true}, nil, nil
+		case base:
+			return replaceDecision{path: c.path, outcome: OutcomeReplace}, nil, nil
+		}
+		if i == 0 {
+			first = current
+		}
 	}
-	// this runs under fsLock, like the hash of a file of the same size in decidePath
-	switch current := fileHash(abs); current {
-	case sha:
-		return replaceDecision{path: target, outcome: OutcomeReplace, done: true}, nil
-	case base:
-		return replaceDecision{path: target, outcome: OutcomeReplace}, nil
-	default:
-		return m.keepBoth(target, current, info, except)
-	}
+	d, rej := m.keepBoth(candidates[0].path, first, candidates[0].info, except)
+	return d, rej, nil
 }
 
 // keepBoth decides the path of a new version next to a file that has another version than the
@@ -94,67 +163,88 @@ func (m *Manager) keepBoth(target string, current string, info os.FileInfo, exce
 	return replaceDecision{path: d.path, outcome: OutcomeKeptBoth, created: d.created, keptBoth: kb}, rej
 }
 
-// replaceTarget returns where the file a client knew at requested is now: there, or where it was
-// moved; "" when it is gone. Caller holds fsLock.
-func (m *Manager) replaceTarget(requested string) (string, os.FileInfo) {
-	if info := m.resourceFile(requested); info != nil {
-		return requested, info
-	}
-	if item, _, ok := m.sync.ResolveRedirect(m.ID(requested), ""); ok && item.Type == wiki.TypeResource {
-		if info := m.resourceFile(item.Path); info != nil {
-			return item.Path, info
-		}
-	}
-	return "", nil
+// replaceCandidate is a file a replace may target
+type replaceCandidate struct {
+	path string
+	abs  string
+	info os.FileInfo
 }
 
-// resourceFile returns the file of a resource of the tree, nil if there is none
-func (m *Manager) resourceFile(rel string) os.FileInfo {
+// replaceCandidates returns the files a replace of the file a client knew at requested may
+// target: the file at the path, and the file the path was moved to
+func (m *Manager) replaceCandidates(requested string) []replaceCandidate {
+	var out []replaceCandidate
+	if c, ok := m.resourceFile(requested); ok {
+		out = append(out, c)
+	}
+	if item, _, ok := m.sync.ResolveRedirect(m.ID(requested), ""); ok && item.Type == wiki.TypeResource && item.Path != requested {
+		if c, ok := m.resourceFile(item.Path); ok {
+			out = append(out, c)
+		}
+	}
+	return out
+}
+
+// resourceFile returns the file of a resource of the tree
+func (m *Manager) resourceFile(rel string) (replaceCandidate, bool) {
 	if m.tm.GetResource(m.ID(rel)) == nil {
-		return nil
+		return replaceCandidate{}, false
 	}
 	abs, err := m.abs(rel)
 	if err != nil {
-		return nil
+		return replaceCandidate{}, false
 	}
 	info, err := os.Lstat(abs)
 	if err != nil || !info.Mode().IsRegular() {
-		return nil
+		return replaceCandidate{}, false
 	}
-	return info
+	return replaceCandidate{path: rel, abs: abs, info: info}, true
 }
 
 // replacePath checks a replace again at completion, under the tree lock: the file still has the
 // base version (it is overwritten at its path), the new version is there already (done), it has
-// another version (keep both), or it is gone (brought back). It updates the outcome of r. Caller
-// holds fsLock.
-func (m *Manager) replacePath(r *Reservation) (target string, done bool, created bool, rej *rejection) {
+// another version (keep both), or it is gone (brought back). It updates the outcome of r. An
+// error is a file that cannot be read: the completion is tried again. Caller holds fsLock.
+func (m *Manager) replacePath(r *Reservation, hashes fileHashes) (target string, done bool, created bool, rej *rejection, err error) {
 	abs, err := m.abs(r.Path)
 	if err != nil {
-		return "", false, false, reject(ReasonInvalidName, "%v", err)
+		return "", false, false, reject(ReasonInvalidName, "%v", err), nil
 	}
 	info, err := os.Lstat(abs)
 	switch {
 	case err == nil && info.Mode().IsRegular():
-		switch current := fileHash(abs); current {
+		current, err := hashes.hash(abs, info)
+		if err != nil {
+			return "", false, false, nil, fmt.Errorf("%w: %s: %v", errUnreadable, r.Path, err)
+		}
+		switch current {
 		case r.SHA256:
-			return r.Path, true, false, nil
+			return r.Path, true, false, nil, nil
 		case r.Base:
-			return r.Path, false, false, nil
+			return r.Path, false, false, nil, nil
 		default:
 			d, rej := m.keepBoth(r.Path, current, info, r.ReservationID)
 			if rej != nil {
-				return "", false, d.created, rej
+				return "", false, d.created, rej, nil
 			}
 			r.Outcome, r.KeptBoth = OutcomeKeptBoth, d.keptBoth
-			return d.path, false, d.created, nil
+			return d.path, false, d.created, nil, nil
 		}
 	case err == nil || errors.Is(err, fs.ErrNotExist):
 		// deleted during the upload, or something else is there now: brought back, at the next
-		// free name if the path is taken
+		// free name if the path is taken. A replace held no path, so another registration may
+		// hold it by now.
 		r.Outcome = OutcomeRecreated
-		return m.completionPath(r)
+		if m.blocks(r.Path, r.ReservationID) {
+			d, rej := m.decidePath(r.Path, "", 0, r.ReservationID, 2, nil)
+			if rej != nil {
+				return "", false, d.created, rej, nil
+			}
+			return d.path, false, d.created, nil, nil
+		}
+		target, done, created, rej = m.completionPath(r)
+		return target, done, created, rej, nil
 	default:
-		return "", false, false, reject(ReasonInvalidName, "%s cannot be read", r.Path)
+		return "", false, false, reject(ReasonInvalidName, "%s cannot be read", r.Path), nil
 	}
 }

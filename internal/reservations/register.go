@@ -1,12 +1,9 @@
 package reservations
 
 import (
-	"crypto/sha256"
 	"encoding/base64"
-	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"log"
 	"os"
@@ -99,6 +96,8 @@ type (
 		rejected  *rejection
 		// client is the checked state of a page
 		client *collab.ClientDocument
+		// hashes are those of the files a replace may target
+		hashes fileHashes
 	}
 )
 
@@ -326,6 +325,12 @@ func (m *Manager) prepare(accountID string, it *Item, callPages map[string]bool)
 			p.rejected = reject(ReasonInvalidName, "a file cannot be a page (.md)")
 			return p
 		}
+		if mode, _ := itemMode(it); mode == ModeReplace {
+			// a repeated registration of a pending or done replace decides nothing again
+			if cur := m.get(it.ReservationID); cur == nil || !cur.pending() && cur.State != StateDone {
+				p.hashes = m.hashReplace(it.Path)
+			}
+		}
 	}
 	for _, d := range it.Documents {
 		actors = append(actors, d.ActorID)
@@ -519,7 +524,7 @@ func (m *Manager) place(accountID string, device string, it *Item, p *prepared) 
 
 	// a new reservation, or a new try of a rejected, expired or cancelled one
 	if mode == ModeReplace {
-		return m.placeReplace(r, current, it)
+		return m.placeReplace(r, current, it, p.hashes)
 	}
 	decision, rej := m.decidePath(m.mapAccountFolders(accountID, it.Path), it.SHA256, it.Size, r.ReservationID, 1, nil)
 	if rej != nil {
@@ -727,7 +732,7 @@ func (m *Manager) decidePath(requested string, sha string, size int64, except st
 			info, err := os.Lstat(abs)
 			if err == nil {
 				// only a file of the same size is hashed: this runs under fsLock
-				if i == 1 && info.Mode().IsRegular() && sha != "" && info.Size() == size && fileHash(abs) == sha {
+				if i == 1 && info.Mode().IsRegular() && sha != "" && info.Size() == size && hasSHA256(abs, sha) {
 					return pathDecision{path: p, done: true}, nil
 				}
 				continue
@@ -827,20 +832,14 @@ func (m *Manager) mkdirAll(rel string) error {
 	return os.MkdirAll(abs, 0o755)
 }
 
-// fileHash returns the sha256 of a file in hex, "" if it cannot be read
-func fileHash(p string) string {
-	f, err := os.Open(p)
+// hasSHA256 reports whether the file at p has the sha256; a file that cannot be read has not
+func hasSHA256(p string, sha string) bool {
+	got, err := wiki.FileSHA256(p)
 	if err != nil {
 		log.Printf("Unable to hash %s: %v", p, err)
-		return ""
+		return false
 	}
-	defer func() { _ = f.Close() }()
-	h := sha256.New()
-	if _, err = io.Copy(h, f); err != nil {
-		log.Printf("Unable to hash %s: %v", p, err)
-		return ""
-	}
-	return hex.EncodeToString(h.Sum(nil))
+	return got == sha
 }
 
 // cleanDevice makes a device name plain text of at most 64 characters

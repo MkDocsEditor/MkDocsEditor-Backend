@@ -332,8 +332,9 @@ Phase 2. One print job with all pages of a section, in the tree order the client
 - Subsections are included recursively. A confirmation shows the number of pages and images
   first. **Limits:** 100 pages and 300 images on desktops and in the web client
   (`FOLDER_PRINT_LIMITS` in `folderPrint.ts`), 50 pages and 150 images on Android phones.
-  A folder with subfolders above a limit is offered with only the pages directly in it; a
-  folder without subfolders above a limit gets a warning that the print may take long. On
+  A folder with subfolders above a limit is offered with only the pages directly in it. When
+  those pages alone are still above a limit, or the folder has no subfolders, all of them
+  print, after a warning that the print may take a long while. On
   Android phones photos (the rule above, at any size) always print as 1024 thumbnails, because
   the whole job lives in one WebView.
 - **Images** load through a small pool in the renderer bundle (`IMAGE_CONCURRENCY`, 4 at a time

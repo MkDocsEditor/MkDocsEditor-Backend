@@ -273,3 +273,193 @@ func TestReplaceMovedAndDeleted(t *testing.T) {
 		t.Errorf("repeated: %+v", again.Result)
 	}
 }
+
+// A replace brought back at completion does not land on a path another registration holds: a
+// replace held no path, so someone may have registered a new file there meanwhile
+func TestReplaceRecreatedOnReservedPath(t *testing.T) {
+	e := newSyncEnv(t)
+	original := []byte(e.readFile("guide/image.png"))
+	bobs := []byte("bob's version")
+	bobID := newReservationID(t)
+	if r := e.register("bob", replaceItem(bobID, "guide/image.png", bobs, original))[0]; r.State != reservations.StateRegistered || r.Path != "guide/image.png" {
+		t.Fatalf("bob: %+v", r.Result)
+	}
+	if rec := e.doBody(http.MethodDelete, "/resource/"+e.docID("guide/image.png")+"/", "alice", ""); rec.Code != http.StatusOK {
+		t.Fatalf("delete: %d", rec.Code)
+	}
+	alices := []byte("alice's new file")
+	aliceID := newReservationID(t)
+	if r := e.register("alice", fileItem(aliceID, "guide/image.png", alices))[0]; r.State != reservations.StateRegistered || r.Path != "guide/image.png" {
+		t.Fatalf("alice: %+v", r.Result)
+	}
+	rec, _ := e.putContent("bob", bobID, "", bobs)
+	var uploaded wiki.Resource
+	if err := json.Unmarshal(rec.bytes(), &uploaded); err != nil || rec.Code != http.StatusCreated || uploaded.RelPath != "guide/image-2.png" {
+		t.Fatalf("bob's upload: %d %s", rec.Code, rec.Body.String())
+	}
+	e.upload("alice", aliceID, alices)
+	if e.readFile("guide/image.png") != string(alices) || e.readFile("guide/image-2.png") != string(bobs) {
+		t.Error("alice did not get her path")
+	}
+	if r := e.reservation("alice", aliceID); r == nil || r.Path != "guide/image.png" {
+		t.Errorf("alice's registration: %+v", r)
+	}
+}
+
+// Two replaces of the same version: the second keeps both, unless it is the same new version
+func TestReplaceConcurrent(t *testing.T) {
+	e := newSyncEnv(t)
+	original := []byte(e.readFile("guide/image.png"))
+	bobs, alices := []byte("bob's version"), []byte("alice's version")
+	bobID, aliceID := newReservationID(t), newReservationID(t)
+	e.register("bob", replaceItem(bobID, "guide/image.png", bobs, original))
+	e.register("alice", replaceItem(aliceID, "guide/image.png", alices, original))
+	e.upload("bob", bobID, bobs)
+	rec, _ := e.putContent("alice", aliceID, "", alices)
+	var uploaded wiki.Resource
+	if err := json.Unmarshal(rec.bytes(), &uploaded); err != nil || rec.Code != http.StatusCreated || uploaded.RelPath != "guide/image-2.png" {
+		t.Fatalf("alice's upload: %d %s", rec.Code, rec.Body.String())
+	}
+	if e.readFile("guide/image.png") != string(bobs) || e.readFile("guide/image-2.png") != string(alices) {
+		t.Error("the versions are not side by side")
+	}
+
+	// the same new version twice: the second is done without a second file
+	same := []byte("the same new version")
+	first, second := newReservationID(t), newReservationID(t)
+	e.register("bob", replaceItem(first, "guide/image.png", same, bobs))
+	e.register("alice", replaceItem(second, "guide/image.png", same, bobs))
+	e.upload("bob", first, same)
+	if rec, _ = e.putContent("alice", second, "", same); rec.Code != http.StatusCreated {
+		t.Fatalf("the second upload: %d %s", rec.Code, rec.Body.String())
+	}
+	if e.readFile("guide/image.png") != string(same) || e.exists("guide/image-3.png") {
+		t.Error("the same version was kept twice")
+	}
+	if r := e.reservation("alice", second); r == nil || r.State != reservations.StateDone || r.Path != "guide/image.png" {
+		t.Errorf("the second registration: %+v", r)
+	}
+}
+
+// A crash after the new version was written and before the completion was saved: the retry
+// finds the new version at the path and commits it as a replace
+func TestReplaceRetryAfterWrite(t *testing.T) {
+	e := newGitEnv(t, gitstore.CommitterOptions{AfterLeave: time.Hour})
+	original := []byte(e.readFile("guide/image.png"))
+	data := []byte("the new version")
+	resID := newReservationID(t)
+	e.register("bob", replaceItem(resID, "guide/image.png", data, original))
+	e.writeFile("guide/image.png", string(data))
+	e.upload("bob", resID, data)
+	if got := e.commits()[0]; got != "Replace guide/image.png" {
+		t.Errorf("commit %q", got)
+	}
+}
+
+// A file that cannot be read is no other version: the registration is answered internal and
+// stores nothing, the completion fails and the bytes stay for the retry
+func TestReplaceUnreadable(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root reads every file")
+	}
+	e := newSyncEnv(t)
+	file := filepath.Join(e.project, "docs", "guide", "image.png")
+	original := []byte(e.readFile("guide/image.png"))
+	data := []byte("the new version")
+	if err := os.Chmod(file, 0); err != nil {
+		t.Fatal(err)
+	}
+	resID := newReservationID(t)
+	r := e.register("bob", replaceItem(resID, "guide/image.png", data, original))[0]
+	if r.State != reservations.StateRejected || r.Reason != reservations.ReasonInternal || r.KeptBoth != nil {
+		t.Errorf("register: %+v", r.Result)
+	}
+	if e.reservation("bob", resID) != nil {
+		t.Error("the rejection was stored")
+	}
+	if err := os.Chmod(file, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if r = e.register("bob", replaceItem(resID, "guide/image.png", data, original))[0]; r.State != reservations.StateRegistered || r.Path != "guide/image.png" {
+		t.Fatalf("registered again: %+v", r.Result)
+	}
+	if err := os.Chmod(file, 0); err != nil {
+		t.Fatal(err)
+	}
+	if rec, _ := e.putContent("bob", resID, "", data); rec.Code != http.StatusInternalServerError {
+		t.Errorf("upload of an unreadable file: %d %s", rec.Code, rec.Body.String())
+	}
+	if err := os.Chmod(file, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if rec, _ := e.putContent("bob", resID, "", data); rec.Code != http.StatusCreated {
+		t.Fatalf("retry: %d %s", rec.Code, rec.Body.String())
+	}
+	if e.readFile("guide/image.png") != string(data) || e.exists("guide/image-2.png") {
+		t.Error("the retry did not replace the file")
+	}
+}
+
+// The folder of the file is deleted during a replace: the new version brings both back
+func TestReplaceFolderDeleted(t *testing.T) {
+	e := newSyncEnv(t)
+	if err := os.Mkdir(filepath.Join(e.project, "docs", "bilder"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e.writeFile("bilder/bild.png", "the old version")
+	e.tm.CreateItemTree()
+	data := []byte("the new version")
+	resID := newReservationID(t)
+	if r := e.register("bob", replaceItem(resID, "bilder/bild.png", data, []byte("the old version")))[0]; r.Path != "bilder/bild.png" || r.Recreated {
+		t.Fatalf("register: %+v", r.Result)
+	}
+	if err := os.RemoveAll(filepath.Join(e.project, "docs", "bilder")); err != nil {
+		t.Fatal(err)
+	}
+	e.tm.CreateItemTree()
+	e.upload("bob", resID, data)
+	if e.readFile("bilder/bild.png") != string(data) || e.tm.GetResource(e.docID("bilder/bild.png")) == nil {
+		t.Error("the file is not back")
+	}
+	if again := e.register("bob", replaceItem(resID, "bilder/bild.png", data, []byte("the old version")))[0]; !again.Recreated {
+		t.Errorf("repeated: %+v", again.Result)
+	}
+}
+
+// Another editor with the file may cancel a pending replace of another account
+func TestReplaceCancelWithFile(t *testing.T) {
+	e := newSyncEnv(t)
+	original := []byte(e.readFile("guide/image.png"))
+	data := []byte("alice's new version")
+	id := newReservationID(t)
+	e.register("alice", replaceItem(id, "guide/image.png", data, original))
+	if code := e.doBody(http.MethodDelete, "/reservations/"+id+"/?sha256="+sha256Hex(data), "bob", "").Code; code != http.StatusNoContent {
+		t.Fatalf("cancel = %d", code)
+	}
+	if r := e.reservation("alice", id); r == nil || r.State != reservations.StateCancelled {
+		t.Errorf("after: %+v", r)
+	}
+	if e.readFile("guide/image.png") != string(original) {
+		t.Error("the file changed")
+	}
+}
+
+// The file was moved and another file is at its old path now: the replace follows the move when
+// the moved file has the base version
+func TestReplaceFollowsRedirect(t *testing.T) {
+	e := newSyncEnv(t)
+	original := []byte(e.readFile("guide/image.png"))
+	e.postMove("alice", collab.MoveRequest{Type: wiki.TypeResource, ID: e.docID("guide/image.png"), Parent: wiki.RootSectionID})
+	e.writeFile("guide/image.png", "another file")
+	e.tm.CreateItemTree()
+	data := []byte("the new version")
+	resID := newReservationID(t)
+	res := e.register("bob", replaceItem(resID, "guide/image.png", data, original))[0]
+	if res.State != reservations.StateRegistered || res.Path != "image.png" || res.KeptBoth != nil {
+		t.Fatalf("register: %+v", res.Result)
+	}
+	e.upload("bob", resID, data)
+	if e.readFile("image.png") != string(data) || e.readFile("guide/image.png") != "another file" {
+		t.Error("the moved file was not the one replaced")
+	}
+}

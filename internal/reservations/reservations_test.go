@@ -2,11 +2,13 @@ package reservations
 
 import (
 	"crypto/sha256"
+	"database/sql"
 	"encoding/hex"
 	"errors"
 	"os"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -654,5 +656,48 @@ func TestStoreAdoptedFails(t *testing.T) {
 	e.m.mu.Unlock()
 	if stored != nil {
 		t.Error("the reservation is kept in memory without its row")
+	}
+}
+
+// A database of schema version 3 with a pending file registration opens as version 4: the
+// registration is a create that holds its path (its received bytes are reset: there is no
+// partial file)
+func TestMigrationFromV3(t *testing.T) {
+	project := wikitest.New(t)
+	stateDir := filepath.Join(project, ".state")
+	if err := os.MkdirAll(stateDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	now := strconv.FormatInt(time.Now().UnixMilli(), 10)
+	db, err := sql.Open("sqlite", "file:"+filepath.Join(stateDir, DatabaseFileName))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range append(slices.Clone(migrations[:3]), "PRAGMA user_version = 3",
+		`INSERT INTO reservations (reservation_id, account_id, type, requested_path, path, state, sha256, size, received, created_at, updated_at)
+		VALUES ('`+id1+`', 'bob', 'resource', 'neu.png', 'neu.png', 'receiving', '`+hashOf([]byte("some bytes"))+`', 10, 4, `+now+`, `+now+`)`) {
+		if _, err = db.Exec(stmt); err != nil {
+			t.Fatalf("%s: %v", stmt, err)
+		}
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs)
+	m, err := open(stateDir, tm, &fakeCollab{actors: map[string]string{}}, Config{PendingDays: 30}, time.Now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	r := m.get(id1)
+	if r == nil || !r.pending() || existingMode(r) != ModeCreate || r.Base != "" || r.Outcome != "" || r.KeptBoth != nil {
+		t.Fatalf("migrated: %+v", r)
+	}
+	if !r.holdsPath() || !m.IsReserved("neu.png") {
+		t.Error("the migrated registration does not hold its path")
+	}
+	var version int
+	if err = m.db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != len(migrations) {
+		t.Errorf("version %d %v", version, err)
 	}
 }

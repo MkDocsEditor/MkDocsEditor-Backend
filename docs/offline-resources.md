@@ -776,9 +776,15 @@ and **Try again**. Others see the failed state until the uploader acts or it exp
 **Replace** (a new version of an existing file, same path and id): `mode: "replace"` with
 `base: {"sha256": "…"}`, the hash of the version the client replaced, and `path` the path at
 which the client knew the file. Clients that do not hold the old bytes download them first. A
-replace takes no `documents`: the links stay as they are. The server finds the file (at `path`,
-or where the redirect table says it moved), hashes it on demand under the tree lock and compares
-at registration and again under the tree lock at the last chunk:
+replace takes no `documents`: the links stay as they are. The path of a replace is not mapped
+through the account's renamed folders (section 6): it names a file that exists, not one the
+client created. The server finds the file at `path` and where the redirect table says it moved:
+when the file at `path` has neither the base nor the new version but the one it moved to has,
+that one is the target. It hashes the files before the tree lock and checks under the lock that
+they did not change since (same file, size and modification time; else it hashes again), at
+registration and again at the last chunk. A file it cannot read answers `rejected` with
+`internal` and stores nothing (register again); at the last chunk the answer is `500` and the
+bytes stay (send the last chunk again):
 
 - the new version is there already → `done` at once;
 - base matches → `registered` with the file's current `path` and `id` (`renamed: true` if it
@@ -791,11 +797,12 @@ at registration and again under the tree lock at the last chunk:
   author of its last commit) for the notice. This registration is a new file at the `-2` path:
   it holds that path, and the links stay on the other version;
 - the file is gone (deleted, and no redirect leads to a file) → `registered` with
-  `recreated: true` at the old path (the next free name if something else is there now), a new
-  file like any other.
+  `recreated: true` at the old path (the next free name if something else is there now, or
+  another registration holds the path), a new file like any other.
 
 At the last chunk the same check runs once more. A file that changed during the upload is kept
-both then, one that was deleted is brought back; the answer of the `PUT` is the resource at its
+both then, one that was deleted is brought back (at the next free name if another registration
+holds the path by now: a replace holds none until then); the answer of the `PUT` is the resource at its
 path, and a repeated registration answers `done` with `keptBoth` or `recreated`. The commit
 message of these two says why the file is not at the replaced path.
 

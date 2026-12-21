@@ -38,6 +38,12 @@ func WriteFileFrom(path string, data io.Reader) error {
 		_ = tmp.Close()
 		return err
 	}
+	// the content is on disk before the rename replaces the old file: a crash leaves the old
+	// version or the new one, never an empty file
+	if err = tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
 	if err = tmp.Close(); err != nil {
 		return err
 	}
