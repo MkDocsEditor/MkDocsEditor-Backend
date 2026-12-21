@@ -4552,7 +4552,12 @@ components:
           format: date-time
         url:
           type: string
-          description: "Path of the page relative to the site root, for example `guide/setup/`"
+          description: |
+            Where MkDocs serves the page, relative to the site root: `guide/setup/`. An
+            `index.md` (or a `README.md` in a folder without `index.md`) is the page of its
+            folder: `guide/`, and `""` for the docs folder itself. With `use_directory_urls: false`
+            in mkdocs.yml: `guide/setup.html`, `guide/index.html`, `index.html`. Segments are
+            URL-escaped.
         title:
           type: string
           description: "The page name as MkDocs shows it: front matter `title`, else the first level-1 heading, else from the file name (docs/page-meta.md)"
