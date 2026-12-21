@@ -637,7 +637,8 @@ later.
 - **Sign-out dialog on web:** "Sync now" runs the upload queue. Web has no background sync of
   pages that are not open (a stored copy syncs only while its page is open), so the unsynced
   pages are listed with their titles as links, "Open to sync", instead of being synced by the
-  dialog. A headless sync of unsynced stored copies (one short-lived session per copy) would
+  dialog. The dialog closes once the queue is empty and no unsynced pages remain; otherwise it
+  stays open with the "Open to sync" links. A headless sync of unsynced stored copies (one short-lived session per copy) would
   cost about 1 day more and is left out of W1a.
   `sync/idb.ts` gets support for several stores per database (today one store, version 1),
   with a version upgrade of `mkdocseditor-wiki`.
