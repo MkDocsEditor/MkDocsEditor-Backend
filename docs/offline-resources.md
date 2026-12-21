@@ -332,9 +332,10 @@ Creating a page goes local-first on both clients, online too ("New page…" no l
   one case where a client creates `content`: the server adopts the whole history as a new
   lineage, so there is no second `content` to conflict with.
 - **The page template** (front matter with the title) is specified in [page-meta.md](page-meta.md)
-  and implemented twice: in the shared renderer bundle (`markdown/frontMatter.ts`), used by both
-  clients, and in Go (`wiki.newDocumentContent`), used by the server's MCP tools. A shared test
-  fixture keeps the two equal.
+  and implemented three times: TypeScript in the web repo (`markdown/frontMatter.ts`), Kotlin on
+  Android (the renderer bundle runs only inside the preview WebView, which "New page…" in the
+  file browser does not have), and Go (`wiki.newDocumentContent`) for the server's MCP tools. A
+  shared fixture, a JSON file of inputs and expected outputs, is read by all three test suites.
 - It stores the document under the local id `local:<reservationId>`, with a placeholder epoch
   `local:<reservationId>` (the stores persist only copies with an epoch) that is never sent in
   `hello`, and `serverHeads = []`. No document websocket opens for a `local:` id, and the text
@@ -369,9 +370,10 @@ the text and lose the adopted history):
    heads of the bytes it adopted first, and the edits in between must stay unsynced. The client
    checks that its document contains those heads (`getHeads`/`hasHeads`); if not, that is an
    error, and it does not connect;
-2. re-key the stored copy from `local:<reservationId>` to the final id, like a move (Android
-   `FileDocumentStore.move` and the `onDocumentRenamed` path of the editor, web
-   `sync/rekey.ts` `rekeyStoredCopy` and `onMoved`);
+2. re-key the copy from `local:<reservationId>` to the final id, like a move. **A page that is
+   open is re-keyed through its live session**, never behind it in the store: the session holds
+   the newest edits and persists with its own id, epoch and heads, so a store-only re-key would
+   be overwritten by its next save under the local id. Details per client in sections 19 and 20;
 3. only then connect the document websocket. Edits made after the adopted state are ordinary
    unsynced changes on top of it and sync normally. A client never connects a page whose copy
    still has the placeholder epoch.
@@ -662,8 +664,15 @@ Written with the Android session. Paths: `app/…` = `app/src/main/java/de/marku
   stored by `FileDocumentStore` under `local:<reservationId>` (stored under its SHA-256, since it
   does not match `SAFE_NAME`). The editor runs local-only for `local:` ids (no websocket).
   `LocalCopyRedirects.followAll` and `UploadUnsyncedChanges` skip `local:` ids. After
-  registration: section 7 "After the answer", with `FileDocumentStore.move` and the
-  `onDocumentRenamed` path of `CodeEditorViewModel`.
+  registration (section 7 "After the answer"): a page that is not open (`OpenDocuments`) gets
+  epoch and `serverHeads` written into its stored copy and is moved with
+  `FileDocumentStore.move`. An open page gets the answer through its session,
+  `adoptRegistration(finalId, epoch, serverHeads)`: the session sets epoch and `serverHeads` of
+  its local copy, switches its `documentId` as `onDocumentRenamed` does (`CodeEditorViewModel`
+  follows), moves its stored copy and persists; only then does the `ConnectGate` let it open the
+  websocket. Local pages are indexed in the text cache like any page (a `DocumentEntity` and
+  `DocumentContentEntity` under `local:<reservationId>`, since search runs over
+  `DataRepository.find`) and re-keyed with it.
 - **uuid:** `StoredDocument` gets a nullable `uuid`, filled from `initial-content`; until then
   `documents[]` uses id + epoch.
 - **Insert:** `UploadFilesUseCase` splits into *stage* and *send*; the direct upload goes. The
@@ -699,7 +708,10 @@ Written with the Android session. Paths: `app/…` = `app/src/main/java/de/marku
   "Remove from page" exists only in the editor, on the image.
 - **Sign-out** (`AccountViewModel.signOut`, revoking the own session,
   `BackendConfigEditViewModel.signOut`) deletes nothing, as today, after the informing dialog of
-  section 16. **Removing a server** (`WikiScope.forget(backendId, origin)`) deletes its staged
+  section 16. Another account's items live in that account's own scope (its ObjectBox store and
+  `pending-<directory>`); the count opens those scopes read-only, as `WikiScope.unsyncedPages()`
+  does for server removal, and discarding deletes the records and blobs there (in EXISTING
+  filtered by origin and account). **Removing a server** (`WikiScope.forget(backendId, origin)`) deletes its staged
   records and blobs (in EXISTING only that origin's), behind the dialog that counts
   `unsyncedPages()` and staged items; `deleteUnused()` also removes `pending-<directory>` folders
   of unused scopes.
@@ -813,11 +825,11 @@ ignore unknown event types and the new `uuid` field. The two routes go once both
 | A1 | Android | resource store per server scope, prefetch work and settings |
 | A2a | Android | staging store, stage/send split (direct upload goes), worker, gate |
 | A2b | Android | merged tree, placeholders, uploads screen with notices, `reservations-changed`, sign-out and removal dialogs |
-| A3 | Android | pages and folders created offline, `uuid` in `StoredDocument` |
+| A3 | Android | pages and folders created offline, the page template in Kotlin, `adoptRegistration` for open pages, `uuid` in `StoredDocument` |
 | A4 | Android | replace and delete offline |
 | W1a | web | `mkdocseditor-uploads`, stage/send split, runner + gate, overlay for own items, Files panel and folder states, sign-out dialog |
 | W1b | web | others' pending items: `GET /reservations/`, `reservations-changed`, placeholders, notices |
-| W2 | web | pages and folders created offline, the page template in the renderer bundle, `uuid` in stored copies |
+| W2 | web | pages and folders created offline, the page template in TypeScript, `uuid` in stored copies |
 | W3 | web | replace and delete offline |
 
 **B1 and B2 deploy together** (B1 alone has no answer to a rename), before A2a and W1a. B3 before
