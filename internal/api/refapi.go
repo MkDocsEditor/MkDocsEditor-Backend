@@ -77,6 +77,11 @@ type (
 		Resources []*wiki.Resource `json:"resources"`
 	}
 
+	// LinkedResources is the answer of GET /references/resources/
+	LinkedResources struct {
+		Resources []*references.LinkedResource `json:"resources"`
+	}
+
 	// LinkResult is the answer of GET /link/
 	LinkResult struct {
 		Destination string              `json:"destination"`
@@ -203,6 +208,11 @@ func (rs *RestService) getUnusedResources(c *echo.Context) error {
 		result.Resources = []*wiki.Resource{}
 	}
 	return c.JSONPretty(http.StatusOK, result, jsonIndent)
+}
+
+// GET /references/resources/: the resources pages link to, for prefetching
+func (rs *RestService) getLinkedResources(c *echo.Context) error {
+	return c.JSONPretty(http.StatusOK, &LinkedResources{Resources: rs.refs.Snapshot().LinkedResources()}, jsonIndent)
 }
 
 // GET /link/?from=&to=&anchor=

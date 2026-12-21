@@ -3990,6 +3990,26 @@ paths:
         "401":
           $ref: "#/components/responses/Unauthorized"
 
+  /references/resources/:
+    get:
+      summary: "Resources that pages link to"
+      description: |
+        Every resource at least one page links to, from the reference index, with the number of
+        linking pages and the newest modification time among them. Sorted by that time, newest
+        first, then by path: clients that keep files offline download them in this order
+        (docs/offline-resources.md section 18). Values of `mkdocs.yml` do not count.
+      operationId: getLinkedResources
+      tags: [ References ]
+      responses:
+        "200":
+          description: "The linked resources"
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/LinkedResources"
+        "401":
+          $ref: "#/components/responses/Unauthorized"
+
   /link/:
     get:
       summary: "The link destination from a document to an item"
@@ -5382,6 +5402,30 @@ components:
           type: array
           items:
             $ref: "#/components/schemas/Resource"
+
+    LinkedResources:
+      type: object
+      required: [ resources ]
+      properties:
+        resources:
+          type: array
+          items:
+            $ref: "#/components/schemas/LinkedResource"
+
+    LinkedResource:
+      description: "A resource with the pages that link to it"
+      allOf:
+        - $ref: "#/components/schemas/Resource"
+        - type: object
+          required: [ pages, lastPageModtime ]
+          properties:
+            pages:
+              type: integer
+              description: "Number of pages that link to the resource"
+            lastPageModtime:
+              type: string
+              format: date-time
+              description: "The newest modification time of these pages"
 
     LinkResult:
       type: object

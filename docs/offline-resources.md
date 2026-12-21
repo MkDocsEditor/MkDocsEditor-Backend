@@ -850,8 +850,10 @@ them.
 ## 18. Offline reading: prefetch
 
 **Backend:** `GET /references/resources/` lists every resource linked from at least one page, with
-`id`, `path`, `filesize`, `modtime`, `kind`, `thumbnail`, `model` and the number of linking pages,
-from the reference index ([references.md](references.md) section 4).
+`id`, `path`, `filesize`, `modtime`, `kind`, `thumbnail`, `model` (all fields of a resource) and the
+number of linking pages (`pages`), from the reference index ([references.md](references.md)
+section 4). `lastPageModtime` is the newest modification time of those pages; the list is sorted
+by it, newest first, then by path, so a client downloads the files of the newest pages first.
 
 **Android:**
 

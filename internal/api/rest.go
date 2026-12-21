@@ -370,6 +370,7 @@ func (rs *RestService) registerContentRoutes(echoRest *echo.Echo) {
 	echoRest.GET(EndpointPathAlive, rs.isAlive)
 	echoRest.GET("/references/broken/", rs.getBrokenReferences)
 	echoRest.GET("/references/unused-resources/", rs.getUnusedResources)
+	echoRest.GET("/references/resources/", rs.getLinkedResources)
 	echoRest.GET("/link/", rs.getLink)
 	echoRest.POST("/move/", rs.postMove)
 	echoRest.GET("/moved/", rs.getMovedList)
