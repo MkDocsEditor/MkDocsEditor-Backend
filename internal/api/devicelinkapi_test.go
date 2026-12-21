@@ -38,6 +38,9 @@ func TestServerInfo(t *testing.T) {
 	if strings.Contains(string(r.body), "markus") {
 		t.Error("server info mentions an account")
 	}
+	if info.MaxUploadBytes != defaultMaxUploadBytes {
+		t.Errorf("maxUploadBytes = %d, want the default %d", info.MaxUploadBytes, defaultMaxUploadBytes)
+	}
 
 	e.setupAdmin()
 	r = e.app().do(http.MethodGet, "/server-info/", nil)
@@ -63,6 +66,18 @@ func TestServerInfo(t *testing.T) {
 	r.json(t, &info)
 	if info.Name != "Dev Wiki" || !info.AuthDisabled || len(info.LoginMethods) != 0 {
 		t.Errorf("server info without auth = %s", r.body)
+	}
+}
+
+// GET /server-info/ reports server.maxUploadBytes when it is set
+func TestServerInfoMaxUploadBytes(t *testing.T) {
+	e := newAccountEnv(t, func(c *configuration.Configuration) { c.Server.MaxUploadBytes = 12345 })
+	r := e.app().do(http.MethodGet, "/server-info/", nil)
+	expect(t, r, http.StatusOK, "")
+	var info ServerInfoResponse
+	r.json(t, &info)
+	if info.MaxUploadBytes != 12345 {
+		t.Errorf("maxUploadBytes = %d, want 12345", info.MaxUploadBytes)
 	}
 }
 
