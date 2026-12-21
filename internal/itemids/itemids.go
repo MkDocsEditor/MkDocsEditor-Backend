@@ -69,8 +69,6 @@ const (
 
 	// MissingGrace is how long a vanished item stays a candidate before it becomes a tombstone
 	MissingGrace = 10 * time.Minute
-	// OpLifetime is how long an operation may stay in pending_ops before a build drops it
-	OpLifetime = time.Minute
 )
 
 var (
@@ -112,6 +110,7 @@ CREATE TABLE pending_ops (
 	account_id TEXT NOT NULL DEFAULT '',
 	origin     TEXT NOT NULL DEFAULT '',
 	applied    INTEGER NOT NULL DEFAULT 0,
+	made_row   INTEGER NOT NULL DEFAULT 0,
 	created_at INTEGER NOT NULL
 );
 
@@ -193,9 +192,10 @@ type Op struct {
 	applied   bool
 	ended     bool
 	// moved are the rows an applied move changed; madeRow is true when an applied create
-	// made a new row
+	// made a new row, prev is the row an applied create took over (a retry of the same id)
 	moved   []movedRow
 	madeRow bool
+	prev    *row
 }
 
 // Registry maps the ids of items to their paths
@@ -215,10 +215,13 @@ type Registry struct {
 	startup      bool
 	startupMoves []Move
 	// pending are the rows and history rows not written yet; dropHistory the ops whose
-	// history rows must be deleted
+	// history rows must be deleted; opStates the applied flags of ops and dropOps the ended ops,
+	// written in the same transaction as the rows
 	pending        map[string]*row
 	pendingHistory []historyRow
 	dropHistory    []int64
+	opStates       map[int64]*Op
+	dropOps        []int64
 	needsSeed      bool
 	// hasHistory is true once anything moved
 	hasHistory bool
@@ -298,7 +301,8 @@ func open(stateDir string, now func() time.Time) (*Registry, error) {
 	_ = f.Close()
 
 	q := url.Values{}
-	for _, p := range []string{"journal_mode(WAL)", "synchronous(NORMAL)", "busy_timeout(5000)"} {
+	// FULL: a committed id must survive a power loss, the files it names are written durably too
+	for _, p := range []string{"journal_mode(WAL)", "synchronous(FULL)", "busy_timeout(5000)"} {
 		q.Add("_pragma", p)
 	}
 	q.Set("_txlock", "immediate")
@@ -307,7 +311,17 @@ func open(stateDir string, now func() time.Time) (*Registry, error) {
 		return nil, err
 	}
 	r := &Registry{dir: stateDir, db: db, now: now, rows: map[string]*row{}, atPath: map[string]*row{},
-		ops: map[int64]*Op{}, startup: true, pending: map[string]*row{}, needsSeed: !markerExists}
+		ops: map[int64]*Op{}, startup: true, pending: map[string]*row{}, opStates: map[int64]*Op{}, needsSeed: !markerExists}
+	var version int
+	if err = db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("%s: %w", dbPath, err)
+	}
+	if version == 0 && markerExists {
+		// an empty file where the seeded registry was
+		_ = db.Close()
+		return nil, ErrLost
+	}
 	if err = migrate(db); err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("%s: %w", dbPath, err)
@@ -378,19 +392,19 @@ func (r *Registry) load() error {
 		return err
 	}
 	r.hasHistory = n > 0
-	ops, err := r.db.Query("SELECT op_id, kind, type, id, old_path, new_path, account_id, origin, applied, created_at FROM pending_ops")
+	ops, err := r.db.Query("SELECT op_id, kind, type, id, old_path, new_path, account_id, origin, applied, made_row, created_at FROM pending_ops")
 	if err != nil {
 		return err
 	}
 	defer func() { _ = ops.Close() }()
 	for ops.Next() {
 		op := &Op{}
-		var applied int
+		var applied, madeRow int
 		var created int64
-		if err = ops.Scan(&op.id, &op.Kind, &op.Type, &op.ItemID, &op.OldPath, &op.NewPath, &op.AccountID, &op.Origin, &applied, &created); err != nil {
+		if err = ops.Scan(&op.id, &op.Kind, &op.Type, &op.ItemID, &op.OldPath, &op.NewPath, &op.AccountID, &op.Origin, &applied, &madeRow, &created); err != nil {
 			return err
 		}
-		op.applied, op.created = applied != 0, time.UnixMilli(created)
+		op.applied, op.madeRow, op.created = applied != 0, madeRow != 0, time.UnixMilli(created)
 		r.ops[op.id] = op
 	}
 	return ops.Err()
@@ -615,7 +629,7 @@ func (r *Registry) knownRowLocked(id string) *row {
 // flushLocked writes the pending rows and history in one transaction. On error they stay
 // pending and are written with the next change. Caller holds mu.
 func (r *Registry) flushLocked() {
-	if len(r.pending) == 0 && len(r.pendingHistory) == 0 && len(r.dropHistory) == 0 {
+	if len(r.pending) == 0 && len(r.pendingHistory) == 0 && len(r.dropHistory) == 0 && len(r.opStates) == 0 && len(r.dropOps) == 0 {
 		return
 	}
 	if err := r.writeLocked(); err != nil {
@@ -623,9 +637,7 @@ func (r *Registry) flushLocked() {
 		metrics.ItemRegistryWriteErrors.Inc()
 		return
 	}
-	r.pending = map[string]*row{}
-	r.pendingHistory = nil
-	r.dropHistory = nil
+	r.clearPendingLocked()
 }
 
 func (r *Registry) writeLocked() error {
@@ -675,5 +687,23 @@ func (r *Registry) writeLocked() error {
 			return err
 		}
 	}
+	// the applied flags with the rows they stand for: a start never sees one without the other
+	for id, op := range r.opStates {
+		if _, err = tx.ExecContext(ctx, "UPDATE pending_ops SET applied = ?, made_row = ? WHERE op_id = ?", boolInt(op.applied), boolInt(op.madeRow), id); err != nil {
+			return err
+		}
+	}
+	for _, id := range r.dropOps {
+		if _, err = tx.ExecContext(ctx, "DELETE FROM pending_ops WHERE op_id = ?", id); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
+}
+
+func boolInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }

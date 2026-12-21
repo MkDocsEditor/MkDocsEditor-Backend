@@ -9,11 +9,10 @@ info:
     The websocket protocol (Automerge sync, presence, close codes) is specified in
     [docs/sync-protocol.md](https://github.com/MkDocsEditor/MkDocsEditor-Backend/blob/master/docs/sync-protocol.md).
 
-    All paths also work without the trailing slash. Ids of sections, documents and
-    resources are derived from their path, so they change when an item (or a section
-    above it) is renamed or moved. Old ids keep resolving through redirects, see
-    [docs/references.md](https://github.com/MkDocsEditor/MkDocsEditor-Backend/blob/master/docs/references.md)
-    section 7. The root section has the id `root`.
+    All paths also work without the trailing slash. Sections, documents and resources keep
+    their id for as long as they exist: a rename or a move does not change it, see
+    [docs/stable-ids.md](https://github.com/MkDocsEditor/MkDocsEditor-Backend/blob/master/docs/stable-ids.md).
+    The id of a deleted item is never given to another item. The root section has the id `root`.
 
     Accounts, sessions and the login flows are specified in
     [docs/auth.md](https://github.com/MkDocsEditor/MkDocsEditor-Backend/blob/master/docs/auth.md).
@@ -5492,14 +5491,17 @@ components:
 
     MovedItem:
       type: object
-      required: [ type, oldId, newId, oldPath, newPath ]
+      required: [ type, id, oldId, newId, oldPath, newPath ]
       properties:
         type:
           type: string
           enum: [ section, document, resource ]
+        id:
+          type: string
+          description: "The id of the item, which the move does not change"
         oldId:
           type: string
-          description: "The id of the item, which the move does not change; deprecated, goes once no client reads it (docs/stable-ids.md, B5)"
+          description: "Equal to `id`; deprecated, goes once no client reads it (docs/stable-ids.md, B5)"
         newId:
           type: string
           description: "Equal to `oldId`; deprecated like it"
@@ -5522,16 +5524,19 @@ components:
 
     MoveResult:
       type: object
-      required: [ dryRun, type, oldId, newId, oldPath, newPath, moved, documents, config ]
+      required: [ dryRun, type, id, oldId, newId, oldPath, newPath, moved, documents, config ]
       properties:
         dryRun:
           type: boolean
         type:
           type: string
           enum: [ section, document, resource ]
+        id:
+          type: string
+          description: "The id of the item, which the move does not change"
         oldId:
           type: string
-          description: "The id of the item, which the move does not change; deprecated (docs/stable-ids.md, B5)"
+          description: "Equal to `id`; deprecated (docs/stable-ids.md, B5)"
         newId:
           type: string
           description: "Equal to `oldId`; deprecated like it"

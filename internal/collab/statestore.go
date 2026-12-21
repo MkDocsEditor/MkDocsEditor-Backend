@@ -537,10 +537,19 @@ func (s *StateStore) Move(oldPath string, newPath string) error {
 // Archive moves the state of the document at relPath, or of every document below it for a
 // folder, into the deleted folder
 func (s *StateStore) Archive(relPath string) error {
+	return s.archive(func(p string) bool { return wiki.IsInside(p, relPath) })
+}
+
+// ArchiveOne moves the state of the document at relPath into the deleted folder, not those below
+func (s *StateStore) ArchiveOne(relPath string) error {
+	return s.archive(func(p string) bool { return p == relPath })
+}
+
+func (s *StateStore) archive(match func(p string) bool) error {
 	s.lock.Lock()
 	defer s.lock.Unlock()
 	for p, meta := range s.index {
-		if !wiki.IsInside(p, relPath) {
+		if !match(p) {
 			continue
 		}
 		s.bumpLocked(meta.UUID)

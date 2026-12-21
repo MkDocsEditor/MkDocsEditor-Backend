@@ -54,11 +54,11 @@ func TestMoveSection(t *testing.T) {
 
 	// the preview changes nothing
 	preview, _ := e.move(collab.MoveRequest{Type: wiki.TypeSection, ID: guide.ID, Parent: handbuch.ID, DryRun: true}, http.StatusOK)
-	if !preview.DryRun || preview.Item != nil || preview.OldPath != "guide" || preview.NewPath != "Handbuch/guide" || preview.NewID != guide.ID || preview.OldID != guide.ID {
+	if !preview.DryRun || preview.Item != nil || preview.OldPath != "guide" || preview.NewPath != "Handbuch/guide" || preview.NewID != guide.ID || preview.OldID != guide.ID || preview.ID != guide.ID {
 		t.Errorf("preview: %+v", preview)
 	}
 	if len(preview.Moved) != 3 || preview.Moved[0].OldPath != "guide" || preview.Moved[1].NewPath != "Handbuch/guide/image.png" ||
-		preview.Moved[2].OldID != oldSetupID || preview.Moved[2].NewID != oldSetupID {
+		preview.Moved[2].OldID != oldSetupID || preview.Moved[2].NewID != oldSetupID || preview.Moved[2].ID != oldSetupID {
 		t.Errorf("moved: %+v", preview.Moved)
 	}
 	if len(preview.Documents) != 2 {

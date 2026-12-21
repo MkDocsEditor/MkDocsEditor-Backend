@@ -289,7 +289,6 @@ func (r *Registry) writeSeed(rows []*row, history []historyRow) error {
 		return err
 	}
 	r.ops = map[int64]*Op{}
-	r.pending = map[string]*row{}
-	r.pendingHistory = nil
+	r.clearPendingLocked()
 	return nil
 }

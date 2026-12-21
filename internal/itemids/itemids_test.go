@@ -242,14 +242,24 @@ func TestStartupOps(t *testing.T) {
 		t.Error("a dropped operation applied to an external rename")
 	}
 
-	// an operation that hangs is dropped after a minute and does not apply later either
-	if _, err := r.BeginMove(TypeDocument, "c.md", "c2.md", ""); err != nil {
+	// a slow create (a big upload) is applied by a build and stays the server's until it ends,
+	// however long that takes: Finish keeps the item
+	slow, err := r.BeginCreate(TypeResource, "slow.png", NewID(), OriginServer, "")
+	if err != nil {
 		t.Fatal(err)
 	}
-	c.t = c.t.Add(OpLifetime + time.Second)
-	r.Reconcile(entries("a2.md", TypeDocument, "b2.md", TypeDocument, "c.md", TypeDocument, "new.md", TypeDocument))
-	if got := r.Reconcile(entries("a2.md", TypeDocument, "b2.md", TypeDocument, "c2.md", TypeDocument, "new.md", TypeDocument)); got["c2.md"] == ids["c.md"] {
-		t.Error("an expired operation applied")
+	c.t = c.t.Add(10 * time.Minute)
+	withSlow := entries("a2.md", TypeDocument, "b2.md", TypeDocument, "c.md", TypeDocument, "new.md", TypeDocument, "slow.png", TypeResource)
+	if got := r.Reconcile(withSlow); got["slow.png"] != slow.ItemID {
+		t.Fatalf("the build during the create: %v", got)
+	}
+	c.t = c.t.Add(10 * time.Minute)
+	r.Reconcile(withSlow)
+	if err = r.Finish(slow); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.Reconcile(withSlow); got["slow.png"] != slow.ItemID {
+		t.Errorf("after Finish: %v", got)
 	}
 }
 
@@ -311,6 +321,13 @@ func TestOpenRefusals(t *testing.T) {
 	}
 	if _, err := open(dir, c.now); !errors.Is(err, ErrLost) {
 		t.Errorf("lost registry: %v", err)
+	}
+	// an empty file where the registry was
+	if err := os.WriteFile(filepath.Join(dir, DatabaseFileName), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := open(dir, c.now); !errors.Is(err, ErrLost) {
+		t.Errorf("empty registry: %v", err)
 	}
 	// the rebuild starts anew
 	if err := PrepareRebuild(dir); err != nil {
@@ -471,5 +488,75 @@ func TestWriteFailureIsRetried(t *testing.T) {
 	r = openTest(t, dir, c)
 	if got := r.Reconcile(entries("x.md", TypeDocument)); got["x.md"] != ids["x.md"] {
 		t.Error("the id was lost")
+	}
+}
+
+// The applied flag of an op is written with the rows: a crash after a failed write finds neither,
+// and the start applies the op that is on disk
+func TestAppliedFlagCrashWindow(t *testing.T) {
+	c := &clock{time.Unix(1000, 0)}
+	dir := t.TempDir()
+	r := openTest(t, dir, c)
+	ids := r.Reconcile(entries("a.md", TypeDocument))
+	if _, err := r.BeginMove(TypeDocument, "a.md", "b.md", ""); err != nil {
+		t.Fatal(err)
+	}
+	db := r.db
+	broken, err := sql.Open("sqlite", "file:"+filepath.Join(t.TempDir(), "x.db")+"?mode=ro")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.db = broken
+	r.Reconcile(entries("b.md", TypeDocument))
+	_ = broken.Close()
+	// the crash: nothing more is written
+	_ = db.Close()
+
+	r = openTest(t, dir, c)
+	if got := r.Reconcile(entries("b.md", TypeDocument)); got["b.md"] != ids["a.md"] {
+		t.Errorf("after the crash: %v, want the id %s", got, ids["a.md"])
+	}
+}
+
+// Cancelling a create that took over a known id (a retry) puts the row back as it was
+func TestCancelOfARetryRestoresTheRow(t *testing.T) {
+	c := &clock{time.Unix(1000, 0)}
+	r := openTest(t, t.TempDir(), c)
+	r.Reconcile(entries())
+	id := NewID()
+	op, err := r.BeginCreate(TypeResource, "a.png", id, OriginReservation, "acc")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = r.Finish(op); err != nil {
+		t.Fatal(err)
+	}
+	r.Reconcile(entries("a.png", TypeResource))
+
+	// live at a.png: a failed retry at b.png leaves it there
+	retry, _ := r.BeginCreate(TypeResource, "b.png", id, OriginReservation, "acc")
+	if err = r.Apply(retry); err != nil {
+		t.Fatal(err)
+	}
+	r.Cancel(retry)
+	if p, _, ok := r.Path(id); !ok || p != "a.png" {
+		t.Errorf("after the cancelled retry: %q %v", p, ok)
+	}
+
+	// deleted: a failed retry leaves it deleted
+	del, _ := r.BeginDelete(TypeResource, "a.png")
+	if err = r.Finish(del); err != nil {
+		t.Fatal(err)
+	}
+	retry, _ = r.BeginCreate(TypeResource, "c.png", id, OriginReservation, "acc")
+	if err = r.Apply(retry); err != nil {
+		t.Fatal(err)
+	}
+	r.Cancel(retry)
+	if p, _, ok := r.Path(id); ok {
+		t.Errorf("a deleted item came back: %q", p)
+	}
+	if !r.Exists(id) {
+		t.Error("the tombstone is gone")
 	}
 }

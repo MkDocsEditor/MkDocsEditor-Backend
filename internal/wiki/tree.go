@@ -149,6 +149,9 @@ type TreeManager struct {
 	mkdocs   configuration.MkDocsConfiguration
 	// registry gives every item its stable id, see docs/stable-ids.md
 	registry *itemids.Registry
+	// afterDiskChange runs between the disk change of a create or delete and its registry
+	// update, for tests (SetAfterDiskChange)
+	afterDiskChange func()
 	// tree is the current snapshot, nil before the first build
 	tree *treeSnapshot
 
@@ -613,11 +616,20 @@ func (tm *TreeManager) WriteNewItem(itemType string, relPath string, id string, 
 		tm.registry.Cancel(op)
 		return err
 	}
+	if tm.afterDiskChange != nil {
+		tm.afterDiskChange()
+	}
 	if err = tm.registry.Finish(op); err != nil {
 		// the item is there: the next build gives it a new id
 		log.Printf("Unable to record the id of the new item %s: %v", relPath, err)
 	}
 	return nil
+}
+
+// SetAfterDiskChange sets a function that runs between the disk change of a create or delete
+// and its registry update, with fsLock held. For tests: a tree build there must keep the ids.
+func (tm *TreeManager) SetAfterDiskChange(f func()) {
+	tm.afterDiskChange = f
 }
 
 // createItem is WriteNewItem for a creation of the server. Caller holds fsLock.
@@ -774,6 +786,9 @@ func (tm *TreeManager) DeleteItemIf(id string, itemType string, check func(absPa
 	if err = os.RemoveAll(path); err != nil {
 		tm.registry.Cancel(op)
 		return false, err
+	}
+	if tm.afterDiskChange != nil {
+		tm.afterDiskChange()
 	}
 	if err = tm.registry.Finish(op); err != nil {
 		log.Printf("Unable to record the deletion of %s in the item registry: %v", path, err)

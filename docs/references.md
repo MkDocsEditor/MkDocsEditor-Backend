@@ -42,9 +42,9 @@ Goals:
 - **Path:** the path of an item relative to the docs folder, `/` separated, without a
   leading or trailing slash. The root section has the path `""`. Examples:
   `guide/setup.md`, `guide/img/logo.png`, `guide`.
-- **Id:** the REST id of an item. It is derived from the path (as it always was), so it
-  changes when the item or a section above it is moved or renamed. The root section has
-  the id `root`.
+- **Id:** the REST id of an item. It is assigned once and stays through moves and renames
+  ([stable-ids.md](stable-ids.md)); the id of a deleted item is never given to another one.
+  The root section has the id `root`.
 - **Reference:** a place in a document that points to an item: a link, an image, a
   reference definition or an HTML attribute.
 - **Destination:** the text of a reference that names the target, exactly as written,
@@ -270,19 +270,20 @@ The same object for the preview and the real move (`200`):
 {
   "dryRun": false,
   "type": "section",
+  "id": "4108…",
   "oldId": "4108…",
-  "newId": "9921…",
+  "newId": "4108…",
   "oldPath": "guide",
   "newPath": "Handbuch/guide",
-  "item": { "type": "section", "id": "9921…", "name": "guide", "path": "Handbuch/guide", "index": "", "subsections": [], "documents": [], "resources": [] },
+  "item": { "type": "section", "id": "4108…", "name": "guide", "path": "Handbuch/guide", "index": "", "subsections": [], "documents": [], "resources": [] },
   "moved": [
-    { "type": "section",  "oldId": "4108…", "newId": "9921…", "oldPath": "guide",          "newPath": "Handbuch/guide" },
-    { "type": "document", "oldId": "577…",  "newId": "130…",  "oldPath": "guide/setup.md", "newPath": "Handbuch/guide/setup.md" }
+    { "type": "section",  "id": "4108…", "oldId": "4108…", "newId": "4108…", "oldPath": "guide",          "newPath": "Handbuch/guide" },
+    { "type": "document", "id": "577…",  "oldId": "577…",  "newId": "577…",  "oldPath": "guide/setup.md", "newPath": "Handbuch/guide/setup.md" }
   ],
   "documents": [
     {
       "documentId": "577…",
-      "newDocumentId": "130…",
+      "newDocumentId": "577…",
       "path": "guide/setup.md",
       "newPath": "Handbuch/guide/setup.md",
       "edits": [
@@ -306,9 +307,12 @@ The same object for the preview and the real move (`200`):
 }
 ```
 
+- `id`: the id of the moved item, which stays. `oldId` and `newId` (also in `moved`) and
+  `newDocumentId` are equal to it; they are deprecated and go once no client reads them
+  (stable-ids.md, B5).
 - `item`: the item after the move (absent in a dry run).
-- `moved`: every item whose id changes: the item and, for a section, everything inside
-  it, sorted by old path. Clients use it to update open editors, tabs and caches.
+- `moved`: every item whose path changes: the item and, for a section, everything inside
+  it, sorted by old path. Clients use it to update the paths they show; ids stay.
 - `documents`: every document whose text changes, sorted by new path, with the changed
   lines before and after (whole lines, 1-based line numbers of the text before the
   move). A document that only moves without text changes is not listed here.

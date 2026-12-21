@@ -221,6 +221,188 @@ func TestItemIDsBuildDuringMove(t *testing.T) {
 	}
 }
 
+// A tree build between the disk change of a create or delete and its registry update keeps the
+// id of the server: an API create, a delete, a file completion and an adoption get no external id
+func TestItemIDsBuildDuringWrites(t *testing.T) {
+	e := newSyncEnv(t)
+	builds := 0
+	e.tm.SetAfterDiskChange(func() {
+		builds++
+		e.tm.CreateItemTree()
+	})
+	notExternal := func(what string, id string) {
+		t.Helper()
+		if origin, _, ok := e.tm.Registry().Origin(id); !ok || origin == itemids.OriginExternal {
+			t.Errorf("%s: origin %q %v", what, origin, ok)
+		}
+	}
+
+	rec := e.doBody(http.MethodPost, "/document/", "alice", `{"parent":"root","name":"neu"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("create: %d", rec.Code)
+	}
+	var d wiki.Document
+	if err := json.Unmarshal(rec.bytes(), &d); err != nil {
+		t.Fatal(err)
+	}
+	if e.docID("neu.md") != d.ID {
+		t.Errorf("created: %s, answered %s", e.docID("neu.md"), d.ID)
+	}
+	notExternal("create", d.ID)
+
+	if rec = e.doBody(http.MethodDelete, "/document/"+d.ID+"/", "alice", ""); rec.Code != http.StatusOK {
+		t.Fatalf("delete: %d", rec.Code)
+	}
+	if e.tm.Registry().Exists(d.ID) == false {
+		t.Error("the deleted id has no tombstone")
+	}
+	if _, _, ok := e.tm.Registry().Path(d.ID); ok {
+		t.Error("the deleted id is live")
+	}
+
+	data := []byte("upload")
+	resID := newReservationID(t)
+	e.register("bob", fileItem(resID, "upload.png", data))
+	if rec, _ := e.putContent("bob", resID, "", data); rec.Code != http.StatusCreated {
+		t.Fatalf("upload: %d %s", rec.Code, rec.Body.String())
+	}
+	notExternal("completion", e.docID("upload.png"))
+
+	b := newTestClient(t, e, "bob")
+	page := e.register("bob", pageItem(newReservationID(t), "offline.md", newClientPage(t, b.actorID, "# Offline\n")))[0]
+	if page.State != "done" {
+		t.Fatalf("adoption: %+v", page.Result)
+	}
+	notExternal("adoption", page.ID)
+	if builds < 4 {
+		t.Errorf("only %d builds ran during the writes", builds)
+	}
+}
+
+// A missing row does not hold its path: an API move and a folder registration into it succeed
+// and the missing row becomes a tombstone
+func TestItemIDsMissingRowGivesWay(t *testing.T) {
+	e := newSyncEnv(t)
+	image := e.docID("guide/image.png")
+	if err := os.Remove(filepath.Join(e.project, "docs", "guide", "image.png")); err != nil {
+		t.Fatal(err)
+	}
+	e.tm.CreateItemTree()
+	e.writeFile("other.png", "other")
+	e.tm.CreateItemTree()
+	other := e.docID("other.png")
+	e.postMove("alice", collab.MoveRequest{Type: wiki.TypeResource, ID: other, Parent: e.docID("guide"), Name: "image.png"})
+	if e.docID("guide/image.png") != other {
+		t.Error("the moved file does not have its id")
+	}
+	if _, _, ok := e.tm.Registry().Path(image); ok || !e.tm.Registry().Exists(image) {
+		t.Error("the missing row is not a tombstone")
+	}
+
+	if err := os.Mkdir(filepath.Join(e.project, "docs", "fotos"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e.tm.CreateItemTree()
+	fotos := e.docID("fotos")
+	if err := os.Remove(filepath.Join(e.project, "docs", "fotos")); err != nil {
+		t.Fatal(err)
+	}
+	e.tm.CreateItemTree()
+	r := e.register("bob", folderItem(newReservationID(t), "fotos"))[0]
+	if r.State != "done" || e.docID("fotos") == fotos {
+		t.Errorf("folder registration: %+v", r.Result)
+	}
+	if _, _, ok := e.tm.Registry().Path(fotos); ok || !e.tm.Registry().Exists(fotos) {
+		t.Error("the missing folder row is not a tombstone")
+	}
+}
+
+// openSession archives an active state that belongs to another item: the page starts a new
+// lineage with the text of its file
+func TestItemIDsMismatchedStateIsArchived(t *testing.T) {
+	e := newSyncEnv(t)
+	a := newTestClient(t, e, "alice")
+	id := e.docID("guide/setup.md")
+	a.connect(id)
+	a.appendText("Text.\n")
+	eventually(t, "file", func() bool { return strings.HasSuffix(e.readFile("guide/setup.md"), "Text.\n") })
+	a.disconnect()
+	epoch := a.epoch
+	e.stop()
+	e.setSidecarItemID("guide/setup.md", "another-item")
+	e.start()
+	a.connect(id)
+	if a.epoch == epoch {
+		t.Error("the state of another item was used")
+	}
+	if !strings.HasSuffix(a.text(), "Text.\n") {
+		t.Errorf("text %q", a.text())
+	}
+	if meta, ok := e.sidecars()["guide/setup.md"]; !ok || meta.ItemID != id {
+		t.Errorf("the new state: %+v", meta)
+	}
+}
+
+// setSidecarItemID rewrites the item id in the sidecar of the active state at a path
+func (e *syncEnv) setSidecarItemID(rel string, itemID string) {
+	e.t.Helper()
+	files, err := filepath.Glob(filepath.Join(e.stateDir, "documents", "*.json"))
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	for _, f := range files {
+		data, err := os.ReadFile(f)
+		if err != nil {
+			e.t.Fatal(err)
+		}
+		var meta map[string]any
+		if json.Unmarshal(data, &meta) != nil || meta["path"] != rel {
+			continue
+		}
+		meta["itemId"] = itemID
+		if data, err = json.Marshal(meta); err != nil {
+			e.t.Fatal(err)
+		}
+		if err = os.WriteFile(f, data, 0o600); err != nil {
+			e.t.Fatal(err)
+		}
+		return
+	}
+	e.t.Fatalf("no sidecar for %s", rel)
+}
+
+// A crash during the seed (before items.migrated) seeds again at the next start with the same
+// ids and path history
+func TestItemIDMigrationAfterACrash(t *testing.T) {
+	e := newSyncEnv(t)
+	e.stop()
+	e.toPreRegistry()
+	redirects := []map[string]any{{"time": time.Unix(100, 0), "type": "resource", "oldPath": "guide/old.png", "newPath": "guide/image.png"}}
+	data, _ := json.Marshal(redirects)
+	if err := os.WriteFile(filepath.Join(e.stateDir, "redirects.json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	e.start()
+	ids := map[string]string{}
+	for _, rel := range []string{"guide", "guide/setup.md", "index.md", "guide/image.png"} {
+		ids[rel] = e.docID(rel)
+	}
+	e.stop()
+	// the crash: the registry is written, the marker is not
+	if err := os.Remove(filepath.Join(e.stateDir, itemids.MigratedMarker)); err != nil {
+		t.Fatal(err)
+	}
+	e.start()
+	for rel, id := range ids {
+		if got := e.docID(rel); got != id {
+			t.Errorf("%s: %s, before %s", rel, got, id)
+		}
+	}
+	if item, ok := e.ss.MovedFrom("guide/old.png"); !ok || item.Path != "guide/image.png" {
+		t.Errorf("the path history: %+v %v", item, ok)
+	}
+}
+
 // A crash between the rename of a move and the rest of it: the next start applies the move to
 // the registry and moves the Automerge state to the page; a move that did not reach the disk is
 // dropped
@@ -234,9 +416,15 @@ func TestItemIDsCrashDuringMove(t *testing.T) {
 	a.disconnect()
 	epoch := a.epoch
 	indexID := e.docID("index.md")
+	// a file on its way into a folder that moves
+	resID := newReservationID(t)
+	if r := e.register("bob", fileItem(resID, "fotos/x.png", []byte("x")))[0]; r.State != "registered" {
+		t.Fatalf("register: %+v", r.Result)
+	}
+	fotos := e.docID("fotos")
 	e.stop()
 
-	// the move announced and renamed, then the crash; another announced but not renamed
+	// the moves announced and renamed, then the crash; another announced but not renamed
 	registry, err := itemids.Open(e.stateDir)
 	if err != nil {
 		t.Fatal(err)
@@ -247,13 +435,26 @@ func TestItemIDsCrashDuringMove(t *testing.T) {
 	if _, err = registry.BeginMove(wiki.TypeDocument, "index.md", "start.md", ""); err != nil {
 		t.Fatal(err)
 	}
+	if _, err = registry.BeginMove(wiki.TypeSection, "fotos", "bilder", ""); err != nil {
+		t.Fatal(err)
+	}
 	if err = registry.Close(); err != nil {
 		t.Fatal(err)
 	}
 	if err = os.Rename(filepath.Join(e.project, "docs", "guide", "setup.md"), filepath.Join(e.project, "docs", "setup.md")); err != nil {
 		t.Fatal(err)
 	}
+	if err = os.Rename(filepath.Join(e.project, "docs", "fotos"), filepath.Join(e.project, "docs", "bilder")); err != nil {
+		t.Fatal(err)
+	}
 	e.start()
+
+	if e.docID("bilder") != fotos {
+		t.Error("the moved folder lost its id")
+	}
+	if r := e.reservation("bob", resID); r == nil || r.Path != "bilder/x.png" {
+		t.Errorf("the reservation did not follow its folder: %+v", r)
+	}
 
 	if e.docID("setup.md") != id || e.docID("index.md") != indexID {
 		t.Fatal("the start lost ids")
@@ -279,7 +480,7 @@ func TestItemIDsRebuild(t *testing.T) {
 	a := newTestClient(t, e, "alice")
 	a.connect(page)
 	a.disconnect()
-	if rec = e.doBody(http.MethodPost, "/section/", "alice", `{"parent":"root","name":"ordner"}`); rec.Code != http.StatusOK {
+	if rec = e.doBody(http.MethodPost, "/section/", "alice", `{"parent":"root","name":"sammlung"}`); rec.Code != http.StatusOK {
 		t.Fatalf("create section: %d", rec.Code)
 	}
 	index := e.docID("index.md")
@@ -294,7 +495,7 @@ func TestItemIDsRebuild(t *testing.T) {
 		t.Error("an item that never moved lost its id")
 	}
 	// without a state: the id of its path, the loss the design accepts
-	if got := e.docID("ordner"); got != itemids.LegacyID(e.tm.RootPath(), "ordner") {
-		t.Errorf("ordner: %s", got)
+	if got := e.docID("sammlung"); got != itemids.LegacyID(e.tm.RootPath(), "sammlung") {
+		t.Errorf("sammlung: %s", got)
 	}
 }

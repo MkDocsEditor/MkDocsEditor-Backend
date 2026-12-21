@@ -135,10 +135,11 @@ func (s *SyncServer) openSession(relPath string, absPath string, docID string) (
 
 	// a state only for the same item, see docs/stable-ids.md section 10: an active state of
 	// another item at the path (left behind by a file moved outside the server) is archived,
-	// and a deleted state comes back only for its own item
-	if meta := s.store.Meta(relPath); meta != nil && meta.ItemID != "" && meta.ItemID != docID {
+	// and a deleted state comes back only for its own item. Since the seed every active state
+	// has its item id, so a state without one is no match either.
+	if meta := s.store.Meta(relPath); meta != nil && meta.ItemID != docID {
 		log.Printf("The state at %s belongs to the item %s, not to %s: archiving it", relPath, meta.ItemID, docID)
-		if err = s.store.Archive(relPath); err != nil {
+		if err = s.store.ArchiveOne(relPath); err != nil {
 			return nil, err
 		}
 	}

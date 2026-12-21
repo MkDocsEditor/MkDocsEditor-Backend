@@ -19,8 +19,25 @@ func SeedItemRegistry(registry *itemids.Registry, tm *wiki.TreeManager, stateDir
 	if err != nil {
 		return err
 	}
+	entries := tm.ScanEntries()
+	// active states without a page at their path (orphans of moves outside the server) are
+	// archived: they become deleted states and never come back for another item
+	documents := map[string]bool{}
+	for _, e := range entries {
+		if e.Type == wiki.TypeDocument {
+			documents[e.Path] = true
+		}
+	}
+	for _, meta := range store.Active() {
+		if !documents[meta.Path] {
+			log.Printf("The state of %s has no page at its path: archiving it", meta.Path)
+			if err = store.ArchiveOne(meta.Path); err != nil {
+				return fmt.Errorf("unable to archive the state of %s: %w", meta.Path, err)
+			}
+		}
+	}
 	active, deleted := store.Hints()
-	assign, err := registry.Seed(tm.ScanEntries(), itemids.Hints{
+	assign, err := registry.Seed(entries, itemids.Hints{
 		DocsRoot:      tm.RootPath(),
 		ActiveStates:  active,
 		DeletedStates: deleted,

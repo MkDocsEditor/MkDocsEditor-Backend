@@ -11,7 +11,7 @@ import (
 // path, see docs/stable-ids.md section 5:
 //
 //  1. the operations of the server: applied when their effect is on disk; the first call after
-//     the start applies or drops all of them;
+//     the start applies or drops all of them (they are left from before the start);
 //  2. the same path and type: the row's id, a missing row becomes live again;
 //  3. live rows without an entry become missing;
 //  4. a new entry whose path held a deleted item of the same type gets that id back (rule 4.5);
@@ -42,32 +42,26 @@ func (r *Registry) Reconcile(entries []Entry) map[string]string {
 	for _, op := range ops {
 		effect := op.effectOn(byPath)
 		if startup {
+			// an op is applied again even if its flag says so: the flag and the rows are written
+			// together, and applying is idempotent
 			if effect {
-				if !op.applied {
-					r.applyLocked(op)
-				}
+				r.applyLocked(op)
 				if op.Kind == OpMove {
 					r.startupMoves = append(r.startupMoves, Move{Type: op.Type, OldPath: op.OldPath, NewPath: op.NewPath})
 				}
-				log.Printf("Applied the interrupted %s of %s%s at the start", op.Kind, op.OldPath, arrow(op))
+				log.Printf("The interrupted %s of %s%s is on disk: the item registry keeps it", op.Kind, op.OldPath, arrow(op))
 			} else {
 				if op.applied {
 					r.revertLocked(op)
 				}
-				log.Printf("Dropped the interrupted %s of %s%s at the start: it did not happen", op.Kind, op.OldPath, arrow(op))
+				log.Printf("Dropped the interrupted %s of %s%s at the start: it is not on disk", op.Kind, op.OldPath, arrow(op))
 			}
 			r.removeOpLocked(op)
 			continue
 		}
+		// a live op of this process: its caller ends it, however long the disk takes
 		if effect && !op.applied {
 			r.applyLocked(op)
-		}
-		if op.expired(nowTime) {
-			if op.applied || effect {
-				// the operation hangs: its effect stays
-				log.Printf("Dropping the %s of %s%s from the item registry: it is older than %v", op.Kind, op.OldPath, arrow(op), OpLifetime)
-			}
-			r.removeOpLocked(op)
 		}
 	}
 

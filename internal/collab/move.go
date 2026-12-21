@@ -39,10 +39,11 @@ type (
 		UpdateReferences *bool  `json:"updateReferences"`
 	}
 
-	// MovedItem is an item whose path changes. Its id stays: OldID and NewID are both the id
-	// and go in B5 of docs/stable-ids.md, once no client reads them.
+	// MovedItem is an item whose path changes. Its id stays: OldID and NewID are both ID and
+	// go in B5 of docs/stable-ids.md, once no client reads them.
 	MovedItem struct {
 		Type    string `json:"type"`
+		ID      string `json:"id"`
 		OldID   string `json:"oldId"`
 		NewID   string `json:"newId"`
 		OldPath string `json:"oldPath"`
@@ -60,8 +61,10 @@ type (
 
 	// MoveResult is the answer of POST /move/, for the preview and the move
 	MoveResult struct {
-		DryRun    bool                    `json:"dryRun"`
-		Type      string                  `json:"type"`
+		DryRun bool   `json:"dryRun"`
+		Type   string `json:"type"`
+		// ID is the id of the moved item, which stays; OldID and NewID are both ID and go in B5
+		ID        string                  `json:"id"`
 		OldID     string                  `json:"oldId"`
 		NewID     string                  `json:"newId"`
 		OldPath   string                  `json:"oldPath"`
@@ -164,6 +167,7 @@ func (s *SyncServer) Move(req *MoveRequest, user *auth.User) (*MoveResult, *Comp
 	result := &MoveResult{
 		DryRun:    op.dryRun,
 		Type:      op.itemType,
+		ID:        op.oldID,
 		OldID:     op.oldID,
 		NewID:     op.oldID,
 		OldPath:   op.oldRel,
@@ -313,6 +317,7 @@ func (s *SyncServer) movedItems(lookup *references.TreeLookup, op *moveOp) []Mov
 		}
 		out = append(out, MovedItem{
 			Type:    itemType,
+			ID:      id,
 			OldID:   id,
 			NewID:   id,
 			OldPath: rel,
@@ -565,7 +570,6 @@ func (s *SyncServer) moveOnDisk(op *moveOp, config *moveConfig, moved []MovedIte
 			return err
 		}
 	}
-	registry.Done(regOp)
 	if s.reservations != nil {
 		// the files on their way into the moved folder go along, see docs/offline-resources.md
 		s.reservations.Move(op.oldRel, op.newRel)
@@ -579,6 +583,8 @@ func (s *SyncServer) moveOnDisk(op *moveOp, config *moveConfig, moved []MovedIte
 			}
 		}
 	}
+	// the op ends when everything is lined up: a crash before this lines up the rest at the start
+	registry.Done(regOp)
 	return nil
 }
 
