@@ -819,7 +819,7 @@ ignore unknown event types and the new `uuid` field. The two routes go once both
 |---|---|---|
 | B1 | backend | `internal/reservations` for files: register/list/cancel, chunked `PUT`, hashing on demand, limits, expiry, the path decision of section 6, the `ReservedPaths` hook, reservations in moves (redirects, `reservations-changed`) and in the late fix and broken links; the `POST /resource/…` limit |
 | B2 | backend | rename records and the scoped rewrite worker (section 8), completion-time renames, keep-both for replace (section 12) |
-| B3 | backend | pages and folders: adoption with actor checks, `uuid` in `initial-content`, the page template in page-meta.md, outgoing link rewrite of a page in a moved folder |
+| B3 | backend | pages and folders: adoption with actor checks, `uuid` in `initial-content`, the page template in page-meta.md and in Go with the shared fixture, outgoing link rewrite of a page in a moved folder |
 | B4 | backend | replace with a base hash, conditional `DELETE /resource/{id}/`, `GET /references/resources/` |
 | B5 | backend | remove `POST /resource/{sectionId}/{name}/` and `POST /document/` |
 | A1 | Android | resource store per server scope, prefetch work and settings |
