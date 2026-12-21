@@ -393,5 +393,4 @@ pipeline (`size=1024`, or 2048 for "print quality"), which keeps one render arou
   model, footnotes, task lists, umlauts and emoji), used by both clients' tests and for
   checking by eye.
 
-**Compatibility:** no protocol change. Old servers work, because client printing uses only
-existing endpoints.
+**Compatibility:** no protocol change; client printing uses only existing endpoints.

@@ -49,11 +49,11 @@ Markus decided two points on which the clients disagreed:
 
 Decided by this design:
 
-3. **One upload path for online and offline, against servers with `uploads`.** A client always
-   stages a file locally first, writes the link, and registers and uploads it through the
-   queue. Online this happens within a second; offline it waits. For servers without the
-   feature, the clients keep today's direct upload (section 18) until B1 has been deployed for a
-   while; Markus's servers always run the newest backend, so the old path can go then.
+3. **One upload path for online and offline, in every client.** A client always stages a file
+   locally first, writes the link, and registers and uploads it through the queue. Online this
+   happens within a second; offline it waits. Both clients drop today's direct upload. Old
+   clients against new servers and new clients against old servers are out of scope (Markus,
+   section 18).
 4. **Files are addressed by path, not id.** Resource ids are a hash of the absolute server path
    (section 2), which a client cannot compute, so the uploads API works with paths and returns
    the id.
@@ -145,11 +145,13 @@ The bytes are content-addressed (`<staging>/<sha256>`), so the same file staged 
 stored once. The queue record and the bytes are deleted when the tree has the resource with that
 path and the client has re-keyed its caches to `finalId`.
 
-**Every staged file belongs to the account and server that staged it.** Only that account
-registers and uploads it, never whoever signs in next on the same device or browser. Signing out
-or switching accounts keeps the staged files (they are user data, like unsaved edits), with a
-warning: "2 files are not uploaded yet. They upload when you sign in again." While another
-account is signed in, the entries wait, and the uploads list offers to discard them.
+**Signing out clears the staged files**, like the rest of the account's local data. Before that,
+when the account has unsynced data, the client shows a dialog that lists what would be lost:
+"3 pages have changes and 2 files are not uploaded yet. Signing out deletes them." with
+**Sign out anyway** and **Cancel**, plus **Sync now** while online (it runs the text upload
+and the upload queue and closes the dialog when both are empty). Android shows the same dialog
+when a server is removed. So staged files never outlive the account that staged them, and the
+next account on the device or browser never sees or sends them.
 
 **Staging and the link edit may reach the server in either order.** Offline, the registration
 comes first (section 8). Online, the link edit of an already connected page may reach the
@@ -157,7 +159,7 @@ server before the registration; the server handles both (section 7).
 
 ## 5. The uploads API
 
-New endpoints, feature `uploads` in `GET /server-info/`. They need the `editor` or `admin` role
+New endpoints. They need the `editor` or `admin` role
 (app tokens: `write`), except `GET /uploads/`, which any role can read.
 
 ### Register: `POST /uploads/`
@@ -260,10 +262,11 @@ of the user.
 
 ### Existing routes
 
-- `POST /resource/{sectionId}/{name}/` stays for old clients. It answers `409` when the path is
-  reserved by a registration with a different sha256. It accepts an optional form field
-  `sha256` (same meaning as above), and it gets the size limit `server.maxUploadBytes`
-  (`413`).
+- `POST /resource/{sectionId}/{name}/` stays only for the deployment window: the backend ships
+  first (section 18), and the clients in use keep calling it until their new versions arrive.
+  Meanwhile it answers `409` when the path is reserved by a registration with a different
+  sha256, and it gets the size limit `server.maxUploadBytes` (`413`). It is removed once both
+  clients upload through `/uploads/` (B4).
 - `DELETE /resource/{id}/` gets an optional condition (section 11).
 
 ## 6. Where the file goes
@@ -518,22 +521,20 @@ Written with the Android session. Paths: `app/…` = `app/src/main/java/de/marku
 `rest/…` = `rest/src/main/java/de/markusressel/mkdocsrestclient/`.
 
 - **Staging store**, per server scope (`WikiScope`): one `StagedUploadEntity` per `uploadId` in
-  the per-scope ObjectBox `WikiDatabase` with the fields of section 4, plus `origin` (server)
-  and `account`. It follows the scope switch for free, and its queries feed the uploads screen
-  and the per-file badges as flows. The bytes are files in `filesDir/pending-<directory>/<sha256>`,
-  next to `automerge-<directory>`; the legacy scope `ScopeDirectories.EXISTING` uses
-  `filesDir/pending`. EXISTING can hold data of several servers (that is why `StoredDocument`
-  has `origin`), so the worker and the gate only take records of the current origin and
-  account, even inside one scope. Blobs are shared by sha256, so a blob is deleted only when no
-  record references it. Staged files of another account wait until that account is active
-  again (section 4).
-- **Removing a server** (`WikiScope.forget(backendId, origin)`): the confirmation counts staged
-  files too, next to `unsyncedPages()` ("N pages hold edits and M files are not uploaded yet,
-  which removing this server would lose"; `BackendConfigEditViewModel` →
-  `DeleteBackendConfigUseCase`). `forget()` removes that server's `StagedUploadEntity` records
-  and their blobs (in EXISTING only the records of that origin), and `deleteUnused()` also
-  removes the `pending-<directory>` folders of unused scopes at the next start. Signing out or
-  switching accounts deletes nothing (section 4); only removing the server does.
+  the per-scope ObjectBox `WikiDatabase` with the fields of section 4. It follows the scope
+  switch for free, and its queries feed the uploads screen and the per-file badges as flows.
+  The bytes are files in `filesDir/pending-<directory>/<sha256>`, next to
+  `automerge-<directory>`; the legacy scope `ScopeDirectories.EXISTING` uses `filesDir/pending`.
+  EXISTING can hold data of several servers (that is why `StoredDocument` has `origin`), so
+  records carry `origin`, and the worker and the gate only take records of the current origin.
+  Blobs are shared by sha256, so a blob is deleted only when no record references it.
+- **Sign-out and removing a server** clear that server's staged files (section 4). The dialog
+  before both counts staged files next to `unsyncedPages()` ("N pages hold edits and M files
+  are not uploaded yet"; for removal `BackendConfigEditViewModel` →
+  `DeleteBackendConfigUseCase`), with Sign out / Remove anyway, Cancel, and Sync now while
+  online. `forget()` and sign-out remove the `StagedUploadEntity` records and their blobs (in
+  EXISTING only the records of that origin), and `deleteUnused()` also removes the
+  `pending-<directory>` folders of unused scopes at the next start.
 - **Insert:** `UploadFilesUseCase` splits into *stage* (shrink, hash, store, choose the name
   against the tree plus the staging store, insert the Markdown) and *send* (the worker). The
   "append images" button (PR #254), the resource picker's Upload tab and the file browser
@@ -590,16 +591,14 @@ with no service worker. A service worker / app shell (loading the app offline) i
 The queue is plain IndexedDB records with no tab-only state, so a service worker could drive it
 later.
 
-- **Store:** a database of its own, `mkdocseditor-uploads`, **not** `mkdocseditor-wiki`:
-  sign-out (`stores/signOut.ts`) clears the wiki copy, which is only a copy of server data,
-  while staged files are user data. Two stores: `blobs`, keyed by sha256 (content-addressed),
-  and `queue`, keyed by `uploadId`, with the fields of section 4 and an owner
-  `{ server: the API base URL, account: accountKey() }`. `accountKey()` (`sync/account.ts`) is
-  only the user id (or the username as a fallback), and one origin can point to different
-  servers through `config.json` (`backendUrl`), so the owner names both. Sign-out keeps both
-  stores and warns (section 4); the runner registers and sends only records whose owner
-  matches the current server and account. `sync/idb.ts` gets support for two stores per database
-  (today one store, version 1); a new database avoids a migration of the existing ones.
+- **Store:** two object stores in `mkdocseditor-wiki`, scoped per account like the rest of the
+  wiki copy: `blobs`, keyed by sha256 (content-addressed), and `queue`, keyed by `uploadId`,
+  with the fields of section 4 and the API base URL. One origin can point to different servers
+  through `config.json` (`backendUrl`), so the runner skips records of another base URL.
+  Sign-out (`stores/signOut.ts`) clears them with the wiki copy, after the dialog of section 4,
+  which `signOut` shows when the offline store has unsynced edits or the queue is not empty.
+  `sync/idb.ts` gets support for several stores per database (today one store, version 1),
+  with a version upgrade of `mkdocseditor-wiki`.
 - **Storage:** `navigator.storage.persist()` is called when the first file is staged, so the
   browser does not evict the data under pressure. If IndexedDB refuses the Blob (quota),
   staging stops with a clear error, and the file is uploaded directly when online. The sha256
@@ -662,36 +661,32 @@ later.
 
 ## 18. Compatibility
 
-- **New client, old server** (no `uploads` feature): staging is off, and clients behave as today
-  (online upload with `POST /resource/…`, offline adding disabled). Both clients keep that
-  direct upload code for such servers; it is the one exception to decision 3, and it can be
-  removed once B1 has been deployed for a while. Prefetch uses
-  `GET /references/resources/` only when present; otherwise Android parses its cached page
-  texts.
-- **Old client, new server:** `POST /resource/…` works as before, with `409` on a reserved path
-  and the new size limit. Old clients show links to pending uploads as broken until the file
-  arrives, as today. They ignore `uploads-changed`, because unknown event types are ignored on
-  both clients.
-- **Deployment order:** backend first, then clients. Markus's own deployment always runs the
-  newest backend.
+Markus decided that no backwards compatibility is needed: old clients against new servers and new
+clients against old servers are out of scope. Clients need no feature check for `uploads`.
+
+**Deployment order:** the backend ships first, then the clients. During the short window in
+which the backend runs the new API and the clients in use are still the old versions, those
+keep working as today: `POST /resource/…` stays until both clients have moved (section 5,
+"Existing routes"), and they ignore `uploads-changed`, because both clients ignore unknown event
+types. Links to pending uploads look broken to them, as they do today.
 
 ## 19. Phases, PRs and tests
 
 | Phase | Repo | PR |
 |---|---|---|
-| B1 | backend | `internal/uploads`: register/list/cancel, chunked `PUT` with resume and sha256 check, completion and commit, idempotency, limits, expiry and startup cleanup, `uploads-changed`, feature `uploads`; `POST /resource/…` respects reservations and the size limit; docs and OpenAPI |
+| B1 | backend | `internal/uploads`: register/list/cancel, chunked `PUT` with resume and sha256 check, completion and commit, idempotency, limits, expiry and startup cleanup, `uploads-changed`; `POST /resource/…` respects reservations and the size limit for the deployment window; docs and OpenAPI |
 | B2 | backend | path decision (page moved, folder moved/deleted, name taken), upload renames with scoped reference rewrite in the late-fix step, move engine and reservations, `pending` in broken links |
 | B3 | backend | `mode: replace` with base versions and the hash cache; conditional `DELETE /resource/{id}/`; `GET /references/resources/` |
+| B4 | backend | remove `POST /resource/{sectionId}/{name}/` once both clients upload through `/uploads/` |
 | A1 | Android | resource store per server scope, prefetch worker and settings |
-| A2a | Android | staging store, stage/send split, worker, gate (no UI beyond today's progress): offline adding works for the uploader |
+| A2a | Android | staging store, stage/send split (the direct upload goes), worker, gate, the sign-out/removal dialog with staged files: offline adding works for the uploader |
 | A2b | Android | merged tree with pending entries, placeholders, uploads screen, `uploads-changed` |
 | A3 | Android | replace and delete offline |
-| W1a | web | `mkdocseditor-uploads`, stage/send split, runner + gate, overlay for own staged files, Files panel and folder states, sign-out warning |
+| W1a | web | `blobs` + `queue` stores, stage/send split, runner + gate, overlay for own staged files, Files panel and folder states, the sign-out dialog |
 | W1b | web | others' pending uploads: `GET /uploads/`, `uploads-changed` in `sync/events.ts`, preview placeholders |
 | W2 | web | replace and delete offline |
 
-B1 and B2 come before A2a and W1a. A1 needs only B3's list endpoint, and can start with its own
-parsing.
+The backend ships first: B1 and B2 before A2a and W1a, B3 before A1 and A3/W2, B4 last.
 
 **Backend tests (e2e in `internal/api`, like `move_sync_test.go`):**
 
@@ -716,7 +711,7 @@ parsing.
 **Client tests:** staging and overlay resolution (staged, others pending, failed, missing), the
 gate order (registration before document sessions, with a timeout), resume, re-keying after a
 rename, eviction never touching staged files (Android). Web adds: the queue survives a reload
-and a sign-out; the runner runs in one tab only (two pages, Web Locks); re-keying seeds the
+and the sign-out dialog lists queued files and unsynced pages; the runner runs in one tab only (two pages, Web Locks); re-keying seeds the
 cache (no second download); the gate is skipped with an empty queue; a Playwright offline test
 (`context.setOffline(true)`, paste an image, the preview shows it, back online, it lands in the
 tree).
