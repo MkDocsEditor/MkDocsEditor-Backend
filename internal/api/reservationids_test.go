@@ -326,39 +326,75 @@ func TestReservationJoinComparesBytes(t *testing.T) {
 }
 
 // A replace that keeps both and whose completion crashed after the copy was written, before the
-// reservation was stored, finds the copy again: no third file
+// reservation was stored, finds the copy again: no third file. A copy that moved since is found
+// at its new path; a deleted copy rejects the completion with id-exists.
 func TestReservationKeptBothCompletionRetry(t *testing.T) {
-	e := newSyncEnv(t)
-	original := []byte(e.readFile("guide/image.png"))
-	data := []byte("bob's version")
-	id := newReservationID(t)
-	if r := e.register("bob", replaceItem(id, "guide/image.png", data, original))[0]; r.State != reservations.StateRegistered {
-		t.Fatalf("register: %+v", r.Result)
-	}
-	// someone else changes the file during the upload: the completion keeps both
-	e.writeFile("guide/image.png", "alice's version")
-	e.tm.CreateItemTree()
-	// the copy of the crashed completion
-	e.tm.LockFS()
-	err := e.tm.WriteNewItem(wiki.TypeResource, "guide/image-2.png", id, itemids.OriginReservation, e.authn.UserByUsername("bob").ID,
-		func() error {
-			return os.WriteFile(filepath.Join(e.project, "docs", "guide", "image-2.png"), data, 0o644)
+	for _, tc := range []string{"in place", "moved", "deleted"} {
+		t.Run(tc, func(t *testing.T) {
+			e := newSyncEnv(t)
+			original := []byte(e.readFile("guide/image.png"))
+			data := []byte("bob's version")
+			id := newReservationID(t)
+			if r := e.register("bob", replaceItem(id, "guide/image.png", data, original))[0]; r.State != reservations.StateRegistered {
+				t.Fatalf("register: %+v", r.Result)
+			}
+			// someone else changes the file during the upload: the completion keeps both
+			e.writeFile("guide/image.png", "alice's version")
+			e.tm.CreateItemTree()
+			// the copy of the crashed completion
+			e.tm.LockFS()
+			err := e.tm.WriteNewItem(wiki.TypeResource, "guide/image-2.png", id, itemids.OriginReservation,
+				e.authn.UserByUsername("bob").ID,
+				func() error {
+					return os.WriteFile(filepath.Join(e.project, "docs", "guide", "image-2.png"), data, 0o644)
+				})
+			e.tm.UnlockFS()
+			if err != nil {
+				t.Fatal(err)
+			}
+			e.tm.CreateItemTree()
+			want, state := "guide/image-2.png", reservations.StateDone
+			switch tc {
+			case "moved":
+				rec := e.doBody(http.MethodPost, "/move/", "alice",
+					`{"type":"resource","id":"`+id+`","parent":"`+wiki.RootSectionID+`","name":"x.png"}`)
+				if rec.Code != http.StatusOK {
+					t.Fatalf("move: %d %s", rec.Code, rec.Body.String())
+				}
+				want = "x.png"
+			case "deleted":
+				if rec := e.do(http.MethodDelete, "/resource/"+id+"/", "alice"); rec.Code != http.StatusOK {
+					t.Fatalf("delete: %d", rec.Code)
+				}
+				state = reservations.StateRejected
+			}
+			rec, _ := e.putContent("bob", id, "", data)
+			r := e.reservation("bob", id)
+			switch state {
+			case reservations.StateDone:
+				if rec.Code != http.StatusCreated && rec.Code != http.StatusOK {
+					t.Fatalf("upload: %d %s", rec.Code, rec.Body.String())
+				}
+				if r == nil || r.State != state || r.ID != id || r.Path != want {
+					t.Errorf("done: %+v", r)
+				}
+			default:
+				if rec.Code != http.StatusConflict {
+					t.Errorf("upload of a deleted copy: %d %s", rec.Code, rec.Body.String())
+				}
+				if r == nil || r.State != state || r.Reason != reservations.ReasonIDExists {
+					t.Errorf("rejected: %+v", r)
+				}
+			}
+			if tc != "in place" && e.exists("guide/image-2.png") {
+				t.Error("the copy was written again")
+			}
+			if e.exists("guide/image-3.png") {
+				t.Error("the copy was written twice")
+			}
+			if got := e.readFile("guide/image.png"); got != "alice's version" {
+				t.Errorf("alice's file: %q", got)
+			}
 		})
-	e.tm.UnlockFS()
-	if err != nil {
-		t.Fatal(err)
-	}
-	e.tm.CreateItemTree()
-	if rec, _ := e.putContent("bob", id, "", data); rec.Code != http.StatusCreated && rec.Code != http.StatusOK {
-		t.Fatalf("upload: %d %s", rec.Code, rec.Body.String())
-	}
-	if r := e.reservation("bob", id); r == nil || r.State != reservations.StateDone || r.ID != id || r.Path != "guide/image-2.png" {
-		t.Errorf("done: %+v", r)
-	}
-	if e.exists("guide/image-3.png") {
-		t.Error("the copy was written twice")
-	}
-	if got := e.readFile("guide/image.png"); got != "alice's version" {
-		t.Errorf("alice's file: %q", got)
 	}
 }
