@@ -145,13 +145,23 @@ The bytes are content-addressed (`<staging>/<sha256>`), so the same file staged 
 stored once. The queue record and the bytes are deleted when the tree has the resource with that
 path and the client has re-keyed its caches to `finalId`.
 
-**Signing out clears the staged files**, like the rest of the account's local data. Before that,
-when the account has unsynced data, the client shows a dialog that lists what would be lost:
-"3 pages have changes and 2 files are not uploaded yet. Signing out deletes them." with
-**Sign out anyway** and **Cancel**, plus **Sync now** while online (it runs the text upload
-and the upload queue and closes the dialog when both are empty). Android shows the same dialog
-when a server is removed. So staged files never outlive the account that staged them, and the
-next account on the device or browser never sees or sends them.
+**An explicit sign-out clears all local data of the account: staged files, page copies with
+unsynced edits, the cached tree and texts.** Staged files and the links to them in the page
+copies belong together; clearing one without the other would leave links to files that never
+arrive. **This is a change on both clients:** today Android's sign-out removes only the token and
+role and keeps the account's scope (unsynced copies upload at the next sign-in), and web keeps
+unsaved edits in its offline store across sign-out.
+
+- Before clearing, when the account has unsynced data, the client shows a dialog that lists
+  what would be lost: "3 pages have changes and 2 files are not uploaded yet. Signing out
+  deletes them." with **Sign out anyway** and **Cancel**, plus **Sync now** while online (it
+  runs the text upload and the upload queue right away and closes the dialog when nothing is
+  unsynced any more). Android shows the same dialog when a server is removed.
+- Only an **explicit** sign-out clears data and shows the dialog. An expired or revoked
+  session (a `401`, the server ending the session) deletes nothing: the data waits for the
+  next sign-in, as today.
+- So staged files never outlive the account that staged them, and the next account on the
+  device or browser never sees or sends them.
 
 **Staging and the link edit may reach the server in either order.** Offline, the registration
 comes first (section 8). Online, the link edit of an already connected page may reach the
@@ -528,13 +538,23 @@ Written with the Android session. Paths: `app/…` = `app/src/main/java/de/marku
   EXISTING can hold data of several servers (that is why `StoredDocument` has `origin`), so
   records carry `origin`, and the worker and the gate only take records of the current origin.
   Blobs are shared by sha256, so a blob is deleted only when no record references it.
-- **Sign-out and removing a server** clear that server's staged files (section 4). The dialog
-  before both counts staged files next to `unsyncedPages()` ("N pages hold edits and M files
-  are not uploaded yet"; for removal `BackendConfigEditViewModel` →
-  `DeleteBackendConfigUseCase`), with Sign out / Remove anyway, Cancel, and Sync now while
-  online. `forget()` and sign-out remove the `StagedUploadEntity` records and their blobs (in
-  EXISTING only the records of that origin), and `deleteUnused()` also removes the
-  `pending-<directory>` folders of unused scopes at the next start.
+- **Sign-out wipes the account's scope** (new; today `AuthRepository.signOut` only removes the
+  token and role). Like `WikiScope.forget` does for a server, but only for this (server,
+  account) directory: ObjectBox data, Automerge copies, `StagedUploadEntity` records and their
+  blobs, the `pending-<directory>` folder. In EXISTING only the records and copies of that
+  origin go (`deleteCopiesOf(origin)`).
+- **Explicit sign-outs only:** `AccountViewModel.signOut`, revoking the own session in the
+  sessions list (it calls `signOut`), and `BackendConfigEditViewModel.signOut`. An expired or
+  revoked session (`401`, `UnsyncedUploadWatcher.Result.SignedOut`, the server ending the
+  session) deletes nothing.
+- **The dialog** before sign-out and before removing a server (`WikiScope.forget(backendId,
+  origin)`; `BackendConfigEditViewModel` → `DeleteBackendConfigUseCase`) counts staged files
+  next to `unsyncedPages()` ("N pages hold edits and M files are not uploaded yet"), with Sign
+  out / Remove anyway, Cancel, and Sync now while online. **Sync now** runs
+  `UploadUnsyncedChanges` and `upload-staged-files` right away and closes the dialog when
+  `PendingUploads`, the open pages' unsynced state and the staged records are all empty.
+  `deleteUnused()` also removes the `pending-<directory>` folders of unused scopes at the next
+  start.
 - **Insert:** `UploadFilesUseCase` splits into *stage* (shrink, hash, store, choose the name
   against the tree plus the staging store, insert the Markdown) and *send* (the worker). The
   "append images" button (PR #254), the resource picker's Upload tab and the file browser
@@ -595,8 +615,11 @@ later.
   wiki copy: `blobs`, keyed by sha256 (content-addressed), and `queue`, keyed by `uploadId`,
   with the fields of section 4 and the API base URL. One origin can point to different servers
   through `config.json` (`backendUrl`), so the runner skips records of another base URL.
-  Sign-out (`stores/signOut.ts`) clears them with the wiki copy, after the dialog of section 4,
-  which `signOut` shows when the offline store has unsynced edits or the queue is not empty.
+  Sign-out (`stores/signOut.ts`) clears them with the wiki copy, and now also clears the
+  account's records in the offline store (`mkdocseditor` `documents`), which it keeps today.
+  Before that, `signOut` shows the dialog of section 4 when the offline store has unsynced
+  edits or the queue is not empty. Only an explicit sign-out does this; an expired session
+  deletes nothing.
   `sync/idb.ts` gets support for several stores per database (today one store, version 1),
   with a version upgrade of `mkdocseditor-wiki`.
 - **Storage:** `navigator.storage.persist()` is called when the first file is staged, so the
@@ -679,10 +702,10 @@ types. Links to pending uploads look broken to them, as they do today.
 | B3 | backend | `mode: replace` with base versions and the hash cache; conditional `DELETE /resource/{id}/`; `GET /references/resources/` |
 | B4 | backend | remove `POST /resource/{sectionId}/{name}/` once both clients upload through `/uploads/` |
 | A1 | Android | resource store per server scope, prefetch worker and settings |
-| A2a | Android | staging store, stage/send split (the direct upload goes), worker, gate, the sign-out/removal dialog with staged files: offline adding works for the uploader |
+| A2a | Android | staging store, stage/send split (the direct upload goes), worker, gate, the sign-out wipe of the account's scope and the sign-out/removal dialog (touches auth/account code too): offline adding works for the uploader |
 | A2b | Android | merged tree with pending entries, placeholders, uploads screen, `uploads-changed` |
 | A3 | Android | replace and delete offline |
-| W1a | web | `blobs` + `queue` stores, stage/send split, runner + gate, overlay for own staged files, Files panel and folder states, the sign-out dialog |
+| W1a | web | `blobs` + `queue` stores, stage/send split, runner + gate, overlay for own staged files, Files panel and folder states, the sign-out dialog and clearing the offline store on explicit sign-out |
 | W1b | web | others' pending uploads: `GET /uploads/`, `uploads-changed` in `sync/events.ts`, preview placeholders |
 | W2 | web | replace and delete offline |
 
