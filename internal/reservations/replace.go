@@ -113,9 +113,13 @@ func (m *Manager) placeReplace(r *Reservation, current *Reservation, it *Item, h
 	}
 	r.Path, r.Outcome, r.KeptBoth = d.path, d.outcome, d.keptBoth
 	r.Renamed = d.path != it.Path
-	r.State = StateRegistered
+	r.State, r.ItemID = StateRegistered, r.ReservationID
+	if d.outcome == OutcomeReplace {
+		// the registration joins the file it replaces
+		r.ItemID = m.idAt(d.path)
+	}
 	if d.done {
-		r.State, r.Received = StateDone, r.Size
+		r.State, r.Received, r.ItemID = StateDone, r.Size, m.idAt(d.path)
 	}
 	res := m.store(r, current)
 	if res.State != StateRejected && d.outcome != OutcomeReplace {
@@ -158,16 +162,17 @@ func (m *Manager) decideReplace(requested string, sha string, size int64, base s
 	}
 	// the last candidate: the file the path was moved to, else the file at the path
 	kb := candidates[len(candidates)-1]
-	d, rej := m.keepBoth(kb.path, current, kb.info, except)
+	d, rej := m.keepBoth(kb.path, current, kb.info, except, "", 0)
 	return d, rej, nil
 }
 
 // keepBoth decides the path of a new version next to a file that has another version than the
 // replaced one: the next free name (beet-2.jpg). Caller holds fsLock.
-func (m *Manager) keepBoth(target string, current string, info os.FileInfo, except string) (replaceDecision, *rejection) {
-	kb := &KeptBoth{ID: m.ID(target), Path: target, SHA256: current, Size: info.Size(), ModTime: info.ModTime().UTC()}
-	d, rej := m.decidePath(target, "", 0, except, 2, nil)
-	return replaceDecision{path: d.path, outcome: OutcomeKeptBoth, created: d.created, keptBoth: kb}, rej
+// sha and size are those of the new version: the same file at the next free name is no conflict.
+func (m *Manager) keepBoth(target string, current string, info os.FileInfo, except string, sha string, size int64) (replaceDecision, *rejection) {
+	kb := &KeptBoth{ID: m.idAt(target), Path: target, SHA256: current, Size: info.Size(), ModTime: info.ModTime().UTC()}
+	d, rej := m.decidePath(target, sha, size, except, 2, nil)
+	return replaceDecision{path: d.path, outcome: OutcomeKeptBoth, done: d.done, created: d.created, keptBoth: kb}, rej
 }
 
 // replaceCandidate is a file a replace may target
@@ -230,27 +235,34 @@ func (m *Manager) replacePath(r *Reservation, hashes fileHashes) (target string,
 		case r.Base:
 			return r.Path, false, false, nil, nil
 		default:
-			d, rej := m.keepBoth(r.Path, current, info, r.ReservationID)
+			d, rej := m.keepBoth(r.Path, current, info, r.ReservationID, r.SHA256, r.Size)
 			if rej != nil {
 				return "", false, d.created, rej, nil
 			}
-			r.Outcome, r.KeptBoth = OutcomeKeptBoth, d.keptBoth
-			return d.path, false, d.created, nil, nil
+			r.Outcome, r.KeptBoth, r.ItemID = OutcomeKeptBoth, d.keptBoth, r.ReservationID
+			// the copy of an earlier try of this completion may be there already
+			target, done, rej, err := m.completionJoin(r, d.path)
+			return target, done || d.done, d.created, rej, err
 		}
 	case err == nil || errors.Is(err, fs.ErrNotExist):
 		// deleted during the upload, or something else is there now: brought back, at the next
 		// free name if the path is taken. A replace held no path, so another registration may
 		// hold it by now.
-		r.Outcome = OutcomeRecreated
+		r.Outcome, r.ItemID = OutcomeRecreated, r.ReservationID
 		if m.blocks(r.Path, r.ReservationID) {
-			d, rej := m.decidePath(r.Path, "", 0, r.ReservationID, 2, nil)
+			d, rej := m.decidePath(r.Path, r.SHA256, r.Size, r.ReservationID, 2, nil)
 			if rej != nil {
 				return "", false, d.created, rej, nil
 			}
-			return d.path, false, d.created, nil, nil
+			target, done, rej, err := m.completionJoin(r, d.path)
+			return target, done || d.done, d.created, rej, err
 		}
 		target, done, created, rej = m.completionPath(r)
-		return target, done, created, rej, nil
+		if rej == nil && !done {
+			// the file of an earlier try of this completion may be there already
+			target, done, rej, err = m.completionJoin(r, target)
+		}
+		return target, done, created, rej, err
 	default:
 		return "", false, false, reject(ReasonInvalidName, "%s cannot be read", r.Path), nil
 	}

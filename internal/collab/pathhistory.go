@@ -2,7 +2,6 @@ package collab
 
 import (
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/references"
-	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
 )
 
 // PathHistory answers where the items that moved away from a path are now. The late fix, the
@@ -56,11 +55,4 @@ func (s *SyncServer) reservedBelow(op *moveOp) []reservedPath {
 		out = append(out, reservedPath{path: p, id: s.reservations.ItemID(p)})
 	}
 	return out
-}
-
-// documentHasEpoch reports whether the epoch is the one of a document's Automerge state, or
-// one a compaction of it replaced
-func (s *SyncServer) documentHasEpoch(d *wiki.Document, epoch string) bool {
-	meta := s.documentMeta(d)
-	return meta != nil && meta.HasEpoch(epoch)
 }

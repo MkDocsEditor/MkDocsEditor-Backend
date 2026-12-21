@@ -163,10 +163,10 @@ func TestOfflinePageTakenName(t *testing.T) {
 
 	pageID, fileID := newReservationID(t), newReservationID(t)
 	page := newClientPage(t, automerge.NewActorID(), "# Neu\n![Bild](bild.png)\n")
-	link := reservations.DocumentLink{ID: e.docID("garten/beete.md"), Epoch: b.epoch, ActorID: b.actorID, Path: "garten/beete.md", Destination: "neu.md"}
+	link := reservations.DocumentLink{ID: e.docID("garten/beete.md"), ActorID: b.actorID, Path: "garten/beete.md", Destination: "neu.md"}
 	bild := []byte("bob's picture")
 	results := e.register("bob",
-		fileItem(fileID, "garten/bild.png", bild, reservations.DocumentLink{UUID: pageID, ActorID: page.ActorID(), Path: "garten/neu.md", Destination: "bild.png"}),
+		fileItem(fileID, "garten/bild.png", bild, reservations.DocumentLink{ID: pageID, ActorID: page.ActorID(), Path: "garten/neu.md", Destination: "bild.png"}),
 		pageItem(pageID, "garten/neu.md", page, link))
 	if r := results[1]; r.State != reservations.StateDone || r.Path != "garten/neu-2.md" || !r.Renamed {
 		t.Fatalf("page %+v", r)
@@ -230,9 +230,9 @@ func TestOfflinePageRejections(t *testing.T) {
 		pageItem(usedID, "alt.md", newClientPage(t, automerge.NewActorID(), "x\n")),
 		pageItem(newReservationID(t), "kein-md.txt", newClientPage(t, automerge.NewActorID(), "x\n")),
 		invalid,
-		fileItem(newReservationID(t), "bild.png", []byte("x"), reservations.DocumentLink{UUID: pageID, ActorID: "cc03", Path: "konflikt.md", Destination: "bild.png"}),
+		fileItem(newReservationID(t), "bild.png", []byte("x"), reservations.DocumentLink{ID: pageID, ActorID: "cc03", Path: "konflikt.md", Destination: "bild.png"}),
 	)
-	for i, want := range []string{reservations.ReasonInvalidDocument, reservations.ReasonForeignActor, reservations.ReasonUUIDExists,
+	for i, want := range []string{reservations.ReasonInvalidDocument, reservations.ReasonForeignActor, reservations.ReasonIDExists,
 		reservations.ReasonInvalidName, reservations.ReasonInvalidDocument, reservations.ReasonPageRejected} {
 		if r := results[i]; r.State != reservations.StateRejected || r.Reason != want {
 			t.Errorf("item %d: %+v, want %s", i, r, want)
@@ -430,7 +430,7 @@ func TestOfflinePageStoreFailures(t *testing.T) {
 			e.tm.UnlockFS()
 			unlock()
 		}()
-		_, _ = e.ss.AdoptLocked(cd, id, "absturz.md", e.authn.UserByUsername("bob").ID, itemids.NewID())
+		_, _ = e.ss.AdoptLocked(cd, id, "absturz.md", e.authn.UserByUsername("bob").ID, id)
 	}()
 	e.tm.SetAfterDiskChange(nil)
 	_, epoch, ok := e.ss.StateByUUID(id)
@@ -440,7 +440,7 @@ func TestOfflinePageStoreFailures(t *testing.T) {
 	e.tm.CreateItemTree()
 	res := e.register("bob", pageItem(id, "absturz.md", doc))[0]
 	if res.State != reservations.StateDone || res.Path != "absturz.md" || res.Epoch != epoch || !slices.Equal(res.Heads, headsOf(doc)) ||
-		res.ID != e.docID("absturz.md") {
+		res.ID != id || e.docID("absturz.md") != id {
 		t.Errorf("after the crash: %+v", res)
 	}
 	if got := e.readFile("absturz.md"); got != "# Neu\n" {
@@ -458,7 +458,7 @@ func TestOfflinePageStoreFailures(t *testing.T) {
 		t.Fatal(err)
 	}
 	e.tm.CreateItemTree()
-	if r := e.register("bob", pageItem(other, "anna.md", doc))[0]; r.State != reservations.StateRejected || r.Reason != reservations.ReasonUUIDExists {
+	if r := e.register("bob", pageItem(other, "anna.md", doc))[0]; r.State != reservations.StateRejected || r.Reason != reservations.ReasonIDExists {
 		t.Errorf("bob with Anna's uuid: %+v", r)
 	}
 }

@@ -19,6 +19,7 @@ import (
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/gitremote"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/gitstore"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/itemids"
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/reservations"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki/wikitest"
 	automerge "github.com/automerge/automerge-go"
@@ -144,7 +145,13 @@ func openTestTree(t *testing.T, stateDir string, rebuild ...bool) (*itemids.Regi
 	}
 	tm := wiki.NewTreeManager(configuration.CurrentConfig.MkDocs, registry)
 	if registry.NeedsSeed() {
-		if err = collab.SeedItemRegistry(registry, tm, stateDir, nil, len(rebuild) > 0 && rebuild[0]); err != nil {
+		var hints []itemids.ReservationHint
+		if len(rebuild) > 0 && rebuild[0] {
+			if hints, err = reservations.ItemIDHints(stateDir); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err = collab.SeedItemRegistry(registry, tm, stateDir, hints, len(rebuild) > 0 && rebuild[0]); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -176,11 +183,6 @@ func (e *syncEnv) restart() {
 func (e *syncEnv) docID(rel string) string {
 	e.t.Helper()
 	return itemID(e.t, e.tm, rel)
-}
-
-// pendingID is the id a file on its way to a path is announced with
-func (e *syncEnv) pendingID(rel string) string {
-	return itemids.LegacyID(e.tm.RootPath(), rel)
 }
 
 func (e *syncEnv) readFile(rel string) string {

@@ -15,6 +15,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"log"
 	"net/url"
 	"os"
@@ -66,8 +67,9 @@ const (
 	ReasonInvalidDocument = "invalid-document"
 	// ReasonPageRejected is a file whose pages were all rejected in the same call
 	ReasonPageRejected = "page-rejected"
-	// ReasonUUIDExists is a page whose reservation id is the uuid of a state the server has
-	ReasonUUIDExists = "uuid-exists"
+	// ReasonIDExists is an item whose reservation id is an item id the server has or had, or the
+	// uuid of a document state, see docs/stable-ids.md section 7
+	ReasonIDExists = "id-exists"
 	// ReasonInternal is an item the server could not store; it is not stored, the client
 	// registers it again
 	ReasonInternal = "internal"
@@ -176,9 +178,8 @@ type Collab interface {
 	// DocumentPathByUUID returns the current path of the page with the active state uuid. It
 	// takes neither the lock of the sync server nor fsLock.
 	DocumentPathByUUID(uuid string) (string, bool)
-	// DocumentByID returns the current path and the state uuid of the page with the id and
-	// epoch. It takes the lock of the sync server, so it is never called with fsLock held.
-	DocumentByID(id string, epoch string) (string, string, bool)
+	// DocumentByID returns the current path and the state uuid of the page with the id
+	DocumentByID(id string) (string, string, bool)
 	// PathHistory says where the items that moved away from a path are now
 	collab.PathHistory
 	// ReservationsChanged sends reservations-changed (debounced)
@@ -208,12 +209,10 @@ type Collab interface {
 	FinishAdoption(uuid string, requestedPath string)
 }
 
-// DocumentLink names a page that links to a registered file: by the uuid of its state, or by
-// id and epoch, with the actor of the client in it
+// DocumentLink names a page that links to a registered file by its id, with the actor of the
+// client in it
 type DocumentLink struct {
-	UUID        string `json:"uuid,omitempty"`
 	ID          string `json:"id,omitempty"`
-	Epoch       string `json:"epoch,omitempty"`
 	ActorID     string `json:"actorId"`
 	Path        string `json:"path"`
 	Destination string `json:"destination"`
@@ -228,8 +227,12 @@ type DocumentLink struct {
 // Reservation is a registered item
 type Reservation struct {
 	ReservationID string
-	AccountID     string
-	Type          string
+	// ItemID is the id of the item the registration creates (the reservation id) or joins: a
+	// merged folder, the same file, a replaced file. Empty for a rejected registration and for a
+	// done file that joined a file the registry did not know yet.
+	ItemID    string
+	AccountID string
+	Type      string
 	// RequestedPath is the path the client asked for
 	RequestedPath string
 	// Path is the final path, "" when the item was rejected before a path was decided
@@ -427,6 +430,10 @@ ALTER TABLE reservations ADD COLUMN base TEXT NOT NULL DEFAULT '';
 ALTER TABLE reservations ADD COLUMN outcome TEXT NOT NULL DEFAULT '';
 ALTER TABLE reservations ADD COLUMN kept_both TEXT NOT NULL DEFAULT '';
 `,
+	// 5: the item id, see docs/stable-ids.md section 7; filled for older rows by backfillItemIDs
+	`
+ALTER TABLE reservations ADD COLUMN item_id TEXT NOT NULL DEFAULT '';
+`,
 }
 
 // Open opens (and creates) the reservations of the state directory and cleans up what a crash
@@ -480,6 +487,7 @@ func open(stateDir string, tm *wiki.TreeManager, sync Collab, cfg Config, now fu
 		_ = db.Close()
 		return nil, fmt.Errorf("%s: %w", dbPath, err)
 	}
+	m.backfillItemIDs()
 	m.cleanupParts()
 	go m.worker()
 	return m, nil
@@ -518,7 +526,7 @@ func migrate(db *sql.DB) error {
 func (m *Manager) load() error {
 	rows, err := m.db.Query(`SELECT reservation_id, account_id, type, requested_path, path, state, reason, message,
 		sha256, size, mime_type, received, device, documents, renamed, epoch, heads, mode, base, outcome, kept_both,
-		created_at, updated_at FROM reservations`)
+		item_id, created_at, updated_at FROM reservations`)
 	if err != nil {
 		return err
 	}
@@ -530,7 +538,7 @@ func (m *Manager) load() error {
 		var created, updated int64
 		if err = rows.Scan(&r.ReservationID, &r.AccountID, &r.Type, &r.RequestedPath, &r.Path, &r.State, &r.Reason, &r.Message,
 			&r.SHA256, &r.Size, &r.MimeType, &r.Received, &r.Device, &documents, &renamed, &r.Epoch, &heads,
-			&r.Mode, &r.Base, &r.Outcome, &keptBoth, &created, &updated); err != nil {
+			&r.Mode, &r.Base, &r.Outcome, &keptBoth, &r.ItemID, &created, &updated); err != nil {
 			return err
 		}
 		if err = json.Unmarshal([]byte(documents), &r.Documents); err != nil {
@@ -588,11 +596,11 @@ func (m *Manager) saveLocked(r *Reservation) error {
 	}
 	if _, err = m.db.Exec(`INSERT OR REPLACE INTO reservations (reservation_id, account_id, type, requested_path, path, state,
 		reason, message, sha256, size, mime_type, received, device, documents, renamed, epoch, heads, mode, base, outcome,
-		kept_both, created_at, updated_at)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		kept_both, item_id, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		r.ReservationID, r.AccountID, r.Type, r.RequestedPath, r.Path, r.State, r.Reason, r.Message, r.SHA256, r.Size,
 		r.MimeType, r.Received, r.Device, string(documents), renamed, r.Epoch, string(heads), mode, r.Base, r.Outcome,
-		keptBoth, r.CreatedAt.UnixMilli(), r.UpdatedAt.UnixMilli()); err != nil {
+		keptBoth, r.ItemID, r.CreatedAt.UnixMilli(), r.UpdatedAt.UnixMilli()); err != nil {
 		return err
 	}
 	if old := m.items[r.ReservationID]; old != nil && old.holdsPath() && m.reserved[old.Path] == r.ReservationID {
@@ -762,21 +770,97 @@ func (m *Manager) Move(oldRel string, newRel string) {
 	m.schedule(pages)
 }
 
-// ID returns the item id of a path: the id of the item there, else the id a file on its way
-// there is announced with
-func (m *Manager) ID(relPath string) string {
+// idAt returns the id of the item at a path in the item registry, "" if there is none
+func (m *Manager) idAt(relPath string) string {
 	if relPath == "" {
 		return ""
 	}
-	if id, ok := m.tm.Registry().IDAt(relPath); ok {
-		return id
-	}
-	return itemids.LegacyID(m.tm.RootPath(), relPath)
+	id, _ := m.tm.Registry().IDAt(relPath)
+	return id
 }
 
-// ItemID returns the id of the file on its way to a reserved path
+// ItemID returns the id of the file on its way to a reserved path, "" if no file is
 func (m *Manager) ItemID(relPath string) string {
-	return m.ID(relPath)
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if id, ok := m.reserved[relPath]; ok {
+		return m.items[id].ItemID
+	}
+	return ""
+}
+
+// backfillItemIDs gives the rows of a backend before the item ids theirs: the id of the item at
+// the path, or for a pending file its reservation id
+func (m *Manager) backfillItemIDs() {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	n := 0
+	for _, r := range m.items {
+		if r.ItemID != "" || r.State == StateRejected || r.Path == "" {
+			continue
+		}
+		c := r.clone()
+		switch {
+		case c.pending() && c.Outcome != OutcomeReplace:
+			c.ItemID = c.ReservationID
+		case c.Type == wiki.TypeDocument:
+			if p, _, ok := m.sync.StateByUUID(c.ReservationID); ok {
+				c.ItemID = m.idAt(p)
+			}
+		default:
+			c.ItemID = m.idAt(c.Path)
+		}
+		if c.ItemID == "" {
+			continue
+		}
+		if err := m.saveLocked(c); err != nil {
+			log.Printf("Unable to store the item id of reservation %s: %v", c.ReservationID, err)
+			continue
+		}
+		n++
+	}
+	if n > 0 {
+		log.Printf("Gave %d reservations their item ids", n)
+	}
+}
+
+// ItemIDHints returns the item ids of the done reservations of a state directory by their final
+// path, for --rebuild-item-ids (docs/stable-ids.md section 6). Pages are left out: their
+// Automerge states hold their ids.
+func ItemIDHints(stateDir string) ([]itemids.ReservationHint, error) {
+	dbPath := filepath.Join(stateDir, DatabaseFileName)
+	if _, err := os.Stat(dbPath); errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	db, err := sql.Open("sqlite", "file:"+dbPath+"?mode=ro&_pragma=busy_timeout(5000)")
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = db.Close() }()
+	var version int
+	if err = db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+		return nil, err
+	}
+	if version < 5 {
+		// no item ids yet: the path hashes are the ids
+		return nil, nil
+	}
+	// oldest first: the newest registration of a path wins
+	rows, err := db.Query("SELECT path, item_id FROM reservations WHERE state = ? AND type != ? AND item_id != '' AND path != '' ORDER BY updated_at",
+		StateDone, wiki.TypeDocument)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []itemids.ReservationHint
+	for rows.Next() {
+		var h itemids.ReservationHint
+		if err = rows.Scan(&h.Path, &h.ItemID); err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	return out, rows.Err()
 }
 
 // ExpiresAt returns when a pending reservation expires without activity, the zero time for

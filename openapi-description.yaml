@@ -4758,15 +4758,12 @@ components:
   schemas:
     ReservationDocument:
       type: object
-      required: [ actorId ]
-      description: "A page the client inserted a link to the file or page into: by the uuid of its Automerge state (`uuid` of `initial-content`, or the `reservationId` of a page created offline, also one of the same call), or by id and epoch"
+      required: [ id, actorId ]
+      description: "A page the client inserted a link to the file or page into, by its id: the id from the tree, or the `reservationId` of a page created offline (also one of the same call)"
       properties:
-        uuid:
-          type: string
         id:
           type: string
-        epoch:
-          type: string
+          description: "A canonical lowercase UUID or a legacy decimal id; anything else rejects the item with `invalid-document` and `field` documents[i].id, and nothing is stored"
         actorId:
           type: string
           description: "The client's actor in the page. It is bound to the registering account; an actor of another account rejects the item (`foreign-actor`)"
@@ -4786,7 +4783,7 @@ components:
       properties:
         reservationId:
           type: string
-          description: "UUID in canonical lowercase form, made by the client; the idempotency key. For a page it becomes the uuid of its Automerge state"
+          description: "UUID in canonical lowercase form, made by the client; the idempotency key. It becomes the id of the page, folder or file the registration creates (and for a page the uuid of its Automerge state), see docs/stable-ids.md section 7"
         type:
           type: string
           enum: [ resource, document, section ]
@@ -4891,7 +4888,12 @@ components:
           description: "The final path, until a move changes it"
         id:
           type: string
-          description: "The id of the final path. `GET /resource/{id}/...` answers 404 until the file is done"
+          description: |
+            The id of the item: the `reservationId`, except where the registration joins an item
+            that is there (a folder whose path is an existing folder, a file whose path holds the
+            same file, a replace whose base matches or whose new version is there already): then
+            that item's id. It never changes. `GET /resource/{id}/...` answers 404 until the file
+            is done
         renamed:
           type: boolean
           description: "The final path differs from the requested one (a taken name, a moved folder)"
@@ -4916,7 +4918,7 @@ components:
           description: "A replace whose file had been deleted: the new version brings it back at its old path"
         reason:
           type: string
-          enum: [ invalid, too-large, quota, invalid-name, blocked, page-deleted, parent-is-file, foreign-actor, foreign-reservation, changed, invalid-document, page-rejected, uuid-exists, internal ]
+          enum: [ invalid, too-large, quota, invalid-name, blocked, page-deleted, parent-is-file, foreign-actor, foreign-reservation, changed, invalid-document, page-rejected, id-exists, internal ]
           description: |
             Only for `rejected`. `invalid`: the item is malformed, `field` names the wrong field;
             nothing is stored, and registering it again unchanged gives the same answer. `quota`: above the account's limits; for pages and folders
@@ -4925,10 +4927,15 @@ components:
             another file, or was registered as another type) leave the stored reservation as it
             was: they are not listed and do not count towards the limits; the client cancels the
             old reservation or uses a new reservationId. `invalid-document`: the page's state
-            fails the checks of `documentState`. `page-rejected`: every page a file names was
-            rejected in the same call; it registers again with the page. `uuid-exists`: the
-            page's reservationId is the uuid of a page state the server has or had (a page the
-            same account registered before answers `done` instead). `page-deleted` for a page:
+            fails the checks of `documentState`, or `documents[i].id` is no item id (`field`
+            names it; nothing is stored). `page-rejected`: every page a file names was
+            rejected in the same call; it registers again with the page. `id-exists`: the
+            reservationId is the id of an item the server has or had, or the uuid of a page
+            state, and not the reservation's own; register with a new reservationId. A live
+            folder or file that a reservation of the same account created with this id is
+            joined instead (`done` at its current path, also after the stored reservation was
+            pruned; a file only with the registered sha256, else `changed`), and so is a page
+            the same account registered before. `page-deleted` for a page:
             it was created and deleted since; no path or id is given, the client keeps its copy
             and may create it again with a new reservationId. `internal`: the server could not
             save the page's state or file; nothing stays, register it again. All other
@@ -4950,7 +4957,8 @@ components:
             - `size`: a file's size is 0 or above 1 TiB
             - `mimeType`: over 255 characters or with control characters
             - `documents`: links on a folder or a replace, or more links than allowed
-            - `documents[i]`: a link without `uuid` or `id` and `epoch`, or over 8 KiB
+            - `documents[i]`: a link over 8 KiB
+            - `documents[i].id`: a link without `id`
             - `documents[i].actorId`: an invalid actor id
           example: "size"
     ReservationResults:
@@ -4974,6 +4982,7 @@ components:
           type: string
         id:
           type: string
+          description: "The id of the item: the `reservationId`, or the id of the item the registration joined (see ReservationResult.id); empty for a rejected one"
         state:
           type: string
           enum: [ registered, receiving, done, rejected, expired, cancelled ]

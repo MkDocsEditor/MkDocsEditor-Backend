@@ -103,18 +103,16 @@ func (s *SyncServer) DocumentPathByUUID(uuid string) (string, bool) {
 	return meta.Path, true
 }
 
-// DocumentByID returns the current path and the state uuid of the document a client knows by
-// id and epoch: the document with the id if its state has the epoch. ok is false if it was
-// deleted. It takes s.mu, so it must not be called with fsLock held.
-func (s *SyncServer) DocumentByID(id string, epoch string) (string, string, bool) {
+// DocumentByID returns the current path and the state uuid of the document with the id. ok is
+// false if there is no such document. It takes neither s.mu nor fsLock.
+func (s *SyncServer) DocumentByID(id string) (string, string, bool) {
 	d := s.treeManager.GetDocument(id)
-	if d == nil || !s.documentHasEpoch(d, epoch) {
+	if d == nil {
 		return "", "", false
 	}
-	p := d.RelPath
 	uuid := ""
-	if meta := s.store.Meta(p); meta != nil {
+	if meta := s.store.Meta(d.RelPath); meta != nil {
 		uuid = meta.UUID
 	}
-	return p, uuid, true
+	return d.RelPath, uuid, true
 }

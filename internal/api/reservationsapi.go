@@ -155,7 +155,7 @@ func (rs *RestService) getReservations(c *echo.Context) error {
 			ReservationID: r.ReservationID,
 			Type:          r.Type,
 			Path:          r.Path,
-			ID:            rs.reservations.ID(r.Path),
+			ID:            rs.reservations.IDOf(r),
 			State:         r.State,
 			Size:          r.Size,
 			Received:      r.Received,

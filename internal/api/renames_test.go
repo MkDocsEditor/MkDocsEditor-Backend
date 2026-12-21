@@ -17,7 +17,7 @@ import (
 
 // pageLink names the page index.md as the client c knows it in a registration
 func pageLink(e *syncEnv, c *testClient, destination string) reservations.DocumentLink {
-	return reservations.DocumentLink{ID: e.docID("index.md"), Epoch: c.epoch, ActorID: c.actorID, Path: "index.md", Destination: destination}
+	return reservations.DocumentLink{ID: e.docID("index.md"), ActorID: c.actorID, Path: "index.md", Destination: destination}
 }
 
 // putOnDisk writes a file into the wiki outside the server
@@ -293,7 +293,7 @@ func TestRenameNewLinkAfterPageMove(t *testing.T) {
 	b := newTestClient(t, e, "bob")
 	b.connect(e.docID("garten/beete.md"))
 	b.appendText("![X](bilder/x.png)\n")
-	link := reservations.DocumentLink{ID: e.docID("garten/beete.md"), Epoch: b.epoch, ActorID: b.actorID, Path: "garten/beete.md", Destination: "bilder/x.png"}
+	link := reservations.DocumentLink{ID: e.docID("garten/beete.md"), ActorID: b.actorID, Path: "garten/beete.md", Destination: "bilder/x.png"}
 	e.register("bob", fileItem(newReservationID(t), "garten/bilder/x.png", []byte("bob's"), link))
 	b.waitFor("the rewrite", func() bool { return b.textLocked() == "# Beete\n![X](bilder/x-2.png)\n" })
 
@@ -306,7 +306,7 @@ func TestRenameNewLinkAfterPageMove(t *testing.T) {
 	b.appendText("![Neu](bilder/x.png)\n")
 	want := "# Beete\n![X](../garten/bilder/x-2.png)\n![Neu](bilder/x.png)\n"
 	eventually(t, "the new link on the server", func() bool { return strings.HasSuffix(e.serverText("haus/beete.md"), "![Neu](bilder/x.png)\n") })
-	_, uuid, ok := e.ss.DocumentByID(newID, b.epoch)
+	_, uuid, ok := e.ss.DocumentByID(newID)
 	if !ok {
 		t.Fatal("the moved page is not found")
 	}

@@ -470,8 +470,8 @@ func TestItemIDsCrashDuringMove(t *testing.T) {
 	}
 }
 
-// --rebuild-item-ids takes the ids of pages with a state from their sidecars, the others from
-// their paths
+// --rebuild-item-ids takes the ids of pages with a state from their sidecars, of the items of
+// done reservations from the reservations, the others from their paths
 func TestItemIDsRebuild(t *testing.T) {
 	e := newSyncEnv(t)
 	rec := e.doBody(http.MethodPost, "/document/", "alice", `{"parent":"root","name":"neu"}`)
@@ -486,6 +486,13 @@ func TestItemIDsRebuild(t *testing.T) {
 		t.Fatalf("create section: %d", rec.Code)
 	}
 	index := e.docID("index.md")
+	// a folder and a file of reservations
+	folder, file := newReservationID(t), newReservationID(t)
+	data := []byte("reserved")
+	e.register("bob", folderItem(folder, "reserviert"), fileItem(file, "reserviert/x.png", data))
+	if rec, _ := e.putContent("bob", file, "", data); rec.Code != http.StatusCreated {
+		t.Fatalf("upload: %d %s", rec.Code, rec.Body.String())
+	}
 	e.stop()
 
 	e.rebuildItemIDs = true
@@ -495,6 +502,9 @@ func TestItemIDsRebuild(t *testing.T) {
 	}
 	if e.docID("index.md") != index {
 		t.Error("an item that never moved lost its id")
+	}
+	if e.docID("reserviert") != folder || e.docID("reserviert/x.png") != file {
+		t.Error("the items of reservations lost their ids")
 	}
 	// without a state: the id of its path, the loss the design accepts
 	if got := e.docID("sammlung"); got != itemids.LegacyID(e.tm.RootPath(), "sammlung") {

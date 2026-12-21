@@ -9,6 +9,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"sort"
 	"strconv"
@@ -234,7 +235,12 @@ func (m *Manager) validate(items []Item) []*Result {
 	results := make([]*Result, len(items))
 	for i := range items {
 		if f, msg := validateItem(&items[i]); f != "" {
-			results[i] = &Result{ReservationID: echoID(items[i].ReservationID), State: StateRejected, Reason: ReasonInvalid,
+			reason := ReasonInvalid
+			if strings.HasPrefix(f, "documents[") && strings.HasSuffix(f, "].id") {
+				// a page named by something that is no item id
+				reason = ReasonInvalidDocument
+			}
+			results[i] = &Result{ReservationID: echoID(items[i].ReservationID), State: StateRejected, Reason: reason,
 				Field: f, Message: msg}
 		}
 	}
@@ -310,14 +316,25 @@ func validateItem(it *Item) (field string, message string) {
 		if err := collab.ValidateActorID(d.ActorID); err != nil {
 			return fmt.Sprintf("documents[%d].actorId", j), "invalid actorId"
 		}
-		if d.UUID == "" && (d.ID == "" || d.Epoch == "") {
-			return fmt.Sprintf("documents[%d]", j), "give uuid, or id and epoch"
+		if d.ID == "" {
+			return fmt.Sprintf("documents[%d].id", j), "the id of the page is required"
 		}
-		if len(d.UUID)+len(d.ID)+len(d.Epoch)+len(d.Path)+len(d.Destination) > maxDocumentLinkLength {
+		if !validItemID(d.ID) {
+			return fmt.Sprintf("documents[%d].id", j), "the id of the page is no item id"
+		}
+		if len(d.ID)+len(d.Path)+len(d.Destination) > maxDocumentLinkLength {
 			return fmt.Sprintf("documents[%d]", j), fmt.Sprintf("the fields are longer than %d bytes together", maxDocumentLinkLength)
 		}
 	}
 	return "", ""
+}
+
+// legacyIDPattern is an item id from before the registry: the decimal xxhash64 of a path
+var legacyIDPattern = regexp.MustCompile(`^[0-9]{1,20}$`)
+
+// validItemID reports whether id has the form of an item id: a UUID or a legacy id
+func validItemID(id string) bool {
+	return ValidReservationID(id) || legacyIDPattern.MatchString(id)
 }
 
 // typeRank is the order in which a registration places its items: folders, pages, files
@@ -398,17 +415,13 @@ func (m *Manager) prepare(accountID string, it *Item, callPages map[string]bool)
 	found, inCall := 0, 0
 	for _, d := range it.Documents {
 		d.CurrentPath, d.PageUUID, d.inCall = "", "", false
-		switch {
-		case d.UUID != "" && callPages[d.UUID] && d.UUID != it.ReservationID:
-			// placed before the files; found after the pages, see resolveCallPages
-			d.PageUUID, d.inCall = d.UUID, true
+		if callPages[d.ID] && d.ID != it.ReservationID {
+			// a page of the same call: its id and the uuid of its state are its reservation id.
+			// Placed before the files; found after the pages, see resolveCallPages
+			d.PageUUID, d.inCall = d.ID, true
 			inCall++
-		case d.UUID != "":
-			if p, ok := m.sync.DocumentPathByUUID(d.UUID); ok {
-				d.CurrentPath, d.PageUUID = p, d.UUID
-			}
-		default:
-			d.CurrentPath, d.PageUUID, _ = m.sync.DocumentByID(d.ID, d.Epoch)
+		} else {
+			d.CurrentPath, d.PageUUID, _ = m.sync.DocumentByID(d.ID)
 		}
 		if d.CurrentPath != "" {
 			found++
@@ -565,6 +578,28 @@ func (m *Manager) place(accountID string, device string, it *Item, p *prepared) 
 		if existing.Received > 0 {
 			r.SHA256, r.Size = existing.SHA256, existing.Size
 		}
+		r.ItemID = existing.ItemID
+		return m.store(r, current), false
+	}
+	join, rej := m.checkID(accountID, it.Type, it.ReservationID)
+	if rej != nil {
+		return m.storeRejection(r, current, rej), false
+	}
+	if join != "" {
+		// the file of an earlier try is there, maybe moved since: joined only if it has the
+		// registered bytes, else the client's version would be lost
+		sha, size, err := m.fileAt(join)
+		if err != nil {
+			log.Printf("Unable to hash %s for reservation %s: %v", join, r.ReservationID, err)
+			return internalResult(r.ReservationID), false
+		}
+		if sha != it.SHA256 {
+			return &Result{ReservationID: it.ReservationID, State: StateRejected, Reason: ReasonChanged, Path: join,
+				ID: it.ReservationID, Message: "the file of this reservation id has other bytes: replace it, or register with a new reservationId"}, false
+		}
+		r.Path, r.Renamed, r.ItemID = join, join != it.Path, it.ReservationID
+		r.SHA256, r.Size = sha, size
+		r.State, r.Received = StateDone, size
 		return m.store(r, current), false
 	}
 
@@ -578,9 +613,10 @@ func (m *Manager) place(accountID string, device string, it *Item, p *prepared) 
 	}
 	r.Path = decision.path
 	r.Renamed = decision.path != it.Path
-	r.State = StateRegistered
+	r.State, r.ItemID = StateRegistered, r.ReservationID
 	if decision.done {
-		r.State, r.Received = StateDone, r.Size
+		// the same file is there: the registration joins it
+		r.State, r.Received, r.ItemID = StateDone, r.Size, m.idAt(r.Path)
 	}
 	res := m.store(r, current)
 	if res.State != StateRejected && r.Renamed {
@@ -614,8 +650,37 @@ func (m *Manager) store(r *Reservation, current *Reservation) *Result {
 	return res
 }
 
+// fileAt returns the sha256 and the size of the file at a path of the docs folder. Caller holds
+// fsLock.
+func (m *Manager) fileAt(rel string) (sha string, size int64, err error) {
+	abs, err := m.abs(rel)
+	if err != nil {
+		return "", 0, err
+	}
+	info, err := os.Lstat(abs)
+	if err != nil {
+		return "", 0, err
+	}
+	if !info.Mode().IsRegular() {
+		return "", 0, fmt.Errorf("%s is no regular file", rel)
+	}
+	sha, err = wiki.FileSHA256(abs)
+	return sha, info.Size(), err
+}
+
+// internalResult is the answer for an item the server could not decide: nothing is stored, the
+// client registers it again
+func internalResult(id string) *Result {
+	return &Result{ReservationID: id, State: StateRejected, Reason: ReasonInternal,
+		Message: "the server cannot store the registration: register it again"}
+}
+
 // storeRejection stores a rejected registration; a reservation it had is released
 func (m *Manager) storeRejection(r *Reservation, current *Reservation, rej *rejection) *Result {
+	if rej.reason == ReasonInternal {
+		// not stored: the reservation stays as it was, the client registers again
+		return &Result{ReservationID: r.ReservationID, State: StateRejected, Reason: ReasonInternal, Message: rej.message}
+	}
 	r.State, r.Reason, r.Message, r.Received = StateRejected, rej.reason, rej.message, 0
 	// the path a client asked for, for the list, unless it is no valid path
 	if rej.reason != ReasonInvalidName && rej.reason != ReasonBlocked {
@@ -626,6 +691,31 @@ func (m *Manager) storeRejection(r *Reservation, current *Reservation, rej *reje
 		m.removePart(r.ReservationID)
 	}
 	return res
+}
+
+// checkID decides a new registration by the registry row of its reservation id, see
+// docs/stable-ids.md section 7. An id the registry does not know is free, unless it is the uuid
+// of a document state. A live row of the same type that a reservation of the account created is
+// the item of an earlier try of this registration whose answer was lost (a crash after the item
+// was written, before the registration was stored): join is its current path, and nothing is
+// created. Any other row, a missing or deleted one too, gives id-exists. Caller holds fsLock.
+func (m *Manager) checkID(accountID string, itemType string, id string) (join string, rej *rejection) {
+	item, ok, err := m.tm.Registry().Item(id)
+	if err != nil {
+		log.Printf("Unable to check the reservation id %s: %v", id, err)
+		return "", reject(ReasonInternal, "the server cannot check the id: register it again later")
+	}
+	if ok {
+		if item.State == itemids.StateLive && item.Origin == itemids.OriginReservation && item.AccountID == accountID &&
+			item.Type == itemType {
+			return item.Path, nil
+		}
+		return "", reject(ReasonIDExists, "an item with the id %s exists or existed: register with a new reservationId", id)
+	}
+	if m.sync.UUIDExists(id) {
+		return "", reject(ReasonIDExists, "a page with the uuid %s exists or existed: register with a new reservationId", id)
+	}
+	return "", nil
 }
 
 // lockedResult is result with mu taken
@@ -664,8 +754,18 @@ func (m *Manager) result(r *Reservation) *Result {
 		res.Path = p
 		res.Epoch, res.Heads = r.Epoch, append([]string(nil), r.Heads...)
 	}
-	res.ID = m.ID(res.Path)
+	res.ID = m.IDOf(r)
 	return res
+}
+
+// IDOf returns the item id of a registration: the item it creates or joins, "" for a rejected
+// one
+func (m *Manager) IDOf(r *Reservation) string {
+	if r.ItemID != "" || r.State != StateDone {
+		return r.ItemID
+	}
+	// a file that joined a file the registry did not know at the time
+	return m.idAt(r.Path)
 }
 
 // checkQuotaLocked checks the limits of the account with the new registration. Caller holds mu.
@@ -792,7 +892,7 @@ func (m *Manager) decidePath(requested string, sha string, size int64, except st
 		break
 	}
 	if missing {
-		if err := m.mkdirAll(dir); err != nil {
+		if err := m.mkdirAll(dir, "", ""); err != nil {
 			log.Printf("Unable to create the folder %s: %v", dir, err)
 			return pathDecision{}, reject(ReasonInvalidName, "the folder %s cannot be created", dir)
 		}
@@ -870,8 +970,9 @@ func (m *Manager) abs(rel string) (string, error) {
 }
 
 // mkdirAll creates a folder relative to the docs folder, with its parents. Every new folder
-// gets a new id in the item registry. Caller holds fsLock.
-func (m *Manager) mkdirAll(rel string) error {
+// gets a new id in the item registry; the folder rel itself gets leafID if it is set, as the item
+// of the reservation of the account. Caller holds fsLock.
+func (m *Manager) mkdirAll(rel string, leafID string, accountID string) error {
 	if _, err := m.abs(rel); err != nil {
 		return err
 	}
@@ -885,7 +986,11 @@ func (m *Manager) mkdirAll(rel string) error {
 		if info, err := os.Stat(abs); err == nil && info.IsDir() {
 			continue
 		}
-		err = m.tm.WriteNewItem(wiki.TypeSection, dir, itemids.NewID(), itemids.OriginServer, "", func() error {
+		id, origin, account := itemids.NewID(), itemids.OriginServer, ""
+		if dir == rel && leafID != "" {
+			id, origin, account = leafID, itemids.OriginReservation, accountID
+		}
+		err = m.tm.WriteNewItem(wiki.TypeSection, dir, id, origin, account, func() error {
 			return os.Mkdir(abs, 0o755)
 		})
 		if err != nil {

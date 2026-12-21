@@ -9,7 +9,6 @@ import (
 	"strconv"
 	"strings"
 
-	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/itemids"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/metrics"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
 )
@@ -58,11 +57,25 @@ func (m *Manager) placeSection(accountID string, device string, it *Item, p *pre
 	if p.rejected != nil {
 		return m.storeRejection(r, current, p.rejected), false
 	}
-	folder, created, rej := m.decideFolder(m.mapAccountFolders(accountID, it.Path), it.ReservationID)
+	join, rej := m.checkID(accountID, it.Type, it.ReservationID)
+	if rej != nil {
+		return m.storeRejection(r, current, rej), false
+	}
+	if join != "" {
+		// the folder of an earlier try is there, maybe moved since
+		r.Path, r.State, r.Renamed, r.ItemID = join, StateDone, join != it.Path, it.ReservationID
+		return m.store(r, current), false
+	}
+	folder, created, rej := m.decideFolder(m.mapAccountFolders(accountID, it.Path), it.ReservationID, accountID)
 	if rej != nil {
 		return m.storeRejection(r, current, rej), created
 	}
 	r.Path, r.State, r.Renamed = folder, StateDone, folder != it.Path
+	r.ItemID = it.ReservationID
+	if !created {
+		// the folders merge: the registration joins the folder that is there
+		r.ItemID = m.idAt(folder)
+	}
 	res := m.store(r, current)
 	res.Created = created && res.State == StateDone
 	if res.State == StateDone && r.Renamed {
@@ -71,11 +84,11 @@ func (m *Manager) placeSection(accountID string, device string, it *Item, p *pre
 	return res, created
 }
 
-// decideFolder decides the path of a folder: the requested folder mapped through the redirect
-// table, missing parents created. A folder that is there is the folder (they merge); a file or a
-// file on its way at the path gives the next free name (neu-2). created is true when folders were
-// created. Caller holds fsLock.
-func (m *Manager) decideFolder(requested string, except string) (string, bool, *rejection) {
+// decideFolder decides the path of a folder: the requested folder mapped through the path
+// history, missing parents created. A folder that is there is the folder (they merge); a file or
+// a file on its way at the path gives the next free name (neu-2). created is true when the folder
+// was created: it gets the id except, the reservation id of the account. Caller holds fsLock.
+func (m *Manager) decideFolder(requested string, except string, accountID string) (string, bool, *rejection) {
 	if _, rej := validatePath(requested); rej != nil {
 		return "", false, rej
 	}
@@ -117,7 +130,7 @@ func (m *Manager) decideFolder(requested string, except string) (string, bool, *
 				continue
 			}
 		}
-		if err := m.mkdirAll(p); err != nil {
+		if err := m.mkdirAll(p, except, accountID); err != nil {
 			log.Printf("Unable to create the folder %s: %v", p, err)
 			return "", false, reject(ReasonInvalidName, "the folder %s cannot be created", p)
 		}
@@ -189,6 +202,8 @@ func (m *Manager) placePage(accountID string, device string, it *Item, p *prepar
 		}
 		if ok {
 			r.Path, r.State, r.Renamed, r.Epoch, r.Heads = a.Path, StateDone, a.Path != it.Path, a.Epoch, a.Heads
+			// the id of the page that is there; "" lets the answer look it up
+			r.ItemID = m.idAt(a.Path)
 			res := m.storeAdopted(r, current)
 			res.Created, res.Recovered = a.Written, true
 			return res, a.Written
@@ -196,11 +211,19 @@ func (m *Manager) placePage(accountID string, device string, it *Item, p *prepar
 		if quota := m.checkPages(accountID, current, it); quota != nil {
 			return quota, false
 		}
-		return m.storeRejection(r, current, reject(ReasonUUIDExists,
+		return m.storeRejection(r, current, reject(ReasonIDExists,
 			"a page with the uuid %s exists or existed: register with a new reservationId", it.ReservationID)), false
 	}
 	if quota := m.checkPages(accountID, current, it); quota != nil {
 		return quota, false
+	}
+	// a page of an earlier try has its state, which the recovery above finds: any row here is
+	// someone else's
+	if join, rej := m.checkID(accountID, it.Type, it.ReservationID); rej != nil || join != "" {
+		if rej == nil {
+			rej = reject(ReasonIDExists, "an item with the id %s exists or existed: register with a new reservationId", it.ReservationID)
+		}
+		return m.storeRejection(r, current, rej), false
 	}
 	if p.rejected != nil {
 		return m.storeRejection(r, current, p.rejected), false
@@ -209,13 +232,14 @@ func (m *Manager) placePage(accountID string, device string, it *Item, p *prepar
 	if rej != nil {
 		return m.storeRejection(r, current, rej), decision.created
 	}
-	epoch, err := m.sync.AdoptLocked(p.client, it.ReservationID, decision.path, accountID, itemids.NewID())
+	// the page's id is its reservation id, like the uuid of its state
+	epoch, err := m.sync.AdoptLocked(p.client, it.ReservationID, decision.path, accountID, it.ReservationID)
 	if err != nil {
 		log.Printf("Unable to adopt the page %s: %v", decision.path, err)
 		return &Result{ReservationID: it.ReservationID, State: StateRejected, Reason: ReasonInternal,
 			Message: "the server cannot store the page: register it again"}, decision.created
 	}
-	r.Path, r.State, r.Renamed = decision.path, StateDone, decision.path != it.Path
+	r.Path, r.State, r.Renamed, r.ItemID = decision.path, StateDone, decision.path != it.Path, it.ReservationID
 	r.Epoch, r.Heads = epoch, p.client.Heads
 	res := m.storeAdopted(r, current)
 	res.Created = true
