@@ -1,0 +1,627 @@
+# Offline resources (design draft)
+
+Status: draft for review, nothing implemented. Written by the backend session together with the
+Android and web sessions. Companion design: [pdf.md](pdf.md).
+
+MkDocsEditor must be usable offline: that is why documents are Automerge documents. Text already
+works offline (see [sync-protocol.md](sync-protocol.md), "Guarantee: edits are never lost").
+Files do not: adding an image to a page needs the server today, and images that were never
+downloaded are missing offline. This design closes that gap. While offline, a user can add,
+replace and delete images and other files, see them in the page right away, and everything syncs
+when the server can be reached again. Working offline should feel as if the backend were not
+needed, except for what only the backend can do.
+
+## Contents
+
+1. [Decisions](#1-decisions)
+2. [Today](#2-today)
+3. [Overview](#3-overview)
+4. [Staging on the client](#4-staging-on-the-client)
+5. [The uploads API](#5-the-uploads-api)
+6. [Where the file goes](#6-where-the-file-goes)
+7. [Name conflicts: rename and reference rewrite](#7-name-conflicts-rename-and-reference-rewrite)
+8. [Order on reconnect](#8-order-on-reconnect)
+9. [What other clients show](#9-what-other-clients-show)
+10. [Rejected uploads](#10-rejected-uploads)
+11. [Replacing and deleting offline](#11-replacing-and-deleting-offline)
+12. [Not offline: moves, folder and page operations](#12-not-offline-moves-folder-and-page-operations)
+13. [Expiry and cleanup](#13-expiry-and-cleanup)
+14. [Offline reading: prefetch](#14-offline-reading-prefetch)
+15. [Android](#15-android)
+16. [Web](#16-web)
+17. [Backend implementation](#17-backend-implementation)
+18. [Compatibility](#18-compatibility)
+19. [Phases, PRs and tests](#19-phases-prs-and-tests)
+
+## 1. Decisions
+
+Markus decided two points on which the clients disagreed:
+
+1. **Name conflicts are solved by the server.** If the name an offline client used is taken by
+   a different file when the upload arrives, the server stores the upload under a free name and
+   rewrites the links to it (section 7). The client gets the final path and id back and never
+   rewrites the link itself.
+2. **Clients register their pending uploads before their documents sync.** On reconnect, a
+   client first sends the metadata of everything it staged (path, sha256, size, uploader). Only
+   then do its documents sync, and only then does it send the bytes. Other clients show "Waiting
+   for upload from Anna" for such a link instead of a broken image (section 9). Registrations
+   that never complete expire (section 13).
+
+Decided by this design:
+
+3. **One upload path for online and offline.** A client always stages a file locally first,
+   writes the link, and registers and uploads it through the queue. Online this happens within
+   a second; offline it waits. There is no separate online upload code.
+4. **Files are addressed by path, not id.** Resource ids are a hash of the absolute server path
+   (section 2), which a client cannot compute, so the uploads API works with paths and returns
+   the id.
+5. **Moves, renames and deletes of folders and pages stay online-only** (section 12). Replacing
+   and deleting files work offline with a condition on the version (section 11).
+6. **Web goes as far as an IndexedDB queue without a service worker** (section 16).
+
+## 2. Today
+
+**Resources** are all files in the docs folder that are not pages (`.md`). The tree
+(`GET /section/`) lists them with `id`, `name`, `path`, `filesize`, `modtime`, `mimeType`,
+`kind`, `thumbnail`, `model` and `modelRevision` ([references.md](references.md) section 9).
+
+**Ids** are `xxhash64` of the **absolute server path** (`wiki.TreeManager.GenerateID`), so a
+client cannot compute an id from a path. Both clients resolve the relative link of a page
+against their copy of the tree and take the id from there (Android `WikiTree.resolve`, web
+`services/treeIndex.ts`). A move changes the id. The redirect table maps old ids to new ones
+([references.md](references.md) section 7).
+
+**Upload:** `POST /resource/{sectionId}/{name}/`, multipart field `file`.
+`TreeManager.CreateResource` creates the file with `O_EXCL`. An existing name gives
+`409 conflict`. Then the tree is rebuilt, a commit made, and the answer is the resource JSON.
+There is no content hash, no size limit on this route (the MCP upload URL has
+`server.maxUploadBytes`, default 64 MiB), and no resume. Clients pick a unique name against
+their cached tree before uploading, and shrink large photos.
+
+**Replace** exists only in the MCP tool `upload_resource` (`TreeManager.ReplaceResource`,
+atomic). **Delete:** `DELETE /resource/{id}/`. **Move/rename:** `POST /move/`, with the move
+engine rewriting references in all pages ([references.md](references.md) section 5). The late
+fix rewrites references that offline clients bring to old paths of moved items when a page is
+written (section 6 there).
+
+**What breaks offline:**
+
+| | Android | Web |
+|---|---|---|
+| Add a file to a page | fails ("Adding images needs the page on the server") | fails ("Upload failed"), nothing kept |
+| See an image never viewed | "missing" placeholder | missing (no image bytes kept across reloads) |
+| See an image viewed before | from `filesDir/resources` | only until the tab reloads |
+| Replace/delete a file | fails | fails |
+| Others see a link to a file still on its way | broken image | broken image |
+
+## 3. Overview
+
+```
+ client (offline)                         client (back online)                     server
+ ────────────────                         ────────────────────                     ──────
+ pick/paste file
+ shrink, sha256, uploadId
+ store bytes in staging
+ insert link (Automerge edit)
+ preview from staging
+                                          1. POST /uploads/ (metadata of all) ───▶ reserve paths,
+                                             ◀── final path + id per upload        rename on conflict
+                                          2. documents sync (link text arrives) ─▶ rewrite links if renamed
+                                          3. PUT /uploads/{id}/content/ (chunks) ▶ verify sha256, write file,
+                                             ◀── resource JSON                     commit, tree-changed
+                                          drop the staged copy once the tree has it
+```
+
+Other clients see a registered upload in `GET /uploads/` and show a placeholder until the file is
+in the tree.
+
+## 4. Staging on the client
+
+A **staged file** is a file the client holds for upload. It stays until the server has it (or the
+user gives up). It has:
+
+| Field | Meaning |
+|---|---|
+| `uploadId` | UUID v4 made by the client when the file is staged. The idempotency key of everything that follows |
+| `sha256` | of the bytes as uploaded (after shrinking), lowercase hex |
+| `size`, `mimeType` | of those bytes |
+| `path` | the intended path relative to the docs folder, e.g. `garten/bilder/beet.jpg`. The client picks the name as today: sanitised, unique against its tree and its other staged files |
+| `documents` | the pages the client inserted a link into: `{id, epoch, path}` at the time, plus the link destination as written (`bilder/beet.jpg`) |
+| `mode` | `create`, or `replace` with the base version (section 11) |
+| `state` | `staged` → `registered` → `uploading` → `done`, or `failed` (+ reason), `conflict` (replace only) |
+| `finalPath`, `finalId` | from the server's answer |
+
+The link is inserted at once as a normal Automerge edit, so the text sync needs no change. The
+client's tree overlay resolves the link to the staged file, so the editor, the rendered view, the
+pickers and printing ([pdf.md](pdf.md)) show it from the local copy, with a small "not uploaded
+yet" badge for the uploader.
+
+If the user pastes the same link into another page while it is still staged, the client adds
+that page to `documents` and registers again (registration is idempotent and merges the list).
+
+The bytes are content-addressed (`<staging>/<sha256>`), so the same file staged twice is
+stored once. The queue record and the bytes are deleted when the tree has the resource with that
+path and the client has re-keyed its caches to `finalId`.
+
+## 5. The uploads API
+
+New endpoints, feature `uploads` in `GET /server-info/`. They need the `editor` or `admin` role
+(app tokens: `write`), except `GET /uploads/`, which any role can read.
+
+### Register: `POST /uploads/`
+
+Body: up to 100 uploads per call. Clients send everything not yet `done` in one call on reconnect.
+
+```json
+{
+  "device": "Pixel 8",
+  "uploads": [
+    {
+      "uploadId": "5b0c8f0e-…",
+      "path": "garten/bilder/beet.jpg",
+      "sha256": "9f86d08…",
+      "size": 1834201,
+      "mimeType": "image/jpeg",
+      "mode": "create",
+      "documents": [
+        { "id": "1893…", "epoch": "k2…", "path": "garten/index.md", "destination": "bilder/beet.jpg" }
+      ]
+    }
+  ]
+}
+```
+
+Answer `200`, one result per upload in the same order:
+
+```json
+{
+  "results": [
+    {
+      "uploadId": "5b0c8f0e-…",
+      "state": "registered",
+      "path": "garten/bilder/beet-2.jpg",
+      "id": "4471…",
+      "renamed": true,
+      "received": 0
+    }
+  ]
+}
+```
+
+| `state` | Meaning |
+|---|---|
+| `registered` | the path is reserved for this upload. `received` bytes are already there (resume) |
+| `done` | nothing to send: the file is already at `path` with this sha256 (a retry after a lost answer, or another client uploaded the same file). `resource` holds the resource JSON |
+| `rejected` | not possible, `reason` and `message` say why (section 10). The registration is kept so other clients see "failed" |
+| `conflict` | `replace` only: the file changed since the base version (section 11) |
+
+`path` and `id` are final: the id is the one the resource will have, so clients can key their
+caches now. `GET /resource/{id}/…` answers `404` until the upload is done. `renamed` is true
+when `path` differs from the requested one (sections 6 and 7).
+
+Registering again with the same `uploadId` returns the current state and never reserves a
+second path. A changed `sha256` or `size` is allowed while nothing has been received (the user
+re-shrank the photo); afterwards it is `409`. An `uploadId` belongs to the account that
+registered it.
+
+### Send the bytes: `PUT /uploads/{uploadId}/content/`
+
+The whole file in one request, or in chunks with
+`Content-Range: bytes <first>-<last>/<size>` (at most 8 MiB per chunk). A chunk must start at
+the current offset, else `409` with `details.received`. `HEAD /uploads/{uploadId}/` answers
+`Upload-Received: <bytes>`.
+
+Each chunk is answered with `204` and `Upload-Received`. The last chunk is answered once the
+server has checked size and sha256 and written, committed and indexed the file: `201` with the
+resource JSON. A wrong sha256 gives `422` with `reason: "hash-mismatch"`, and the received
+bytes are dropped. A `PUT` after `done` answers `200` with the resource JSON, so a lost answer is
+harmless.
+
+### List: `GET /uploads/`
+
+All registrations that are not finished (`registered`, `receiving`, `rejected`), and those that
+finished (`done`, `expired`, `cancelled`) in the last 24 hours:
+
+```json
+{
+  "uploads": [
+    {
+      "uploadId": "5b0c8f0e-…", "path": "garten/bilder/beet-2.jpg", "id": "4471…",
+      "state": "receiving", "size": 1834201, "received": 524288, "mimeType": "image/jpeg",
+      "uploader": { "accountId": "k3x8…", "displayName": "Anna", "color": "#e8590c" },
+      "device": "Pixel 8", "createdAt": "…", "updatedAt": "…", "expiresAt": "…",
+      "reason": null
+    }
+  ]
+}
+```
+
+The events websocket sends `{"type": "uploads-changed"}` (debounced to at most one per second)
+when this list changes, and `tree-changed` when an upload is done, as for every change in the
+docs folder.
+
+### Cancel: `DELETE /uploads/{uploadId}/`
+
+The uploader (or an admin) gives up an upload: the reservation and the received bytes are dropped.
+`204`, also when it is already gone. The links stay in the text. Removing them is a normal edit
+of the user.
+
+### Existing routes
+
+- `POST /resource/{sectionId}/{name}/` stays for old clients. It answers `409` when the path is
+  reserved by a registration with a different sha256. It accepts an optional form field
+  `sha256` (same meaning as above), and it gets the size limit `server.maxUploadBytes`
+  (`413`).
+- `DELETE /resource/{id}/` gets an optional condition (section 11).
+
+## 6. Where the file goes
+
+The server decides the final path when the upload is registered, in this order:
+
+1. **The page moved meanwhile.** For uploads with `documents`, the server finds each page's
+   current path through the redirect table (id + epoch, as for document websockets). The link
+   destination as written is resolved against the page's **current** path. Then the link text
+   stays correct without a rewrite, because relative links move with the page. With several
+   documents, the first one decides, and the others get rewrites if needed (section 7).
+2. **The target folder moved meanwhile.** If the resolved folder does not exist, but the folder
+   at the path the client asked for was moved (redirect table), the file goes into the moved
+   folder, and the link is rewritten (section 7).
+3. **The target folder was deleted or never existed.** The folders are created (`mkdir -p`,
+   validated names, inside the docs folder). The user put the file there on purpose. An empty
+   section with one image is no harm.
+4. **Name taken.** Another file at the path with a different sha256, or a registration of
+   another upload with a different sha256. The server picks a free name, `<stem>-2.<ext>`,
+   `<stem>-3.<ext>`, …, and marks the upload `renamed`. The same sha256 at the path is no
+   conflict: the upload is `done` (a file is there) or joins the other registration, and
+   whichever sends the bytes first completes both.
+5. **Invalid path.** Outside the docs folder, a hidden or blacklisted name (`mkdocs.yml`
+   and the other names the move validation refuses, see [references.md](references.md)
+   section 5 "Validation"), or a `.md` name
+   (pages are not resources). Rejected (section 10).
+
+The decision is recorded with the registration and checked again when the last chunk arrives,
+under the tree lock. A registration reserves its path: no other upload, REST upload, move or
+MCP tool can put a different file there meanwhile. A move of the folder that holds a
+reservation moves the reservation with it (the move engine maps reserved paths like tree paths).
+
+## 7. Name conflicts: rename and reference rewrite
+
+When the final path differs from what the client wrote into its pages (`renamed`, or a moved
+folder), the **server** rewrites the links, as the move engine does. The client must not do
+it as well: two identical replacements of the same text by two actors would merge into
+duplicated text.
+
+Unlike a move, the old path is not free: another file may live there, with links to it that
+are correct. So the rewrite is scoped:
+
+- only in the pages listed in `documents` of the registration (Android and web track where
+  they inserted the link, section 4);
+- only links whose destination resolves to the requested path;
+- only links whose characters were written by the uploading account (per-character authorship,
+  [sync-protocol.md](sync-protocol.md) section 7). A link to the same path written by someone
+  else points to the other file and stays.
+
+**When.** The link text usually reaches the server *after* the registration, with the page's
+sync (section 8). So the server keeps an **upload rename** for each such upload
+(`uploadId`, account, documents, requested path, final path). It applies it:
+
+- at registration, to pages that already contain the link;
+- in the late-fix step that runs before a page is written to disk
+  (`docSession.fixMovedReferencesLocked`, [references.md](references.md) section 6
+  "Late fixes"), as a change of the server actor, which reaches all clients through sync;
+- once more when the upload is done.
+
+An upload rename stays active until 30 days after the upload is done. The rewrite uses the
+move engine's reference edits (`references.ReferenceEdits`/`SpliceEdits`), so the style of the
+link is kept (angle brackets, titles, attributes like `{ width="300" }`).
+
+**The uploader's client** re-keys its staged file to `finalPath`/`finalId` when the answer
+arrives, and resolves both the requested and the final path to the staged file until the
+rewritten link reaches it through sync.
+
+## 8. Order on reconnect
+
+The client does this, in this order, whenever it reconnects (and right away when a file is
+staged while online):
+
+1. **Register** all staged uploads that are not `done` (`POST /uploads/`, one call). On Android
+   this is a gate that the document sessions (`AutomergeDocumentSyncManager`) and
+   `UploadUnsyncedChanges` wait for. On web the document sessions wait for it. The gate opens
+   after the answer, or after 10 seconds or an error, so a failing uploads endpoint never
+   blocks text sync. Text sync must never depend on files.
+2. **Sync documents** as today. The link text arrives at the server, which applies upload
+   renames if any (section 7).
+3. **Send the bytes** in the background, oldest first, images before other files, one upload at
+   a time, resuming at `received`. Large files never hold back text.
+
+If a client skips step 1 (an old version, a crash in between), nothing breaks. Others see a
+broken link until the file arrives, as today.
+
+## 9. What other clients show
+
+A client resolves a link to a file in this order:
+
+1. The tree has the path → the resource, as today.
+2. Its own staging has the path → the local copy (uploader only).
+3. `GET /uploads/` has a registration for the path:
+   - `registered`/`receiving`: a placeholder box with the alt text, a cloud icon and "Waiting
+     for upload from Anna (Pixel 8)". With `received > 0`, a progress bar.
+   - `rejected`: "Upload from Anna failed: file too large" (the `reason` text).
+4. Otherwise → missing, as today.
+
+Clients refetch `GET /uploads/` on connect, on `uploads-changed` and on `tree-changed`, and
+check the links of open pages again after each refetch (see also the client rule in
+[references.md](references.md) section 12 "After a move"). The file panels (Android resource
+picker, web Files panel) list pending uploads under "Uploading" and not under "Broken links".
+The link checks (`GET /references/broken/`) report such links with `pending: true` and the
+upload's state.
+
+## 10. Rejected uploads
+
+| `reason` | When | Retry? |
+|---|---|---|
+| `forbidden` | the account is a reader now, or the token only has `read` | no |
+| `too-large` | `size` > `server.maxUploadBytes` | with a smaller file |
+| `quota` | the account's pending bytes would exceed `server.uploads.maxPendingBytes` (default 1 GiB) | later |
+| `invalid-name`, `blacklisted` | see section 6, step 5 | with another name |
+| `hash-mismatch` | the bytes did not match the sha256 (from `PUT`) | yes, automatically, from 0 |
+
+**The link text is never removed by the server.** The uploader's client marks the staged file
+`failed` and shows the reason on the image (in the editor and the rendered view) and in the
+uploads list, with actions:
+
+- **Try again**, for reasons that may pass later.
+- **Use a smaller version**, for `too-large` images: re-shrink, new sha256, register again with
+  the same `uploadId`.
+- **Choose another name** (`invalid-name`, `blacklisted`): the client edits its own link here,
+  because the server did not touch it. This is a user edit, not a rename by the server, so
+  there is no duplication.
+- **Remove from page**: deletes the link (a normal edit) and cancels the upload.
+- **Save file elsewhere**: hands the staged bytes to the system (share sheet, download), so
+  nothing is lost.
+
+Other clients show the failed state (section 9) until the uploader acts or the registration
+expires.
+
+## 11. Replacing and deleting offline
+
+**Replace** (a new version of an existing file, same path and id): the client stages with
+`mode: "replace"` and the base version it replaced, `base: {"sha256": "…"}` when it holds the
+old bytes, else `base: {"size": …, "modtime": "…"}` from its tree. The server compares at
+registration and again under the tree lock at the last chunk:
+
+- base matches → `registered`, and on completion the file is replaced atomically
+  (`ReplaceResource`), so links and id stay.
+- base differs (someone else changed the file meanwhile) → `conflict` with `details.current`
+  (size, modtime, uploader of the last change). The client asks: **overwrite anyway** (register
+  again with the current version as base), **keep both** (stage as a new file
+  `<stem>-2.<ext>` with `mode: "create"`; the link stays on the old file and the user decides),
+  or **discard** the local version.
+- the file is gone (deleted or moved) → `conflict` with `details.current: null` and, if moved,
+  `details.movedTo`. Same choices, "overwrite" meaning "create it again".
+
+The server hashes existing files on demand for this comparison. Hashes are cached by path, size
+and modtime in `<stateDir>/hashes/`.
+
+**Delete:** the client queues the delete with the version the user saw and the backlinks
+(`GET /resource/{id}/backlinks/`) it showed in the confirmation. On reconnect, it fetches the
+backlinks again. If new pages link to the file, it asks again ("2 more pages use this image
+now"). Then it sends `DELETE /resource/{id}/` with `If-Match: "sha256:<hex>"` or
+`If-Unmodified-Since: <modtime>`:
+
+- `204` deleted.
+- `412` the file changed since → ask the user again, showing the new version.
+- `404` with `details.movedTo` → it moved; ask again with the new path.
+- `404` without → already gone, done.
+
+Deleting a staged file that was never uploaded is a local cancel (`DELETE /uploads/{id}/` if it
+was registered).
+
+## 12. Not offline: moves, folder and page operations
+
+Out of scope, on purpose:
+
+- **Moving or renaming** files, pages or folders. The move engine rewrites references in every
+  page of the wiki, also those the client does not have or that others are editing right now,
+  and it validates against the current tree. Replaying a queued move later can conflict with
+  moves and edits made meanwhile in ways that need the user's decision anyway. Late fixes
+  already repair what offline edits bring to moved items.
+- **Deleting pages or folders.** It is destructive. The client cannot see what others added
+  meanwhile, and a page's Automerge history would end on the word of a stale client.
+- **Creating pages and folders.** A new page needs an Automerge document that the server
+  creates today (`POST /document/`). Doing it offline means client-made document identities
+  (UUID and epoch) and path reservations like the ones above. It is the most valuable next
+  step, but it gets its own design. Folders come into existence offline only as targets of
+  uploads (section 6).
+
+While offline, clients disable these actions with a hint "Needs a connection to the server"
+and do not queue them.
+
+## 13. Expiry and cleanup
+
+- A registration expires when nothing happened for `server.uploads.pendingDays` (default 30):
+  no chunk, no new registration. Its partial bytes are deleted, its reservation is released,
+  and it shows as `expired` in `GET /uploads/` for 24 hours. After that its links count as
+  broken, as today.
+- The uploader is not hurt by an expiry. Its client still has the staged file and registers
+  again with the same `uploadId`, which creates a new registration (and may rename if the path
+  was taken meanwhile).
+- `done`, `rejected` and `cancelled` registrations leave `GET /uploads/` after 24 hours. The
+  table keeps `uploadId` → final path and sha256 for 90 days, so late retries are still
+  answered `done`.
+- On start, the server deletes partial files without a registration and registrations without
+  their partial file (then `received: 0`).
+- Upload renames stay active until 30 days after `done` (section 7).
+- Clients drop a staged file when the tree has it. A `failed` file stays until the user acts. The
+  client lists it in its uploads screen, so it is not forgotten.
+
+## 14. Offline reading: prefetch
+
+Offline reading needs the files of the pages the client keeps locally, not only those it happened
+to show.
+
+**Backend:** `GET /references/resources/` lists every resource linked from at least one page,
+with `id`, `path`, `filesize`, `modtime`, `kind`, `thumbnail`, `model` and the number of linking
+pages, from the reference index ([references.md](references.md) section 4). Clients diff it
+with their cache instead of parsing every page.
+
+**Android:**
+
+- `OfflineSyncWorker`, after the page texts, downloads the listed images (`kind: image`) into
+  the per-server resource store (below), newest pages first.
+- Images up to 10 MB are fetched as originals. Larger ones are fetched as
+  `thumbnail/?size=1024`, with the original loaded on demand. 3D models get their still
+  (`thumbnail/`); the STL loads on demand. Other kinds (PDF, ZIP, video) are not prefetched;
+  a setting "Keep all files offline" includes them.
+- Budget: a setting with 250 MB / 1 GB (default) / 5 GB / unlimited / off. When it is full,
+  the least recently shown files go first. Staged files never count and are never evicted.
+- Only on unmetered networks by default (a setting allows mobile data), via WorkManager
+  constraints.
+- **Fix:** `AppStorageManager` writes `filesDir/resources/<resourceId>/<name>` for all servers
+  together. It moves into the server scope (`WikiScope`), keyed by id and modtime. The old
+  directory is dropped on upgrade (it is only a cache).
+
+**Web:** no prefetch. Without a service worker the app does not load offline at all, and image
+bytes are kept only in memory (section 16). Offline reading on web means a tab that is already
+open.
+
+## 15. Android
+
+Written with the Android session. Paths: `app/…` = `app/src/main/java/de/markusressel/mkdocseditor/`,
+`rest/…` = `rest/src/main/java/de/markusressel/mkdocsrestclient/`.
+
+- **Staging store**, per server scope (`WikiScope`): `<scope>/pending/<sha256>` for the bytes,
+  plus one queue record per `uploadId` (JSON file or an ObjectBox entity) with the fields of
+  section 4. Photos from the camera (`cacheDir/camera`) and picked files are copied in, so the
+  source may go away.
+- **Insert:** `UploadFilesUseCase` splits into *stage* (shrink, hash, store, choose the name
+  against the tree plus the staging store, insert the Markdown) and *send* (the worker). The
+  "append images" button (PR #254), the resource picker's Upload tab and the file browser
+  upload all stage. The offline message "Adding images needs the page on the server" goes away.
+- **Tree overlay:** `EditorResources.load` and `WikiTree.resolve` check the staging store when
+  the tree has no match. `imageGeneration` includes staged entries, so the preview swaps to the
+  server copy after the upload. Pending uploads of others (`GET /uploads/`) are part of the
+  overlay as placeholders (section 9). `ServerEvents` learns `uploads-changed`.
+- **Worker:** WorkManager unique work `upload-staged-files` next to `upload-unsynced-changes`
+  (needs CONNECTED, linear backoff 1 min, re-enqueued on network and session changes). It
+  registers (the gate of section 8, which the document sessions and `UploadUnsyncedChanges`
+  wait for), then streams each file from the staging store in 4 MiB chunks, resuming at
+  `received`. `RequestManager` gets a streaming body (no whole `ByteArray` in memory).
+- **Per-file states** in the UI: an uploads screen (from the overflow menu, with a badge while
+  something is pending or failed) and a badge on the image in the editor and the preview, with
+  the actions of section 10.
+- **Optional:** an `ACTION_SEND`/`SEND_MULTIPLE` receiver for images ("Add to page…"), which
+  stages into a picked page. Not needed for the rest.
+- **Prefetch and the per-scope resource store:** section 14.
+
+## 16. Web
+
+Written with the web session. Paths are relative to `src/`.
+
+**Scope:** an IndexedDB upload queue that survives reloads and runs whenever the app is open,
+with no service worker. A service worker / app shell (loading the app offline) is out of scope:
+
+- web is desktop-first, and Android is the offline and mobile client;
+- the common web case is a connection lost while the tab is open, which this covers, because
+  documents already persist;
+- a service worker brings app-shell versions against backend API versions and stale-bundle
+  update problems on a `:latest` k3s deployment;
+- Background Sync is Chromium-only.
+
+The queue is plain IndexedDB records with no tab-only state, so a service worker could drive it
+later.
+
+- **Store:** a new object store `uploads` in `mkdocseditor-wiki` (per account): the `Blob`,
+  `sha256` (`crypto.subtle.digest('SHA-256')`), the fields of section 4. Writes are claimed by
+  one tab at a time, like stored copies (`sync/storedCopy.ts`).
+- **Insert:** `stores/tree.ts` `uploadFiles` splits into stage + send. Paste and drop in the
+  editor (`editor/upload.ts`), the Files panel, "Upload files…" and dropping onto a folder all
+  stage, with names from `services/upload.ts` `uniqueName` against the tree plus staged
+  entries. Offline uploads no longer fail.
+- **Overlay:** staged entries and `GET /uploads/` entries merge into the tree index
+  (`services/treeIndex.ts`). `loadImages()` uses an object URL of the stored Blob for staged
+  files and shows the placeholder of section 9 for others' pending uploads, instead of
+  `.preview-image-missing`. The Files panel lists them as "Waiting to upload" / "Uploading" /
+  "Failed".
+- **Runner:** on connect and on the `online` event. It registers (the gate the document
+  sessions wait for), then sends one file at a time in 4 MiB chunks with progress in
+  `stores/transfers.ts`. `sync/events.ts` learns `uploads-changed`.
+- **No prefetch,** and image bytes stay in the in-memory cache (`services/resourceUrls.ts`).
+
+## 17. Backend implementation
+
+- **New package `internal/uploads`**: the registration table (SQLite in `activity.db` or its own
+  `uploads.db` in the state directory), partial files in `<stateDir>/uploads/<uploadId>.part`,
+  the path decision of section 6, expiry, and the hash cache. It depends on `wiki` (tree,
+  `CreateResource`/`ReplaceResource`, `LockFS`) and reaches `collab` through a small interface
+  for upload renames, so `collab` asks `uploads` for active renames in its late-fix step. The
+  dependency direction of AGENTS.md holds: `api` → `uploads` → `wiki`, `collab` ↔ `uploads`
+  only through an interface defined in `collab`.
+- **Completion** under the tree lock: check the reservation, write the file atomically
+  (`wiki.WriteFileFrom`, temp file + rename), rebuild the tree, commit
+  ("Upload garten/bilder/beet-2.jpg", the uploader as author, with "renamed from beet.jpg: name
+  taken" in the body), the same audit entry as REST uploads, `tree-changed`. Git LFS rules apply
+  as for every file.
+- **Move engine:** reservations inside a moved folder move with it, and a reservation's path
+  counts as taken in move validation (`MoveReasonExists`).
+- **References:** `GET /references/broken/` marks links to reserved paths `pending: true`.
+  `GET /references/resources/` for prefetch (section 14).
+- **Configuration:** `server.maxUploadBytes` (exists, default 64 MiB) now applies to all uploads;
+  `server.uploads.maxPendingBytes` (1 GiB per account); `server.uploads.pendingDays` (30).
+- **Metrics:** registrations by state, bytes received, completions, renames, rejections by reason.
+- **OpenAPI** and [sync-protocol.md](sync-protocol.md) (event `uploads-changed`) are updated in
+  the same PRs.
+
+## 18. Compatibility
+
+- **New client, old server** (no `uploads` feature): staging is off, and clients behave as today
+  (online upload with `POST /resource/…`, offline adding disabled). Prefetch uses
+  `GET /references/resources/` only when present; otherwise Android parses its cached page
+  texts.
+- **Old client, new server:** `POST /resource/…` works as before, with `409` on a reserved path
+  and the new size limit. Old clients show links to pending uploads as broken until the file
+  arrives, as today. They ignore `uploads-changed`, because unknown event types are ignored on
+  both clients.
+- **Deployment order:** backend first, then clients. Markus's own deployment always runs the
+  newest backend.
+
+## 19. Phases, PRs and tests
+
+| Phase | Repo | PR |
+|---|---|---|
+| B1 | backend | `internal/uploads`: register/list/cancel, chunked `PUT` with resume and sha256 check, completion and commit, idempotency, limits, expiry and startup cleanup, `uploads-changed`, feature `uploads`; `POST /resource/…` respects reservations and the size limit; docs and OpenAPI |
+| B2 | backend | path decision (page moved, folder moved/deleted, name taken), upload renames with scoped reference rewrite in the late-fix step, move engine and reservations, `pending` in broken links |
+| B3 | backend | `mode: replace` with base versions and the hash cache; conditional `DELETE /resource/{id}/`; `GET /references/resources/` |
+| A1 | Android | resource store per server scope, prefetch worker and settings |
+| A2 | Android | staging store, stage/send split, worker with the gate, overlay, placeholders, uploads screen |
+| A3 | Android | replace and delete offline |
+| W1 | web | `uploads` store, stage/send split, runner with the gate, overlay, placeholders, Files panel states |
+| W2 | web | replace and delete offline |
+
+B1 and B2 come before A2 and W1. A1 needs only B3's list endpoint, and can start with its own
+parsing.
+
+**Backend tests (e2e in `internal/api`, like `move_sync_test.go`):**
+
+- register → chunks → done; the resource is in the tree, the commit has the uploader as author;
+- a lost answer: a repeated registration and a repeated last `PUT` answer `done` with the same
+  resource; resume after a dropped connection at `received`;
+- same sha256 at the same path from two clients: one file, both `done`;
+- name taken: `renamed` with `-2`, and a connected test client of the page receives the
+  rewritten link; a link to the old path written by another account stays unchanged;
+- the link text arrives after the registration: rewritten in the late-fix step;
+- the page moved meanwhile: the file goes next to the page's new path, no rewrite; the folder
+  moved meanwhile: into the moved folder, with a rewrite; the folder deleted: recreated;
+- rejections: reader, too large, quota, blacklisted, `.md`, a path outside the docs folder,
+  hash mismatch;
+- a reservation blocks `POST /resource/…` (409) and moves (`exists`), and moves with its folder;
+- expiry and startup cleanup;
+- replace with a matching and a stale base; conditional delete with `412` and `404` +
+  `movedTo`;
+- `GET /uploads/` and `uploads-changed` for another client; the gate timing does not block
+  document sync when `/uploads/` fails.
+
+**Client tests:** staging and overlay resolution (staged, others pending, failed, missing), the
+gate order (registration before document sessions, with a timeout), resume, re-keying after a
+rename, eviction never touching staged files (Android), and the IndexedDB queue surviving a
+reload (web).
