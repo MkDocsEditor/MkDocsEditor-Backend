@@ -311,6 +311,7 @@ func (s *SyncServer) compactLocked(uuid string) (*DocumentMeta, error) {
 	if err != nil {
 		return nil, err
 	}
+	// the disk base heads may be older: changes that leave the text as it is write no file
 	if state.text != fileText {
 		// an external change waits to be merged, or the text was not written: the next load
 		// does that, and the next unload queues the page again

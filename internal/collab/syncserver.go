@@ -794,10 +794,10 @@ type wsConn struct {
 	// ownSelections and ownViewport are the last non-empty ones, for the ghost of this
 	// connection. Unlike LastPosition, other connections of the account do not overwrite them.
 	ownSelections json.RawMessage
+	ownViewport   json.RawMessage
 	// baseHeads go into initial-content after the changes of an archived epoch were merged,
 	// see mergeArchived. Set before the connection joins its session.
 	baseHeads []string
-	ownViewport   json.RawMessage
 }
 
 type outgoingMessage struct {

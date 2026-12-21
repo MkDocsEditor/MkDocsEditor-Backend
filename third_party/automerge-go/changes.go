@@ -96,6 +96,19 @@ func LoadChanges(raw []byte) ([]*Change, error) {
 	return mapItems(ret, func(i *item) *Change { return i.change() }), nil
 }
 
+// LoadChange loads one change from its bytes (see [Change.Save]). Unlike [LoadChanges], it does
+// not need the changes it depends on. Not part of automerge-go, see README.md.
+func LoadChange(raw []byte) (*Change, error) {
+	cBytes, free := toByteSpan(raw)
+	defer free()
+
+	ret, err := wrap(C.AMchangeFromBytes(cBytes.src, cBytes.count)).item()
+	if err != nil {
+		return nil, err
+	}
+	return ret.change(), nil
+}
+
 // SaveChanges saves multiple changes to bytes (see also [LoadChanges])
 func SaveChanges(cs []*Change) []byte {
 	out := []byte{}

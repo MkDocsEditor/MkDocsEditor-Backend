@@ -243,7 +243,8 @@ func (c *wsConn) receiveArchived(u *archiveUpload, msg *ArchivedChangesMessage, 
 		return nil, nil, fmt.Errorf("%w: invalid heads", errBadUpload)
 	}
 	// format and size only: the actors are checked for the changes the archive lacks
-	if err = scanChangeChunks(raw, u.scan); err != nil {
+	chunks, err := scanChangeChunks(raw, u.scan)
+	if err != nil {
 		if isScanLimit(err) {
 			log.Printf("%s: %v", c.clientID, err)
 			return nil, nil, errGiveUp
@@ -253,11 +254,13 @@ func (c *wsConn) receiveArchived(u *archiveUpload, msg *ArchivedChangesMessage, 
 	if round == 1 && u.meta.Transferred && sameHeadStrings(msg.Heads, u.meta.Heads) {
 		return msg.Heads, nil, nil
 	}
-	var changes []*automerge.Change
-	if len(raw) > 0 {
-		if changes, err = automerge.LoadChanges(raw); err != nil {
-			return nil, nil, fmt.Errorf("%w: the changes cannot be read", errBadUpload)
+	changes := make([]*automerge.Change, 0, len(chunks))
+	for _, chunk := range chunks {
+		ch, err := automerge.LoadChange(chunk)
+		if err != nil {
+			return nil, nil, fmt.Errorf("%w: a change cannot be read", errBadUpload)
 		}
+		changes = append(changes, ch)
 	}
 	if u.doc == nil {
 		if !s.acquireArchiveSlots() {
@@ -354,22 +357,24 @@ func causalOrder(changes map[string]*automerge.Change) []*automerge.Change {
 }
 
 // scanChangeChunks checks concatenated change chunks with the scan of the format, adding to the
-// counts of earlier calls
-func scanChangeChunks(data []byte, s *docScan) error {
+// counts of earlier calls, and returns the chunks
+func scanChangeChunks(data []byte, s *docScan) ([][]byte, error) {
+	var chunks [][]byte
 	for len(data) > 0 {
 		if s.counts.changes >= s.lim.changes {
-			return fmt.Errorf("more than %d changes: %w", s.lim.changes, errScanLimit)
+			return nil, fmt.Errorf("more than %d changes: %w", s.lim.changes, errScanLimit)
 		}
 		if len(data) < 9 || data[8] != chunkChange && data[8] != chunkCompressed {
-			return errors.New("not a change chunk")
+			return nil, errors.New("not a change chunk")
 		}
 		rest, err := s.chunk(data)
 		if err != nil {
-			return err
+			return nil, err
 		}
+		chunks = append(chunks, data[:len(data)-len(rest)])
 		data = rest
 	}
-	return nil
+	return chunks, nil
 }
 
 // transferArchive carries the changes of an archived epoch over into the epoch that replaced

@@ -191,6 +191,13 @@ type testClient struct {
 	messages []map[string]any
 	// onSync is called after a sync message was applied, on the reading goroutine with mu held
 	onSync func(c *testClient)
+	// serverHeads are the heads the client last knew the server to have, for the upload of
+	// changes against an archived epoch (set by the tests)
+	serverHeads []automerge.ChangeHash
+	// baseHeads are those of the last initial-content, nil without
+	baseHeads []string
+	// oldDoc is the document of the epoch before the last switch
+	oldDoc *automerge.Doc
 }
 
 func newTestClient(t *testing.T, env *syncEnv, user string) *testClient {
@@ -294,7 +301,12 @@ func (c *testClient) process(m map[string]any) {
 	case collab.MsgInitialContent:
 		epoch := m["epoch"].(string)
 		c.readOnly = m["readOnly"].(bool)
+		c.baseHeads = nil
+		for _, h := range asSlice(m["baseHeads"]) {
+			c.baseHeads = append(c.baseHeads, h.(string))
+		}
 		if c.doc == nil || epoch != c.epoch {
+			c.oldDoc = c.doc
 			raw, _ := base64.StdEncoding.DecodeString(m["documentState"].(string))
 			doc, err := automerge.Load(raw)
 			if err == nil {
@@ -340,7 +352,44 @@ func (c *testClient) process(m map[string]any) {
 		c.actors[m["actorId"].(string)] = m["username"].(string)
 	case collab.MsgError:
 		c.errors = append(c.errors, m["code"].(string))
+	case collab.MsgArchivedEpoch:
+		c.answerArchivedEpoch(m)
 	}
+}
+
+func asSlice(v any) []any {
+	s, _ := v.([]any)
+	return s
+}
+
+// answerArchivedEpoch sends the changes since the archive heads the client has, and for the
+// first request also since its server heads. Caller holds mu.
+func (c *testClient) answerArchivedEpoch(m map[string]any) {
+	var base []automerge.ChangeHash
+	for _, h := range asSlice(m["archiveHeads"]) {
+		hash, err := automerge.NewChangeHash(h.(string))
+		if err != nil {
+			c.failure = err.Error()
+			return
+		}
+		if _, err = c.doc.Change(hash); err == nil {
+			base = append(base, hash)
+		}
+	}
+	if len(asSlice(m["missing"])) == 0 {
+		base = append(base, c.serverHeads...)
+	}
+	changes, err := c.doc.Changes(base...)
+	if err != nil {
+		c.failure = err.Error()
+		return
+	}
+	var heads []string
+	for _, h := range c.doc.Heads() {
+		heads = append(heads, h.String())
+	}
+	_ = c.ws.WriteJSON(map[string]any{"type": collab.MsgArchivedChanges, "documentId": m["documentId"], "epoch": m["epoch"],
+		"heads": heads, "changes": base64.StdEncoding.EncodeToString(automerge.SaveChanges(changes))})
 }
 
 // flush sends all pending sync messages. Caller holds mu.

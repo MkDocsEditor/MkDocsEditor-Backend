@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io/fs"
 	"log"
-	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -53,14 +52,6 @@ type ArchiveMeta struct {
 	// Failures counts the failed transfers in a row, LastFailure is the time of the last one
 	Failures    int       `json:"failures,omitempty"`
 	LastFailure time.Time `json:"lastFailure,omitzero"`
-}
-
-func copyArchiveMeta(m *ArchiveMeta) *ArchiveMeta {
-	c := *m
-	c.CompactedHeads = slices.Clone(m.CompactedHeads)
-	c.Heads = slices.Clone(m.Heads)
-	c.TransferMarkers = maps.Clone(m.TransferMarkers)
-	return &c
 }
 
 func (s *StateStore) archiveDir() string {
