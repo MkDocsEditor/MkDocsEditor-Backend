@@ -1,7 +1,9 @@
 package api
 
 import (
+	"context"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
@@ -9,6 +11,7 @@ import (
 	"time"
 
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/collab"
+	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/gitstore"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/reservations"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
 	automerge "github.com/automerge/automerge-go"
@@ -64,8 +67,8 @@ func TestRenameRewritesLinksOfTheActor(t *testing.T) {
 	}
 }
 
-// A link that reaches the server after the registration is rewritten when it arrives, and so is
-// one pasted again later; a link the rewrite wrote is not touched again
+// A link that reaches the server after the registration is rewritten when it arrives. One to the
+// old name that is typed or pasted after that stays: its author has seen the new name.
 func TestRenameLinksArrivingLater(t *testing.T) {
 	e := newSyncEnv(t)
 	e.putOnDisk("guide/beet.png", "someone else's beet")
@@ -83,9 +86,12 @@ func TestRenameLinksArrivingLater(t *testing.T) {
 	b.waitFor("the rewrite", func() bool { return b.textLocked() == want })
 
 	b.appendText("Again: ![Beet](guide/beet.png)\n")
-	want += "Again: ![Beet](guide/beet-2.png)\n"
-	b.waitFor("the second rewrite", func() bool { return b.textLocked() == want })
+	want += "Again: ![Beet](guide/beet.png)\n"
 	eventually(t, "the file", func() bool { return e.readFile("index.md") == want })
+	b.settle()
+	if got := b.text(); got != want {
+		t.Errorf("text = %q, want %q", got, want)
+	}
 }
 
 // With more than 100 changes since the last authorship, the worker waits for the authorship job
@@ -188,21 +194,22 @@ func TestRenameIntoMovedFolder(t *testing.T) {
 }
 
 // A folder move after the registration takes the rename record along: the rewritten link and a
-// new link to the requested path get the moved final path
+// link to the requested path that arrives later get the moved final path
 func TestRenameRecordMovesWithTheFolder(t *testing.T) {
 	e := newSyncEnv(t)
 	e.putOnDisk("guide/pics/new.png", "someone else's")
 	b := newTestClient(t, e, "bob")
 	b.connect(e.docID("index.md"))
 	b.appendText("![New](guide/pics/new.png)\n")
+	eventually(t, "the link on the server", func() bool { return strings.Contains(e.serverText("index.md"), "New") })
+	b.disconnect()
+	b.appendText("Offline: ![New](guide/pics/new.png)\n")
 	data := []byte("bob's")
 	id := newReservationID(t)
 	e.register("bob", fileItem(id, "guide/pics/new.png", data, pageLink(e, b, "guide/pics/new.png")))
-	b.waitFor("the rewrite", func() bool { return b.textLocked() == "# Home\n![New](guide/pics/new-2.png)\n" })
-	b.disconnect()
+	eventually(t, "the rewrite", func() bool { return e.readFile("index.md") == "# Home\n![New](guide/pics/new-2.png)\n" })
 
 	e.postMove("alice", collab.MoveRequest{Type: wiki.TypeSection, ID: e.docID("guide"), Parent: wiki.RootSectionID, Name: "Handbuch"})
-	b.appendText("Offline: ![New](guide/pics/new.png)\n")
 	b.connect(e.docID("index.md"))
 	want := "# Home\n![New](Handbuch/pics/new-2.png)\nOffline: ![New](Handbuch/pics/new-2.png)\n"
 	b.waitFor("the rewrites after the move", func() bool { return b.textLocked() == want })
@@ -461,6 +468,8 @@ func TestRenameLeavesLinksToNewItemAtEarlierPath(t *testing.T) {
 			docID := e.docID("index.md")
 			b := newTestClient(t, e, "bob")
 			b.connect(docID)
+			// he does not hear of the new name before he types
+			b.disconnect()
 			data := []byte("bob's photo")
 			id := newReservationID(t)
 			item := fileItem(id, "guide/photo.png", data, pageLink(e, b, "guide/photo.png"))
@@ -472,12 +481,14 @@ func TestRenameLeavesLinksToNewItemAtEarlierPath(t *testing.T) {
 			e.putOnDisk("guide/photo-2.png", "alice's photo")
 
 			if newActor {
-				b.disconnect()
 				b = newTestClient(t, e, "bob")
 				b.connect(docID)
 			}
 			// the second link shows that the worker ran
 			b.appendText("Alice's: ![A](guide/photo-2.png)\nMine: ![B](guide/photo.png)\n")
+			if !newActor {
+				b.connect(docID)
+			}
 			if newActor {
 				eventually(t, "the links on the server", func() bool { return strings.Contains(e.serverText("index.md"), "Mine") })
 				item.Documents[0].ActorID = b.actorID
@@ -524,4 +535,255 @@ func TestRenameRepeatedAfterPageMove(t *testing.T) {
 		t.Fatalf("repeated registration = %+v", res)
 	}
 	b.waitFor("the rewrite", func() bool { return b.textLocked() == "# Beete\n![X](../garten/bilder/x-2.png)\n" })
+}
+
+// renamedPage registers a page of bob that he created offline as "garten/beete.md", which someone
+// else has by then, with his link in index.md: the server creates it as "garten/beete-2.md"
+func renamedPage(e *syncEnv, b *testClient) {
+	e.t.Helper()
+	res := e.register("bob", pageItem(newReservationID(e.t), "garten/beete.md",
+		newClientPage(e.t, automerge.NewActorID(), "# Meine Beete\n"), pageLink(e, b, "garten/beete.md")))[0]
+	if res.State != reservations.StateDone || res.Path != "garten/beete-2.md" {
+		e.t.Fatalf("registration = %+v", res)
+	}
+}
+
+// Who has seen the new name of his page means the other page with a link to the old name
+func TestRenameLeavesLinksTypedAfterTheCorrection(t *testing.T) {
+	e := newSyncEnv(t)
+	b := newTestClient(t, e, "bob")
+	b.connect(e.docID("index.md"))
+	b.disconnect()
+	e.putOnDisk("garten/beete.md", "# Annas Beete\n")
+	b.appendText("[Meine](garten/beete.md)\n")
+	renamedPage(e, b)
+	b.connect(e.docID("index.md"))
+	want := "# Home\n[Meine](garten/beete-2.md)\n"
+	b.waitFor("the correction", func() bool { return b.textLocked() == want })
+
+	b.appendText("[Annas](garten/beete.md)\n")
+	want += "[Annas](garten/beete.md)\n"
+	eventually(t, "the new link in the file", func() bool { return strings.Contains(e.readFile("index.md"), "[Annas]") })
+	b.settle()
+	if got := b.text(); got != want {
+		t.Errorf("text = %q, want %q", got, want)
+	}
+}
+
+// The same when the page had no link to correct: he deleted his link before he was online again
+func TestRenameLeavesLinksTypedWithoutACorrection(t *testing.T) {
+	e := newSyncEnv(t)
+	b := newTestClient(t, e, "bob")
+	b.connect(e.docID("index.md"))
+	e.putOnDisk("garten/beete.md", "# Annas Beete\n")
+	renamedPage(e, b)
+	b.settle()
+
+	b.appendText("[Annas](garten/beete.md)\n")
+	want := "# Home\n[Annas](garten/beete.md)\n"
+	eventually(t, "the new link in the file", func() bool { return strings.Contains(e.readFile("index.md"), "[Annas]") })
+	b.settle()
+	if got := b.text(); got != want {
+		t.Errorf("text = %q, want %q", got, want)
+	}
+}
+
+// A link typed before the correction reached the client is corrected, however late it arrives
+func TestRenameCorrectsLateLinks(t *testing.T) {
+	e := newSyncEnv(t)
+	b := newTestClient(t, e, "bob")
+	b.connect(e.docID("index.md"))
+	e.putOnDisk("garten/beete.md", "# Annas Beete\n")
+	b.appendText("[Eins](garten/beete.md)\n")
+	eventually(t, "the first link", func() bool { return strings.Contains(e.serverText("index.md"), "[Eins]") })
+	b.disconnect()
+	b.appendText("[Zwei](garten/beete.md)\n")
+	renamedPage(e, b)
+	eventually(t, "the first correction", func() bool { return e.readFile("index.md") == "# Home\n[Eins](garten/beete-2.md)\n" })
+	b.connect(e.docID("index.md"))
+	want := "# Home\n[Eins](garten/beete-2.md)\n[Zwei](garten/beete-2.md)\n"
+	b.waitFor("the second correction", func() bool { return b.textLocked() == want })
+}
+
+// Taking the correction back by hand also means the other page: all characters left are from before
+func TestRenameLeavesACorrectionTakenBack(t *testing.T) {
+	e := newSyncEnv(t)
+	b := newTestClient(t, e, "bob")
+	b.connect(e.docID("index.md"))
+	e.putOnDisk("garten/beete.md", "# Annas Beete\n")
+	b.appendText("[Seite](garten/beete.md)\n")
+	renamedPage(e, b)
+	b.waitFor("the correction", func() bool { return b.textLocked() == "# Home\n[Seite](garten/beete-2.md)\n" })
+
+	at := strings.Index(b.text(), "-2")
+	b.edit(func(text *automerge.Text) error { return text.Delete(at, 2) })
+	want := "# Home\n[Seite](garten/beete.md)\n"
+	eventually(t, "the file", func() bool { return e.readFile("index.md") == want })
+	b.settle()
+	if got := b.text(); got != want {
+		t.Errorf("text = %q, want %q", got, want)
+	}
+}
+
+// renameRecords returns the rename records of index.md as they are stored
+func (e *syncEnv) renameRecords() []collab.RenameRecord {
+	e.t.Helper()
+	_, uuid, ok := e.ss.DocumentByID(e.docID("index.md"))
+	if !ok {
+		e.t.Fatal("index.md is not found")
+	}
+	return e.rs.reservations.RenameRecords(uuid)
+}
+
+// waitForMarkers waits until all paths of the rename records of index.md have a marker
+func (e *syncEnv) waitForMarkers() {
+	e.t.Helper()
+	eventually(e.t, "the markers", func() bool {
+		records := e.renameRecords()
+		for _, r := range records {
+			if len(r.Markers) == 0 || r.Pending != nil {
+				return false
+			}
+		}
+		return len(records) > 0
+	})
+}
+
+// A second page created offline under the same name has its own record: its links go to it, those
+// to the first stay
+func TestRenameTwoPagesWithTheSameName(t *testing.T) {
+	e := newSyncEnv(t)
+	b := newTestClient(t, e, "bob")
+	b.connect(e.docID("index.md"))
+	e.putOnDisk("garten/beete.md", "# Annas Beete\n")
+	b.appendText("[Eins](garten/beete.md)\n")
+	renamedPage(e, b)
+	b.waitFor("the first correction", func() bool { return b.textLocked() == "# Home\n[Eins](garten/beete-2.md)\n" })
+	b.disconnect()
+	b.appendText("[Zwei](garten/beete.md)\n")
+	res := e.register("bob", pageItem(newReservationID(t), "garten/beete.md",
+		newClientPage(t, automerge.NewActorID(), "# Noch mehr\n"), pageLink(e, b, "garten/beete.md")))[0]
+	if res.Path != "garten/beete-3.md" {
+		t.Fatalf("registration = %+v", res)
+	}
+	b.connect(e.docID("index.md"))
+	want := "# Home\n[Eins](garten/beete-2.md)\n[Zwei](garten/beete-3.md)\n"
+	b.waitFor("the second correction", func() bool { return b.textLocked() == want })
+}
+
+// A late link that was corrected and then set back stays, although it came after the marker
+func TestRenameLeavesALateCorrectionTakenBack(t *testing.T) {
+	e := newSyncEnv(t)
+	b := newTestClient(t, e, "bob")
+	b.connect(e.docID("index.md"))
+	b.disconnect()
+	e.putOnDisk("garten/beete.md", "# Annas Beete\n")
+	b.appendText("[Seite](garten/beete.md)\n")
+	renamedPage(e, b)
+	e.waitForMarkers()
+	b.connect(e.docID("index.md"))
+	b.waitFor("the correction", func() bool { return b.textLocked() == "# Home\n[Seite](garten/beete-2.md)\n" })
+	at := strings.Index(b.text(), "-2")
+	b.edit(func(text *automerge.Text) error { return text.Delete(at, 2) })
+	want := "# Home\n[Seite](garten/beete.md)\n"
+	eventually(t, "the file", func() bool { return e.readFile("index.md") == want })
+	b.settle()
+	e.restart()
+	time.Sleep(200 * time.Millisecond)
+	if got := e.serverText("index.md"); got != want {
+		t.Errorf("text = %q, want %q", got, want)
+	}
+}
+
+// Nobody sees the marker of a page without a link to correct: no file change, no feed entry, no
+// commit, no push, no new time of the last change, no author, and wait_for_change goes on waiting
+func TestRenameMarkerIsNoEdit(t *testing.T) {
+	e := newGitEnv(t, gitstore.CommitterOptions{AfterLeave: 50 * time.Millisecond, AfterIdle: 50 * time.Millisecond})
+	pushes := e.withPush()
+	index := e.docID("index.md")
+	e.subscribe("carol", pushes.device("carol"), http.StatusOK)
+	e.pins(http.MethodPut, "/pins/family/"+index+"/", "alice", http.StatusOK)
+	b := newTestClient(t, e, "bob")
+	a := newTestClient(t, e, "alice")
+	b.connect(index)
+	a.connect(index)
+	e.putOnDisk("garten/beete.md", "# Annas Beete\n")
+	b.appendText("Hallo\n")
+	eventually(t, "the push of the edit", func() bool { return pushes.count("carol") == 1 })
+
+	// the page is registered, but the worker waits: what the registration does is over by then
+	e.ss.SetRenameDelay(time.Hour)
+	renamedPage(e, b)
+	d := e.tm.GetDocument(index)
+	_, uuid, _ := e.ss.DocumentByID(index)
+	state := func() string {
+		info, err := os.Stat(d.Path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		authorship, err := e.ss.Authorship(d)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries := e.feed("alice", "").Entries
+		return fmt.Sprintf("file %v, last change %v, commits %q, history %d, feed %d %s, pushes %d, authors %+v", info.ModTime(),
+			e.sidecars()["index.md"].LastChange, e.commits(), len(e.history(index)), len(entries), entries[0].ID, pushes.count("carol"), authorship.Runs)
+	}
+	before := state()
+	eventually(t, "the server to be quiet", func() bool {
+		time.Sleep(400 * time.Millisecond)
+		last := before
+		before = state()
+		return before == last
+	})
+	_, revision, err := e.ss.ReadContent(d)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.mu.Lock()
+	messages := len(a.messages)
+	a.mu.Unlock()
+	type wait struct {
+		changed bool
+		err     error
+	}
+	waited := make(chan wait, 1)
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 1500*time.Millisecond)
+		defer cancel()
+		_, changed, err := e.ss.WaitForChange(ctx, d, revision)
+		waited <- wait{changed, err}
+	}()
+
+	e.ss.SetRenameDelay(20 * time.Millisecond)
+	e.ss.ScheduleRenames(uuid)
+	e.waitForMarkers()
+	if w := <-waited; w.err != nil || w.changed {
+		t.Errorf("wait for change = %+v", w)
+	}
+	if _, now, err := e.ss.ReadContent(d); err != nil || now == revision {
+		t.Fatalf("there is no marker: %v", err)
+	}
+	if after := state(); after != before {
+		t.Errorf("after the marker:\n%s\nbefore:\n%s", after, before)
+	}
+	a.mu.Lock()
+	for _, m := range a.messages[messages:] {
+		if m["type"] != collab.MsgSyncRequest {
+			t.Errorf("the clients hear of the marker: %v", m)
+		}
+	}
+	a.mu.Unlock()
+
+	// a real change after it is one
+	go func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		_, changed, err := e.ss.WaitForChange(ctx, d, revision)
+		waited <- wait{changed, err}
+	}()
+	b.appendText("Noch was\n")
+	if w := <-waited; w.err != nil || !w.changed {
+		t.Errorf("wait for change after an edit = %+v", w)
+	}
 }

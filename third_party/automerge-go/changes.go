@@ -118,3 +118,17 @@ func SaveChanges(cs []*Change) []byte {
 	}
 	return out
 }
+
+// StartOp returns the counter of the first operation of the change. The operations of an actor
+// have ascending counters over all its changes. Not part of automerge-go, see README.md.
+func (c *Change) StartOp() uint64 {
+	defer runtime.KeepAlive(c)
+	return uint64(C.AMchangeStartOp(c.cChange))
+}
+
+// MaxOp returns the counter of the last operation of the change, StartOp()-1 for an empty
+// change. Not part of automerge-go, see README.md.
+func (c *Change) MaxOp() uint64 {
+	defer runtime.KeepAlive(c)
+	return uint64(C.AMchangeMaxOp(c.cChange))
+}

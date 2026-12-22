@@ -2,7 +2,10 @@ package automerge
 
 // #include "automerge.h"
 import "C"
-import "fmt"
+import (
+	"fmt"
+	"runtime"
+)
 
 // Text is a mutable unicode string that can be edited collaboratively.
 //
@@ -165,4 +168,57 @@ func (t *Text) GoString() string {
 // String returns a representation suitable for debugging.
 func (t *Text) String() string {
 	return t.GoString()
+}
+
+// OpID identifies the operation that inserted a character: its actor and its counter
+type OpID struct {
+	ActorID string
+	Counter uint64
+}
+
+// InsertedBy returns the operations that inserted the code points [start, end) of the text. Not
+// part of automerge-go, see README.md.
+func (t *Text) InsertedBy(start int, end int) ([]OpID, error) {
+	if t.doc == nil {
+		return nil, fmt.Errorf("automerge.Text: tried to read detached text")
+	}
+	if t.path != nil {
+		v, err := t.path.Get()
+		if err != nil {
+			return nil, err
+		}
+		if v.Kind() != KindText {
+			return nil, fmt.Errorf("automerge.Text: tried to read non-text value %#v", v.val)
+		}
+		return v.Text().InsertedBy(start, end)
+	}
+	if n := t.Len(); start < 0 || end < start || end > n {
+		return nil, fmt.Errorf("automerge.Text: [%d, %d) is outside of the text of %d code points", start, end, n)
+	}
+
+	cDoc, cObj, unlock := t.lock()
+	defer unlock()
+	defer runtime.KeepAlive(t)
+
+	out := make([]OpID, 0, end-start)
+	for i := start; i < end; i++ {
+		it, err := wrap(C.AMlistGet(cDoc, cObj, C.size_t(i), nil)).item()
+		if err != nil {
+			return nil, err
+		}
+		id := it.objID()
+		if id == nil {
+			return nil, fmt.Errorf("automerge.Text: no operation for the code point %d", i)
+		}
+		out = append(out, id.opID())
+	}
+	return out, nil
+}
+
+// opID copies the parts of an object id. The id and its actor belong to the result of the item,
+// which must live until they are copied.
+func (o *objID) opID() OpID {
+	defer runtime.KeepAlive(o)
+	actor := fromByteSpanStr(C.AMactorIdStr(C.AMobjIdActorId(o.cObjID)))
+	return OpID{ActorID: actor, Counter: uint64(C.AMobjIdCounter(o.cObjID))}
 }

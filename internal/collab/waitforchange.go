@@ -14,7 +14,7 @@ const waitRecheck = time.Second
 // WaitForChange waits until the revision of a document that people have open is no longer
 // revision, or until ctx ends. It returns the current revision and whether it changed. It never
 // loads a document: nobody open, also when the last connection leaves while it waits, is
-// ErrNobodyOpen.
+// ErrNobodyOpen. Markers of the rename worker are no change.
 func (s *SyncServer) WaitForChange(ctx context.Context, d *wiki.Document, revision string) (string, bool, error) {
 	ticker := time.NewTicker(waitRecheck)
 	defer ticker.Stop()
@@ -25,6 +25,9 @@ func (s *SyncServer) WaitForChange(ctx context.Context, d *wiki.Document, revisi
 		)
 		err := s.withOpenSession(d, func(ds *docSession) error {
 			current = FormatRevision(ds.doc.Heads())
+			if current != revision && ds.onlyRenameMarkersSince(revision) {
+				revision = current
+			}
 			if current == revision {
 				if ds.changed == nil {
 					ds.changed = make(chan struct{})

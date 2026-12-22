@@ -662,7 +662,7 @@ func (r *renameStub) Blocks(string) bool                   { return false }
 func (r *renameStub) ReservedBelow(string) []string        { return nil }
 func (r *renameStub) Move(string, string)                  {}
 func (r *renameStub) RenameRecords(string) []RenameRecord  { return nil }
-func (r *renameStub) StoreRename(RenameRecord)             {}
+func (r *renameStub) StoreRenames([]RenameRecord) error    { return nil }
 func (r *renameStub) RenamedFrom(string, string) bool      { return false }
 func (r *renameStub) HasRenameActor(string, []string) bool { return false }
 func (r *renameStub) RenamePages() []string                { return nil }

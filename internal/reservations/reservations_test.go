@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
@@ -552,10 +553,18 @@ func TestRenameRecords(t *testing.T) {
 	// a run of the worker is stored; one for paths that changed meanwhile is not
 	run := records[0]
 	run.Heads, run.Ranges = []string{"h1"}, []collab.TextRange{{Start: 3, End: 9}}
-	e.m.StoreRename(run)
+	run.Markers = []collab.RenameMarker{{Change: "c1", Paths: []string{"guide/image.png"}, Seen: 7}}
+	run.Pending = &collab.PendingRename{Change: "c2", Markers: []collab.RenameMarker{{Change: "c2", Paths: []string{"guide/image.png"}}}}
+	if err = e.m.StoreRenames([]collab.RenameRecord{run}); err != nil {
+		t.Fatal(err)
+	}
 	stale := records[1]
 	stale.Final, stale.Heads = "guide/old.png", []string{"h1"}
-	e.m.StoreRename(stale)
+	other := run.Clone()
+	other.Heads = []string{"h2"}
+	if err = e.m.StoreRenames([]collab.RenameRecord{other, stale}); !errors.Is(err, collab.ErrRenameChanged) {
+		t.Errorf("a stale run is stored: %v", err)
+	}
 	records = e.m.RenameRecords(page)
 	if !slices.Equal(records[0].Heads, []string{"h1"}) || len(records[0].Ranges) != 1 || records[1].Heads != nil {
 		t.Errorf("after the runs: %+v", records)
@@ -570,13 +579,20 @@ func TestRenameRecords(t *testing.T) {
 		!slices.Equal(r.Earlier, []string{"guide/image-2.png"}) || r.Heads != nil || r.Ranges != nil {
 		t.Errorf("after the move: %+v", r)
 	}
+	// who knows the requested path knows where it went; the old final path is new to everybody
+	for _, markers := range [][]collab.RenameMarker{r.Markers, r.Pending.Markers} {
+		if len(markers) != 1 || !slices.Equal(markers[0].Paths, []string{"guide/image.png", "Handbuch/image.png"}) {
+			t.Errorf("markers after the move: %+v", markers)
+		}
+	}
 	if !slices.Contains(e.sync.scheduled, page) {
 		t.Errorf("the page was not scheduled after the move: %v", e.sync.scheduled)
 	}
 
 	e.reopen()
 	if got := e.m.RenameRecords(page); !slices.EqualFunc(got, records, func(a, b collab.RenameRecord) bool {
-		return a.Final == b.Final && slices.Equal(a.From, b.From) && slices.Equal(a.Earlier, b.Earlier) && a.ActorID == b.ActorID
+		return a.Final == b.Final && slices.Equal(a.From, b.From) && slices.Equal(a.Earlier, b.Earlier) && a.ActorID == b.ActorID &&
+			len(a.Markers) == len(b.Markers) && reflect.DeepEqual(a.Pending, b.Pending)
 	}) {
 		t.Errorf("after a restart: %+v, want %+v", got, records)
 	}
