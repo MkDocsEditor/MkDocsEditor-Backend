@@ -27,14 +27,16 @@ type Reservations interface {
 	Move(oldRel string, newRel string)
 	// RenameRecords returns the active rename records of a page (by the uuid of its state)
 	RenameRecords(pageUUID string) []RenameRecord
-	// StoreRename stores the heads and ranges of a run of the rename worker
-	StoreRename(r RenameRecord)
+	// StoreRenames stores what a run of the rename worker found out about records of a page, all
+	// or none. It returns ErrRenameChanged when the paths of one changed since it was read.
+	StoreRenames(records []RenameRecord) error
 	// RenamedFrom reports whether a path is one a client's links in the page may point to
 	// while an active rename record takes them to another path
 	RenamedFrom(pageUUID string, relPath string) bool
 	// HasRenameActor reports whether the page has an active rename record of one of the actors
+	// that the worker still has to look at
 	HasRenameActor(pageUUID string, actors []string) bool
-	// RenamePages returns the pages with active rename records
+	// RenamePages returns the pages with active rename records the worker still has to look at
 	RenamePages() []string
 	// HasRenameRecords reports whether a page has rename records, active or not
 	HasRenameRecords(pageUUID string) bool

@@ -609,14 +609,63 @@ legitimate item, with links to it that are correct. So the rewrite is scoped tig
   before, is never the actor's. A link to the same path typed on the same account's laptop has
   another actor id and stays, and so does everything under `server.auth.disabled`.
 
-**Known limit:** the first run looks at every link of the actor in the page, also one the same
-actor wrote earlier, online, to the legitimate file at the requested path. That needs the same
-session (web: the same tab; Android: the same page on the same device) to have linked the other
-file at exactly that path before going offline and adding its own file there; offline names
-carry four random hex digits, so this is rare. The same holds for later runs: a copy of such a
-link that the actor pastes again, and a destination the actor edits partly (one character of
-the actor is enough), are rewritten like the actor's own links. Narrowing it would need the
-heads of the page at the moment the client staged the file, which clients do not send.
+**Links typed later stay.** The requested path may be somebody else's page, and an author who has
+seen the new name of the own page means that one with a link to it. So the first server change of the
+worker for a record in a page is its **marker**: the correction of the actor's links, or an empty
+change (`renames seen`) when there is nothing to correct. After it, a link to a path of the record is
+rewritten only if
+
+- at least one character the actor inserted in the destination comes from a change that is
+  **concurrent** with the marker and that no run has looked at yet: it was typed without knowing the
+  marker, and arrived late; and
+- none comes from a change that **builds on** the marker.
+
+In doubt the link stays: one with the old name can be seen, one that was changed silently can't.
+
+| Link to the old name | Result |
+|---|---|
+| typed before the marker reached the client, however late it arrives | rewritten |
+| typed or pasted after that, or the copy of an old link | stays |
+| a rewritten link the user changes back, also by deleting only the `-2` | stays: all characters left are from before |
+| typed by another actor of the same client | the same: the actor's record takes over the marker of the others |
+| the actor of a page after an epoch rebase | has its own marker, so the text it carried over is rewritten |
+| a second item with the same requested path | has its own record: links typed before its marker go to it |
+| the marker is not in the document any more (an older state was restored) | stays, until a client brings the marker back |
+
+A path that a folder move adds belongs to the marker of the path it comes from. A path that is new to
+a record (a rename at completion, a new try elsewhere) has no marker yet and gets one in the next run,
+which looks at every link to it.
+
+**What a client sends.** A client may have several actors in one page, for example a new one for the
+first edit after it loaded a stored copy. In `documents` it names the page once per actor, for every
+actor whose unsent changes contain a link to the item, and it registers before the page syncs. An
+actor that starts after the copy has the marker needs no entry: its links are never rewritten.
+
+**Several actors.** A record for another actor of the same reservation and page takes over the marker
+of the records that are there, if the document still has it, and looks at all the actor typed without
+knowing it. The exception is an actor that carried unsent text into a new epoch: that text builds on
+the markers of the epoch, whether its author knew them or not, so the record gets a marker of its
+own. The server knows such an actor by its connection, whose `hello` named another epoch. It keeps
+that in memory: after a restart in between, or if the client had to connect again before it sent the
+text, the links stay as they are.
+
+**After an epoch rebase** all edits a client did not send yet become one change of a new actor, so the
+server can't tell older links from later ones. The clients decide instead (web, Android): they
+register an item that is done again for the page only if the page's newest unsent own edit is not
+later than the time the item was done on this device. Without a known time (or with one in the future,
+after the clock was set back) they don't, and the links stay as they are.
+
+**Known limits:**
+
+- The first run looks at every link of the actor in the page, also one the same actor wrote earlier,
+  online, to the legitimate item at the requested path. That needs the same session (web: the same
+  tab; Android: the same page on the same device) to have linked the other item at exactly that path
+  before adding its own there. Narrowing it would need the heads of the page at the moment the client
+  staged the item, which clients do not send.
+- Between the answer to the registration and the arrival of the marker (about a second, longer when
+  the client goes offline right after the answer) a link to the old name is still rewritten.
+- If the answer is lost and the page is synced anyway (the gate opens after 10 seconds, section 10),
+  the marker may arrive first: a link typed then keeps the old name.
 
 An earlier final path (`photo-2.png` before its folder moved) is free for others again. When
 another item is there now, a link to it is rewritten only if a server actor wrote in its
@@ -658,11 +707,32 @@ used for this: it skips links that are broken, which these are until the item ex
   schedules the page again, so other pages do not wait), finds the matching links, applies them
   as one server change ("update links to uploads the server renamed"), and stores the rewritten
   ranges and the heads in the record.
-- **No re-checks.** A rewritten link points to the final path and never matches again. Later runs
-  only look at links inserted after the stored heads, which covers a link the user pasted again.
-  If authorship is not available or the page cannot be read or changed, the worker tries the
+- **The marker** is no edit to anybody: the file, the time of the last change, the authorship, the
+  feed, git and push stay as they are, no actor is announced, and `wait_for_change` waits on. Only
+  the revision of the page is another.
+- **How the characters are read:** Automerge knows the operation that inserted a character, by actor
+  and counter, and the counters of an actor ascend. So a marker needs two numbers per record: the
+  first operation of the actor's first change that builds on the marker, and the first one no run
+  has looked at. Once the second has reached the first, the record is finished: later changes of the
+  actor cause no run any more.
+- **The ancestry** is read from the changes since the marker and kept in memory until the records of
+  the page are finished, so a run only reads what is new. Up to 2000 operations are read under the
+  lock of the page (for a page nobody has open also under that of the sync server, which loads it), a
+  few hundredths of a second. For more, a job (in one of the two slots of the authorship jobs) reads a
+  copy without any lock and schedules the page again. Only making the copy takes the locks, as every
+  save of the page does.
+- **Crashes:** the record first gets the hash of the coming change (`pending`), then the state of the
+  page is saved with the change, then the open document and the clients get it, then the record is
+  completed. If the state cannot be saved, nobody gets the change. The
+  next run asks the document whether it has the pending change. So a change is never made a second
+  time after somebody took it back.
+- **Records of older servers** have no marker. Their first run looks at the links inserted after the
+  heads they stored, as the older server did, and makes the marker. If the document does not have
+  these heads, it changes nothing.
+- If authorship is not available or the page cannot be read or changed, the worker tries the
   page again after 5 seconds, doubling the wait after each failure in a row up to 30 minutes;
-  it never rewrites unscoped.
+  it never rewrites unscoped. The same holds after more than three jobs in a row whose result did not
+  help, like an authorship snapshot that cannot be written.
 - A rename record stays active while its file is pending and until 30 days after it is done.
   The records of a cancelled, rejected or expired registration are inactive but stay with it,
   so a new try of the same `reservationId` continues them; the cleanup removes them with the

@@ -34,19 +34,13 @@ func keyOf(r *collab.RenameRecord) renameKey {
 }
 
 func cloneRecord(r *collab.RenameRecord) collab.RenameRecord {
-	c := *r
-	c.From = slices.Clone(r.From)
-	c.Earlier = slices.Clone(r.Earlier)
-	c.Heads = slices.Clone(r.Heads)
-	c.Ranges = slices.Clone(r.Ranges)
-	c.PagePathHeads = slices.Clone(r.PagePathHeads)
-	return c
+	return r.Clone()
 }
 
 // loadRenames reads the rename records into memory
 func (m *Manager) loadRenames() error {
 	rows, err := m.db.Query(`SELECT page_uuid, reservation_id, actor_id, page_path, page_moved, page_path_heads, from_paths,
-		earlier_paths, final_path, heads, ranges FROM rename_records`)
+		earlier_paths, final_path, heads, ranges, markers, pending FROM rename_records`)
 	if err != nil {
 		return err
 	}
@@ -54,16 +48,17 @@ func (m *Manager) loadRenames() error {
 	for rows.Next() {
 		r := &collab.RenameRecord{}
 		var moved int
-		var pagePathHeads, from, earlier, heads, ranges string
+		var pagePathHeads, from, earlier, heads, ranges, markers, pending string
 		if err = rows.Scan(&r.PageUUID, &r.ReservationID, &r.ActorID, &r.PagePath, &moved, &pagePathHeads, &from, &earlier,
-			&r.Final, &heads, &ranges); err != nil {
+			&r.Final, &heads, &ranges, &markers, &pending); err != nil {
 			return err
 		}
 		r.PageMoved = moved != 0
 		for _, f := range []struct {
 			s string
 			v any
-		}{{pagePathHeads, &r.PagePathHeads}, {from, &r.From}, {earlier, &r.Earlier}, {heads, &r.Heads}, {ranges, &r.Ranges}} {
+		}{{pagePathHeads, &r.PagePathHeads}, {from, &r.From}, {earlier, &r.Earlier}, {heads, &r.Heads}, {ranges, &r.Ranges},
+			{markers, &r.Markers}, {pending, &r.Pending}} {
 			if err := json.Unmarshal([]byte(f.s), f.v); err != nil {
 				log.Printf("Rename record %s/%s cannot be read: %v", r.PageUUID, r.ReservationID, err)
 			}
@@ -136,10 +131,15 @@ func insertRename(db interface {
 	if r.PageMoved {
 		moved = 1
 	}
-	_, err := db.Exec(`INSERT OR REPLACE INTO rename_records (page_uuid, reservation_id, actor_id, page_path, page_moved,
-		page_path_heads, from_paths, earlier_paths, final_path, heads, ranges) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+	pending, err := json.Marshal(r.Pending)
+	if err != nil {
+		return err
+	}
+	_, err = db.Exec(`INSERT OR REPLACE INTO rename_records (page_uuid, reservation_id, actor_id, page_path, page_moved,
+		page_path_heads, from_paths, earlier_paths, final_path, heads, ranges, markers, pending)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		r.PageUUID, r.ReservationID, r.ActorID, r.PagePath, moved, encode(r.PagePathHeads), encode(r.From), encode(r.Earlier),
-		r.Final, encode(r.Heads), encode(r.Ranges))
+		r.Final, encode(r.Heads), encode(r.Ranges), encode(r.Markers), string(pending))
 	return err
 }
 
@@ -262,12 +262,14 @@ func (m *Manager) recordRenamesLocked(r *Reservation, previous string) []string 
 		// treat it like any other path
 		if i := slices.Index(rec.From, r.Path); i >= 0 {
 			rec.From = slices.Delete(rec.From, i, i+1)
+			rec.ForgetPath(r.Path)
 			changed = true
 		}
 		if !changed {
 			continue
 		}
-		// look at every link again: the ones rewritten before point to the old final path
+		// look at every link again: the ones rewritten before point to the old final path. Paths
+		// with a marker keep it.
 		rec.Heads, rec.Ranges = nil, nil
 		changes = append(changes, rec)
 		if !slices.Contains(pages, rec.PageUUID) {
@@ -310,14 +312,15 @@ func (m *Manager) RenameRecords(pageUUID string) []collab.RenameRecord {
 	return out
 }
 
-// RenamePages returns the pages with active rename records, for the worker at startup
+// RenamePages returns the pages with active rename records that are not finished, for the worker at
+// startup
 func (m *Manager) RenamePages() []string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	var out []string
 	for page, records := range m.renames {
-		for k := range records {
-			if m.activeLocked(k.reservation) {
+		for k, r := range records {
+			if m.activeLocked(k.reservation) && !r.Finished() {
 				out = append(out, page)
 				break
 			}
@@ -327,20 +330,25 @@ func (m *Manager) RenamePages() []string {
 	return out
 }
 
-// StoreRename stores the heads and ranges of a run of the rename worker. A record whose paths changed meanwhile (a rename at
-// completion, a folder move) keeps its new paths and is looked at again.
-func (m *Manager) StoreRename(r collab.RenameRecord) {
+// StoreRenames stores what a run of the rename worker found out about records of a page, all or
+// none. A record whose paths changed since it was read (a rename at completion, a folder move)
+// keeps its new paths and is looked at again: then it returns collab.ErrRenameChanged.
+func (m *Manager) StoreRenames(records []collab.RenameRecord) error {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	cur := m.renameLocked(keyOf(&r))
-	if cur == nil || cur.Final != r.Final || !slices.Equal(cur.From, r.From) || !slices.Equal(cur.Earlier, r.Earlier) {
-		return
+	changes := make([]*collab.RenameRecord, 0, len(records))
+	for i := range records {
+		r := &records[i]
+		cur := m.renameLocked(keyOf(r))
+		if cur == nil || cur.Final != r.Final || !slices.Equal(cur.From, r.From) || !slices.Equal(cur.Earlier, r.Earlier) {
+			return collab.ErrRenameChanged
+		}
+		// a move of the page may have come in between, which the run does not know
+		next, now := r.Clone(), cur.Clone()
+		next.PagePath, next.PageMoved, next.PagePathHeads = now.PagePath, now.PageMoved, now.PagePathHeads
+		changes = append(changes, &next)
 	}
-	c := cloneRecord(cur)
-	c.Heads, c.Ranges = slices.Clone(r.Heads), slices.Clone(r.Ranges)
-	if err := m.saveRenameLocked(&c); err != nil {
-		log.Printf("Unable to store the run of the rename record %s/%s: %v", r.PageUUID, r.ReservationID, err)
-	}
+	return m.saveRenamesLocked(changes)
 }
 
 // RenamedFrom reports whether a path is one a client asked for in the page while an active rename
@@ -356,12 +364,13 @@ func (m *Manager) RenamedFrom(pageUUID string, relPath string) bool {
 	return false
 }
 
-// HasRenameActor reports whether the page has an active rename record of one of the actors
+// HasRenameActor reports whether the page has an active rename record of one of the actors that the
+// worker still has to look at
 func (m *Manager) HasRenameActor(pageUUID string, actors []string) bool {
 	m.mu.Lock()
 	defer m.mu.Unlock()
-	for k := range m.renames[pageUUID] {
-		if slices.Contains(actors, k.actor) && m.activeLocked(k.reservation) {
+	for k, r := range m.renames[pageUUID] {
+		if slices.Contains(actors, k.actor) && m.activeLocked(k.reservation) && !r.Finished() {
 			return true
 		}
 	}
@@ -405,7 +414,7 @@ func (m *Manager) CopyRenameActor(pageUUID string, from string, to string) {
 	for k, r := range m.renames[pageUUID] {
 		if k.actor == from {
 			c := cloneRecord(r)
-			c.ActorID = to
+			c.ForActor(to)
 			copies = append(copies, c)
 		}
 	}
@@ -433,6 +442,7 @@ func (m *Manager) moveRenamesLocked(oldRel string, newRel string) []string {
 				for _, p := range *list {
 					if mapped, ok := wiki.MovePath(p, oldRel, newRel); ok && !slices.Contains(*list, mapped) {
 						*list = append(*list, mapped)
+						c.FollowPath(p, mapped)
 						changed = true
 					}
 				}

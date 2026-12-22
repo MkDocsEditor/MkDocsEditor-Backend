@@ -434,6 +434,12 @@ ALTER TABLE reservations ADD COLUMN kept_both TEXT NOT NULL DEFAULT '';
 	`
 ALTER TABLE reservations ADD COLUMN item_id TEXT NOT NULL DEFAULT '';
 `,
+	// 6: the markers of the rename records, see docs/offline-resources.md section 8. The records of
+	// an older server have none: the worker makes them in its next run.
+	`
+ALTER TABLE rename_records ADD COLUMN markers TEXT NOT NULL DEFAULT '[]';
+ALTER TABLE rename_records ADD COLUMN pending TEXT NOT NULL DEFAULT 'null';
+`,
 }
 
 // Open opens (and creates) the reservations of the state directory and cleans up what a crash

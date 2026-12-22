@@ -3,7 +3,7 @@
 A copy of [automerge-go](https://github.com/automerge/automerge-go) at
 `v0.0.0-20241030180337-6fb4f2d08244` (Automerge core automerge-rs 0.5.0), used through a
 `replace` in the backend's `go.mod`. Tests and tools are left out. The C sources are unchanged;
-the Go sources have three additions (below).
+the Go sources have additions (below).
 
 ## The patch
 
@@ -32,6 +32,20 @@ archived epoch"):
 
 - `LoadChange` (`AMchangeFromBytes`): one change from its bytes. `LoadChanges` applies the
   changes to an empty document, so it fails for every change that has dependencies.
+
+For the rename worker, which tells links typed before the author saw a correction from later ones
+(docs/offline-resources.md section 8):
+
+- `Change.StartOp`, `Change.MaxOp` (`AMchangeStartOp`, `AMchangeMaxOp`): the counters of the
+  operations of a change.
+- `Doc.LastLocalChange` (`AMgetLastLocalChange`): the last change of the actor of the document.
+- `Text.InsertedBy` (`AMlistGet`, `AMitemObjId`, `AMobjIdActorId`, `AMobjIdCounter`): the
+  operations that inserted characters.
+
+What these functions return: every `AMresult` goes through `wrap`, which frees it once, when the
+last Go object that points into it is gone. Items, changes, object ids and the actor of an object id
+are borrowed from their result, so the Go objects keep it and strings are copied before it can go.
+`internal/collab/automergewrappers_test.go` runs them in a loop with garbage collections in between.
 
 Keep them when updating.
 

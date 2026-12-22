@@ -337,3 +337,19 @@ func (d *Doc) SetActorID(id string) error {
 
 	return wrap(C.AMsetActorId(cDoc, ai.actorID().cActorID)).void()
 }
+
+// LastLocalChange returns the last change of the current actor of the document, nil if it made
+// none. Not part of automerge-go, see README.md.
+func (d *Doc) LastLocalChange() (*Change, error) {
+	cDoc, unlock := d.lock()
+	defer unlock()
+
+	items, err := wrap(C.AMgetLastLocalChange(cDoc)).items()
+	if err != nil {
+		return nil, err
+	}
+	if len(items) == 0 || items[0].Kind() == KindVoid {
+		return nil, nil
+	}
+	return items[0].change(), nil
+}

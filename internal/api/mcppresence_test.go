@@ -2,6 +2,7 @@ package api
 
 import (
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/url"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/auth"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/collab"
+	automerge "github.com/automerge/automerge-go"
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 )
 
@@ -237,7 +239,21 @@ func TestMCPLiveEdit(t *testing.T) {
 			focus["from"] == float64(14) && focus["to"] == float64(14)
 	})
 	announced := messageIndex(a, start, func(m map[string]any) bool { return m["type"] == collab.MsgAgentChange })
-	synced := messageIndex(a, start, func(m map[string]any) bool { return m["type"] == collab.MsgSyncRequest })
+	// the message with the change: the server may still acknowledge alice's own edit before it
+	synced := messageIndex(a, start, func(m map[string]any) bool {
+		if m["type"] != collab.MsgSyncRequest {
+			return false
+		}
+		raw, err := base64.StdEncoding.DecodeString(m["syncMessage"].(string))
+		if err != nil {
+			t.Fatal(err)
+		}
+		msg, err := automerge.LoadSyncMessage(raw)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return slices.ContainsFunc(msg.Changes(), func(ch *automerge.Change) bool { return ch.Hash().String() == hash })
+	})
 	if presence < 0 || presence >= announced || announced >= synced {
 		t.Errorf("order: presence %d, agent-change %d, sync %d", presence, announced, synced)
 	}
