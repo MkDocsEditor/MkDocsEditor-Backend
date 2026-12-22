@@ -99,16 +99,14 @@ func TestOfflinePageAdoption(t *testing.T) {
 	// someone else opens it: the adopted lineage, no change from disk
 	a := newTestClient(t, e, "alice")
 	a.connect(res.ID)
-	if a.epoch != res.Epoch || !slices.Equal(headsOf(a.doc), res.Heads) || a.text() != text {
-		t.Errorf("alice sees epoch %s, heads %v, text %q", a.epoch, headsOf(a.doc), a.text())
+	// messages still arrive
+	a.mu.Lock()
+	epoch, heads := a.epoch, headsOf(a.doc)
+	a.mu.Unlock()
+	if got := a.text(); epoch != res.Epoch || !slices.Equal(heads, res.Heads) || got != text {
+		t.Errorf("alice sees epoch %s, heads %v, text %q", epoch, heads, got)
 	}
-	var uuid any
-	for _, m := range a.messages {
-		if m["type"] == collab.MsgInitialContent {
-			uuid = m["uuid"]
-		}
-	}
-	if uuid != id {
+	if uuid := a.uuidOf(); uuid != id {
 		t.Errorf("uuid in initial-content = %v, want %s", uuid, id)
 	}
 
