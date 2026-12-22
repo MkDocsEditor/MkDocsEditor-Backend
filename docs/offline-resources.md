@@ -627,13 +627,27 @@ In doubt the link stays: one with the old name can be seen, one that was changed
 | typed before the marker reached the client, however late it arrives | rewritten |
 | typed or pasted after that, or the copy of an old link | stays |
 | a rewritten link the user changes back, also by deleting only the `-2` | stays: all characters left are from before |
-| the actor of a page after an epoch rebase | has its own record, with its own marker |
+| typed by another actor of the same client | the same: the actor's record takes over the marker of the others |
+| the actor of a page after an epoch rebase | has its own marker, so the text it carried over is rewritten |
 | a second item with the same requested path | has its own record: links typed before its marker go to it |
 | the marker is not in the document any more (an older state was restored) | stays, until a client brings the marker back |
 
 A path that a folder move adds belongs to the marker of the path it comes from. A path that is new to
 a record (a rename at completion, a new try elsewhere) has no marker yet and gets one in the next run,
 which looks at every link to it.
+
+**What a client sends.** A client may have several actors in one page, for example a new one for the
+first edit after it loaded a stored copy. In `documents` it names the page once per actor, for every
+actor whose unsent changes contain a link to the item, and it registers before the page syncs. An
+actor that starts after the copy has the marker needs no entry: its links are never rewritten.
+
+**Several actors.** A record for another actor of the same reservation and page takes over the marker
+of the records that are there, if the document still has it, and looks at all the actor typed without
+knowing it. The exception is an actor that carried unsent text into a new epoch: that text builds on
+the markers of the epoch, whether its author knew them or not, so the record gets a marker of its
+own. The server knows such an actor by its connection, whose `hello` named another epoch. It keeps
+that in memory: after a restart in between, or if the client had to connect again before it sent the
+text, the links stay as they are.
 
 **After an epoch rebase** all edits a client did not send yet become one change of a new actor, so the
 server can't tell older links from later ones. The clients decide instead (web, Android): they
@@ -707,8 +721,9 @@ used for this: it skips links that are broken, which these are until the item ex
   few hundredths of a second. For more, a job (in one of the two slots of the authorship jobs) reads a
   copy without any lock and schedules the page again. Only making the copy takes the locks, as every
   save of the page does.
-- **Crashes:** the record first gets the hash of the coming change (`pending`), then the document gets
-  the change and its state is saved, then the clients receive it, then the record is completed. The
+- **Crashes:** the record first gets the hash of the coming change (`pending`), then the state of the
+  page is saved with the change, then the open document and the clients get it, then the record is
+  completed. If the state cannot be saved, nobody gets the change. The
   next run asks the document whether it has the pending change. So a change is never made a second
   time after somebody took it back.
 - **Records of older servers** have no marker. Their first run looks at the links inserted after the
@@ -716,7 +731,8 @@ used for this: it skips links that are broken, which these are until the item ex
   these heads, it changes nothing.
 - If authorship is not available or the page cannot be read or changed, the worker tries the
   page again after 5 seconds, doubling the wait after each failure in a row up to 30 minutes;
-  it never rewrites unscoped.
+  it never rewrites unscoped. The same holds after more than three jobs in a row whose result did not
+  help, like an authorship snapshot that cannot be written.
 - A rename record stays active while its file is pending and until 30 days after it is done.
   The records of a cancelled, rejected or expired registration are inactive but stay with it,
   so a new try of the same `reservationId` continues them; the cleanup removes them with the

@@ -797,6 +797,11 @@ type wsConn struct {
 	// baseHeads go into initial-content after the changes of an archived epoch were merged,
 	// see mergeArchived. Set before the connection joins its session.
 	baseHeads []string
+	// helloEpoch is the epoch of the client's copy, "" without one. rebased is true when it is
+	// another than that of the document and its changes were not merged through an archive: the
+	// client applies its unsent text with a new actor.
+	helloEpoch string
+	rebased    bool
 }
 
 type outgoingMessage struct {
@@ -1040,6 +1045,7 @@ func (c *wsConn) openDocument(documentID string, hello *HelloMessage) bool {
 			c.baseHeads = heads
 		}
 	}
+	c.helloEpoch = hello.Epoch
 	if _, err := c.server.join(c, d); err != nil {
 		log.Printf("%s: unable to open %s: %v", c.clientID, d.Path, err)
 		if errors.Is(err, ErrNotUTF8) {
@@ -1104,6 +1110,7 @@ func (c *wsConn) handleMessage(data []byte) bool {
 // Caller holds session.mu.
 func (c *wsConn) attachLocked(session *docSession) error {
 	c.session = session
+	c.rebased = c.helloEpoch != "" && c.helloEpoch != session.meta.Epoch && c.baseHeads == nil
 	text, err := session.text()
 	if err != nil {
 		return err
@@ -1294,6 +1301,9 @@ func (c *wsConn) handleSync(m SyncMessage) bool {
 	session.countChangesLocked(changes)
 	session.scheduleFlushLocked()
 	session.broadcastSyncLocked()
+	if c.rebased && c.server.reservations != nil {
+		c.server.renames.noteRebasedActors(session.meta.UUID, actorsOf(changes), time.Now())
+	}
 	session.renameActorsChangedLocked(changes)
 	if tooManyWaiting {
 		c.rejectWaitingLocked()

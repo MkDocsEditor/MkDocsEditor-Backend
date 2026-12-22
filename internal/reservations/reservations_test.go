@@ -597,8 +597,17 @@ func TestRenameRecords(t *testing.T) {
 		t.Errorf("after a restart: %+v, want %+v", got, records)
 	}
 
-	// a page move: links are read from the old page path only if they are older
+	// a page move: links are read from the old page path only if they are older. A run that read the
+	// records before the move does not undo that.
+	run = e.m.RenameRecords(page)[0]
 	e.m.PageMoved(page, []string{"h1"})
+	run.Heads = []string{"h3"}
+	if err = e.m.StoreRenames([]collab.RenameRecord{run}); err != nil {
+		t.Fatal(err)
+	}
+	if got := e.m.RenameRecords(page)[0]; !slices.Equal(got.Heads, []string{"h3"}) {
+		t.Errorf("the run is not stored: %+v", got)
+	}
 	if got := e.m.RenameRecords(page); !got[0].PageMoved || !slices.Equal(got[0].PagePathHeads, []string{"h1"}) {
 		t.Errorf("after the page move: %+v", got[0])
 	}
@@ -634,6 +643,12 @@ func TestRenameRecords(t *testing.T) {
 	for _, r := range records {
 		if r.Final != "Handbuch/image.png" || slices.Contains(r.From, "Handbuch/image.png") || !slices.Contains(r.Earlier, "Handbuch/image-2.png") {
 			t.Errorf("after the new try: %+v", r)
+		}
+		// the item is at its path again: if it goes elsewhere once more, nobody knows that yet
+		for _, m := range r.Markers {
+			if slices.Contains(m.Paths, "Handbuch/image.png") || !slices.Contains(m.Paths, "guide/image.png") {
+				t.Errorf("marker after the new try: %+v", m)
+			}
 		}
 	}
 	if len(records) != 2 {

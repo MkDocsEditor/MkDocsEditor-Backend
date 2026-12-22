@@ -27,6 +27,10 @@ const (
 	// authorship, the page could not be loaded); it doubles up to renameMaxRetryDelay
 	renameRetryDelay    = 5 * time.Second
 	renameMaxRetryDelay = 30 * time.Minute
+	// renameMaxWaits is how many jobs in a row a run waits for without a pause: one for the history
+	// and one for the authorship, and another because the page changed meanwhile. More mean that
+	// the result of a job is lost, like an authorship snapshot that cannot be written.
+	renameMaxWaits = 3
 )
 
 type (
@@ -83,7 +87,12 @@ type (
 		// lineages are kept between the runs for pages whose actors do not know all renames yet,
 		// by page and marker. The inner maps are never changed.
 		lineages map[string]map[string]*renameLineage
-		wake     chan struct{}
+		// waits counts the jobs a page waited for since its last run that ended
+		waits map[string]int
+		// rebased are the actors that carried unsent text into a new epoch, with the time, see
+		// noteRebasedActors
+		rebased map[string]time.Time
+		wake    chan struct{}
 	}
 
 	// renameOutcome is how a run of the worker on a page ended
@@ -101,7 +110,8 @@ const (
 
 func newRenameQueue() renameQueue {
 	return renameQueue{delay: DefaultRenameDelay, due: map[string]time.Time{}, failures: map[string]int{},
-		waiting: map[string]bool{}, lineages: map[string]map[string]*renameLineage{}, wake: make(chan struct{}, 1)}
+		waiting: map[string]bool{}, lineages: map[string]map[string]*renameLineage{},
+		waits: map[string]int{}, rebased: map[string]time.Time{}, wake: make(chan struct{}, 1)}
 }
 
 // SetRenameDelay sets the wait between scheduling a page and the run of the worker
@@ -155,6 +165,7 @@ func (s *SyncServer) renameFailed(pageUUID string) {
 func (s *SyncServer) renameSucceeded(pageUUID string) {
 	s.renames.mu.Lock()
 	delete(s.renames.failures, pageUUID)
+	delete(s.renames.waits, pageUUID)
 	s.renames.mu.Unlock()
 }
 
@@ -242,7 +253,7 @@ func (s *SyncServer) applyRenames(pageUUID string) {
 }
 
 // waitForAuthorship schedules the page again when the job on its authorship or its history is
-// done, or after the backoff when the job failed
+// done, or after the backoff when the job failed or was one of too many in a row
 func (s *SyncServer) waitForAuthorship(pageUUID string, job *authorshipJob) {
 	s.renames.mu.Lock()
 	if s.renames.waiting[pageUUID] {
@@ -250,20 +261,27 @@ func (s *SyncServer) waitForAuthorship(pageUUID string, job *authorshipJob) {
 		return
 	}
 	s.renames.waiting[pageUUID] = true
+	s.renames.waits[pageUUID]++
+	tooMany := s.renames.waits[pageUUID] > renameMaxWaits
 	s.renames.mu.Unlock()
 	go func() {
-		defer func() {
-			s.renames.mu.Lock()
-			delete(s.renames.waiting, pageUUID)
-			s.renames.mu.Unlock()
-		}()
 		select {
 		case <-job.done:
 		case <-s.stop:
 			return
 		}
+		// before the page is due again: the worker leaves a waiting page alone, and would take it
+		// off the queue for nothing
+		s.renames.mu.Lock()
+		delete(s.renames.waiting, pageUUID)
+		s.renames.mu.Unlock()
 		if job.err != nil {
 			log.Printf("No authorship or history of page %s for the links to renamed uploads, trying again later: %v", pageUUID, job.err)
+			s.renameFailed(pageUUID)
+			return
+		}
+		if tooMany {
+			log.Printf("The authorship or history of page %s is not at hand after its job, trying the links to renamed uploads again later", pageUUID)
 			s.renameFailed(pageUUID)
 			return
 		}
@@ -335,10 +353,18 @@ func (ds *docSession) applyRenamesLocked(records []RenameRecord) (renameOutcome,
 	formatted := formatHeads(ds.doc.Heads())
 	var due []RenameRecord
 	settled := false
-	for _, r := range records {
-		pending := ds.settleRename(&r)
-		settled = settled || pending
-		if pending || len(r.unmarked()) > 0 || !r.Finished() && !sameStringSet(r.Heads, formatted) {
+	changed := make([]bool, len(records))
+	for i := range records {
+		changed[i] = ds.settleRename(&records[i])
+		settled = settled || changed[i]
+	}
+	for i := range records {
+		if ds.inheritMarkers(&records[i], records) {
+			changed[i] = true
+		}
+	}
+	for i, r := range records {
+		if changed[i] || len(r.unmarked()) > 0 || !r.Finished() && !sameStringSet(r.Heads, formatted) {
 			due = append(due, r)
 		}
 	}
@@ -395,13 +421,15 @@ func (ds *docSession) applyRenamesLocked(records []RenameRecord) (renameOutcome,
 		}
 	}
 	// what a record says about the document must not be ahead of the document on the disk: after a
-	// crash the clients send what is missing again, and it would count as seen
-	if settled || ds.dirty {
-		if err = ds.saveStateLocked(); err != nil {
+	// crash the clients send what is missing again, and it would count as seen. The change below is
+	// saved together with all before it.
+	last := len(matches) == 0 && !unmarked
+	if settled || ds.dirty && last {
+		if err = ds.saveDocLocked(ds.doc); err != nil {
 			return fail("save the state", err)
 		}
 	}
-	if len(matches) == 0 && !unmarked {
+	if last {
 		return ds.storeRenamesLocked(due), nil
 	}
 
@@ -409,8 +437,8 @@ func (ds *docSession) applyRenamesLocked(records []RenameRecord) (renameOutcome,
 	if err != nil {
 		return fail("rewrite the text", err)
 	}
-	// First the records say which change is coming, then the document gets it and is saved, and
-	// only then the clients see it. Whatever a crash cuts off, the next run knows whether the
+	// First the records say which change is coming, then the page is saved with it, and only then
+	// the document gets it and the clients see it. Whatever a crash cuts off, the next run knows whether the
 	// change was made, and never repeats one that somebody may have reverted.
 	for i := range due {
 		before[i].Pending = &PendingRename{Change: change, Markers: cloneMarkers(due[i].Markers)}
@@ -418,13 +446,13 @@ func (ds *docSession) applyRenamesLocked(records []RenameRecord) (renameOutcome,
 	if outcome, ok := ds.tryStoreRenamesLocked(before); !ok {
 		return outcome, nil
 	}
+	// saved before the document has it: what could not be saved must not reach a client, which
+	// would bring it back after a crash, when the next run has made the change again
+	if err = ds.saveDocLocked(fork); err != nil {
+		return fail("save the state", err)
+	}
 	if _, err = ds.doc.Merge(fork); err != nil {
 		return fail("merge the new text", err)
-	}
-	if err = ds.saveStateLocked(); err != nil {
-		// the change is in the document: the next run finds it, and the flush tries to save it too
-		ds.scheduleFlushLocked()
-		return fail("save the state", err)
 	}
 	// at least one, so the next authorship snapshot has the change
 	ds.authorshipPending++
@@ -497,18 +525,23 @@ func (ds *docSession) renameChangeLocked(text string, matches []renameMatch, due
 	if err != nil {
 		return nil, "", err
 	}
+	made, err := fork.Change(hash)
+	if err != nil {
+		return nil, "", err
+	}
 	for i := range due {
 		if paths := due[i].unmarked(); len(paths) > 0 {
-			due[i].Markers = append(due[i].Markers, RenameMarker{Change: hash.String(), Paths: paths, Seen: seen[due[i].ActorID]})
+			due[i].Markers = append(due[i].Markers, RenameMarker{Change: hash.String(), Paths: paths, Seen: seen[due[i].ActorID], Op: made.StartOp()})
 		}
 	}
 	return fork, hash.String(), nil
 }
 
-// saveStateLocked saves the document without writing the file or counting an edit: that is left to
-// the flush. Caller holds mu.
-func (ds *docSession) saveStateLocked() error {
-	state := ds.doc.Save()
+// saveDocLocked saves doc, the document or a fork that is about to be merged into it, as the state
+// of the page. It does not write the file or count an edit: that is left to the flush. Caller
+// holds mu.
+func (ds *docSession) saveDocLocked(doc *automerge.Doc) error {
+	state := doc.Save()
 	ds.noteOperationsLocked(state)
 	return ds.server.store.Save(ds.meta, state)
 }
@@ -760,6 +793,17 @@ func (ds *docSession) applyServerEditsLocked(text string, edits []references.Tex
 	return err
 }
 
+// actorsOf returns the actors of changes, each once
+func actorsOf(changes []*automerge.Change) []string {
+	actors := make([]string, 0, 1)
+	for _, ch := range changes {
+		if a := ch.ActorID(); !slices.Contains(actors, a) {
+			actors = append(actors, a)
+		}
+	}
+	return actors
+}
+
 // renameActorsChangedLocked schedules the rename worker when changes of an actor with a rename
 // record reached the page. Caller holds mu.
 func (ds *docSession) renameActorsChangedLocked(changes []*automerge.Change) {
@@ -767,12 +811,7 @@ func (ds *docSession) renameActorsChangedLocked(changes []*automerge.Change) {
 	if s.reservations == nil || len(changes) == 0 {
 		return
 	}
-	actors := make([]string, 0, 1)
-	for _, ch := range changes {
-		if a := ch.ActorID(); !slices.Contains(actors, a) {
-			actors = append(actors, a)
-		}
-	}
+	actors := actorsOf(changes)
 	if s.reservations.HasRenameActor(ds.meta.UUID, actors) {
 		s.ScheduleRenames(ds.meta.UUID)
 	}

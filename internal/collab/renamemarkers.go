@@ -4,6 +4,7 @@ import (
 	"errors"
 	"log"
 	"slices"
+	"time"
 
 	automerge "github.com/automerge/automerge-go"
 )
@@ -18,6 +19,9 @@ const (
 	// renameInlineOperations is how many operations since a marker the worker looks through while
 	// it holds the lock of the page. For more, a job works on a copy of the document.
 	renameInlineOperations = 2000
+
+	// renameRebasedKeep is how long a rebased actor is remembered: as long as rename records live
+	renameRebasedKeep = 30 * 24 * time.Hour
 )
 
 // ErrRenameChanged is returned when the paths of a rename record changed since a run of the worker
@@ -39,6 +43,10 @@ type (
 		// Known is the counter of the first operation of the actor's first change that builds on
 		// Change, 0 as long as there is none
 		Known uint64 `json:"known,omitempty"`
+		// Op is the operation counter of Change. It ascends from a marker to one made later.
+		Op uint64 `json:"op,omitempty"`
+		// Inherited is true for the marker of another actor of the same client, see inheritMarkers
+		Inherited bool `json:"inherited,omitempty"`
 	}
 
 	// PendingRename is the state of a record after a server change that is about to be made. It is
@@ -152,6 +160,76 @@ func (r *RenameRecord) unmarked() []string {
 func (r *RenameRecord) Finished() bool {
 	return r.Pending == nil && len(r.unmarked()) == 0 &&
 		!slices.ContainsFunc(r.Markers, func(m RenameMarker) bool { return !m.finished() })
+}
+
+// inheritMarkers gives a record without markers those of the other actors of its reservation in the
+// page (records): a client takes a new actor for a stored copy, and what it types knowing the new
+// name of its item stays, whichever of its actors types it. Only markers the document has count.
+//
+// An actor that carried unsent text into a new epoch is different: all it carried over builds on
+// the markers there, whether its author knew them or not. It gets its own marker, in a run that
+// looks at all its links. The client registers such an actor only if all of that text is from
+// before the item was done. The text can arrive after the record, so an inherited marker is
+// dropped then.
+//
+// It reports whether the record changed.
+func (ds *docSession) inheritMarkers(r *RenameRecord, records []RenameRecord) bool {
+	if ds.server.renames.isRebased(ds.meta.UUID, r.ActorID) {
+		n := len(r.Markers)
+		r.Markers = slices.DeleteFunc(r.Markers, func(m RenameMarker) bool { return m.Inherited })
+		return len(r.Markers) != n
+	}
+	if len(r.Heads) > 0 {
+		// a record of a server without markers: its own first run knows what was looked at
+		return false
+	}
+	changed := false
+	for _, p := range r.unmarked() {
+		// the first one: who knows a later one knows it too
+		var first *RenameMarker
+		for i := range records {
+			o := &records[i]
+			if o.ReservationID != r.ReservationID || o.ActorID == r.ActorID {
+				continue
+			}
+			if m := o.markerOf(p); m != nil && (first == nil || m.Op < first.Op) && ds.change(m.Change) != nil {
+				first = m
+			}
+		}
+		if first == nil {
+			continue
+		}
+		changed = true
+		if i := slices.IndexFunc(r.Markers, func(m RenameMarker) bool { return m.Change == first.Change && m.Inherited }); i >= 0 {
+			r.Markers[i].Paths = append(r.Markers[i].Paths, p)
+			continue
+		}
+		r.Markers = append(r.Markers, RenameMarker{Change: first.Change, Paths: []string{p}, Op: first.Op, Inherited: true})
+	}
+	return changed
+}
+
+// noteRebasedActors remembers the actors of changes that came over a connection whose client had
+// another epoch: they carry its unsent text into this one. A restart forgets them, then their
+// links are left alone.
+func (q *renameQueue) noteRebasedActors(pageUUID string, actors []string, now time.Time) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	for k, at := range q.rebased {
+		if now.Sub(at) > renameRebasedKeep {
+			delete(q.rebased, k)
+		}
+	}
+	for _, a := range actors {
+		q.rebased[pageUUID+" "+a] = now
+	}
+}
+
+func (q *renameQueue) isRebased(pageUUID string, actor string) bool {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	_, ok := q.rebased[pageUUID+" "+actor]
+	return ok
 }
 
 // newRenameLineage starts at a marker that is in the document

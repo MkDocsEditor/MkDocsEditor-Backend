@@ -397,6 +397,9 @@ func TestRenameAfterRebase(t *testing.T) {
 					e.upload("bob", id, data)
 				}
 
+				// the text he carries over builds on the marker, although he did not know the name
+				e.waitForMarkers()
+
 				repeat := func() {
 					if res := e.register("bob", item(pageLink(e, b, requested)))[0]; res.State != reservations.StateDone || res.Path != final {
 						t.Fatalf("repeated registration = %+v", res)
@@ -468,8 +471,11 @@ func TestRenameLeavesLinksToNewItemAtEarlierPath(t *testing.T) {
 			docID := e.docID("index.md")
 			b := newTestClient(t, e, "bob")
 			b.connect(docID)
-			// he does not hear of the new name before he types
+			// he does not hear of the new name before he types, with either actor
 			b.disconnect()
+			second := newTestClient(t, e, "bob")
+			second.connect(docID)
+			second.disconnect()
 			data := []byte("bob's photo")
 			id := newReservationID(t)
 			item := fileItem(id, "guide/photo.png", data, pageLink(e, b, "guide/photo.png"))
@@ -481,14 +487,11 @@ func TestRenameLeavesLinksToNewItemAtEarlierPath(t *testing.T) {
 			e.putOnDisk("guide/photo-2.png", "alice's photo")
 
 			if newActor {
-				b = newTestClient(t, e, "bob")
-				b.connect(docID)
+				b = second
 			}
 			// the second link shows that the worker ran
 			b.appendText("Alice's: ![A](guide/photo-2.png)\nMine: ![B](guide/photo.png)\n")
-			if !newActor {
-				b.connect(docID)
-			}
+			b.connect(docID)
 			if newActor {
 				eventually(t, "the links on the server", func() bool { return strings.Contains(e.serverText("index.md"), "Mine") })
 				item.Documents[0].ActorID = b.actorID
@@ -520,6 +523,9 @@ func TestRenameRepeatedAfterPageMove(t *testing.T) {
 	a := newTestClient(t, e, "bob")
 	a.connect(docID)
 	a.disconnect()
+	b := newTestClient(t, e, "bob")
+	b.connect(docID)
+	b.disconnect()
 	data := []byte("bob's")
 	id := newReservationID(t)
 	link := reservations.DocumentLink{ID: docID, ActorID: a.actorID, Path: "garten/beete.md", Destination: "bilder/x.png"}
@@ -527,9 +533,8 @@ func TestRenameRepeatedAfterPageMove(t *testing.T) {
 	e.upload("bob", id, data)
 	e.postMove("alice", collab.MoveRequest{Type: wiki.TypeDocument, ID: docID, Parent: e.docID("haus")})
 
-	b := newTestClient(t, e, "bob")
-	b.connect(docID)
 	b.appendText("![X](bilder/x.png)\n")
+	b.connect(docID)
 	link.ActorID = b.actorID
 	if res := e.register("bob", fileItem(id, "garten/bilder/x.png", data, link))[0]; res.State != reservations.StateDone {
 		t.Fatalf("repeated registration = %+v", res)
@@ -785,5 +790,39 @@ func TestRenameMarkerIsNoEdit(t *testing.T) {
 	b.appendText("Noch was\n")
 	if w := <-waited; w.err != nil || !w.changed {
 		t.Errorf("wait for change after an edit = %+v", w)
+	}
+}
+
+// A client takes a new actor for its stored copy, which has the new name already, and registers it
+// although it need not: a link it types means the other page
+func TestRenameSecondActorKnowsTheName(t *testing.T) {
+	e := newSyncEnv(t)
+	b := newTestClient(t, e, "bob")
+	b.connect(e.docID("index.md"))
+	e.putOnDisk("garten/beete.md", "# Annas Beete\n")
+	b.appendText("[Meine](garten/beete.md)\n")
+	id, page := newReservationID(t), newClientPage(t, automerge.NewActorID(), "# Meine Beete\n")
+	e.register("bob", pageItem(id, "garten/beete.md", page, pageLink(e, b, "garten/beete.md")))
+	want := "# Home\n[Meine](garten/beete-2.md)\n"
+	b.waitFor("the correction", func() bool { return b.textLocked() == want })
+	b.disconnect()
+
+	b.mu.Lock()
+	b.actorID = automerge.NewActorID()
+	err := b.doc.SetActorID(b.actorID)
+	b.mu.Unlock()
+	if err != nil {
+		t.Fatal(err)
+	}
+	b.appendText("[Annas](garten/beete.md)\n")
+	want += "[Annas](garten/beete.md)\n"
+	if res := e.register("bob", pageItem(id, "garten/beete.md", page, pageLink(e, b, "garten/beete.md")))[0]; res.State != reservations.StateDone {
+		t.Fatalf("repeated registration = %+v", res)
+	}
+	b.connect(e.docID("index.md"))
+	eventually(t, "the file", func() bool { return e.readFile("index.md") == want })
+	b.settle()
+	if got := b.text(); got != want {
+		t.Errorf("text = %q, want %q", got, want)
 	}
 }

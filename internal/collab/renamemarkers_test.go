@@ -9,7 +9,6 @@ import (
 	"testing"
 	"time"
 
-	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/auth"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
 	automerge "github.com/automerge/automerge-go"
 )
@@ -65,10 +64,9 @@ func newRenameEnv(t *testing.T) *renameEnv {
 		From: []string{"guide/beete.md"}, Final: "guide/beete-2.md"}}}
 	s.SetReservations(store)
 	e := &renameEnv{t: t, s: s, d: d, store: store}
-	if err := s.actors.store.StoreActorBinding("aaaa", auth.ActorBinding{Subject: "acc"}); err != nil {
+	if err := s.BindActor("aaaa", "acc"); err != nil {
 		t.Fatal(err)
 	}
-	s.actors.actors["aaaa"] = auth.ActorBinding{Subject: "acc"}
 	e.edit(func(*automerge.Doc) {})
 	e.uuid = s.store.Meta("index.md").UUID
 	return e
@@ -390,11 +388,18 @@ func TestRenameLongHistory(t *testing.T) {
 		appendTo(t, doc, "\n")
 	})
 	e.merge(client)
+	// the authorship is ready, so the only job is that on the history
+	if _, err := e.s.Authorship(e.d); err != nil {
+		t.Fatal(err)
+	}
 	outcome, job := e.s.runRenames(e.uuid, e.store.RenameRecords(e.uuid))
 	if outcome != renameWait || job == nil {
 		t.Fatalf("the history was read under the lock: %v", outcome)
 	}
 	<-job.done
+	if e.s.renames.lineagesOf(e.uuid) == nil {
+		t.Error("the job left no result")
+	}
 	if e.run() != renameDone || !strings.Contains(e.text(), "[Spät](guide/beete-2.md)\n") {
 		t.Fatalf("text %q", e.text())
 	}
@@ -431,6 +436,337 @@ func TestRenameRecordForActor(t *testing.T) {
 	c.ForgetPath("a.md")
 	if got := c.unmarked(); !slices.Equal(got, []string{"a.md"}) {
 		t.Errorf("unmarked %v", got)
+	}
+}
+
+// The page cannot be saved, a client syncs, and the server crashes: the client has not seen the
+// correction, so it cannot bring it back next to that of the next run
+func TestRenameSaveFails(t *testing.T) {
+	e := newRenameEnv(t)
+	e.edit(func(doc *automerge.Doc) {
+		if err := doc.SetActorID("aaaa"); err != nil {
+			t.Fatal(err)
+		}
+		appendTo(t, doc, renamedLink)
+	})
+	meta, state, err := e.s.store.Load("index.md")
+	if err != nil {
+		t.Fatal(err)
+	}
+	documents := e.s.store.activeDir()
+	e.store.onStore = func() error {
+		e.store.onStore = nil
+		return os.Rename(documents, documents+".off")
+	}
+	if e.run() != renameFailed {
+		t.Error("the run worked without a saved page")
+	}
+	if err = os.Rename(documents+".off", documents); err != nil {
+		t.Fatal(err)
+	}
+	client := e.copyDoc("bbbb")
+	if got, err := ContentText(client); err != nil || !strings.HasSuffix(got, renamedLink) {
+		t.Errorf("the client sees %q %v", got, err)
+	}
+	// the crash: only the disk is left
+	if err = e.s.store.Save(meta, state); err != nil {
+		t.Fatal(err)
+	}
+	if e.run() != renameDone {
+		t.Fatal("the run after the crash failed")
+	}
+	e.merge(client)
+	if e.run() != renameDone || !strings.HasSuffix(e.text(), "[A](guide/beete-2.md)\n") {
+		t.Errorf("text %q", e.text())
+	}
+}
+
+// What a record has seen is on the disk before the record says so, also in a run that changes
+// nothing
+func TestRenameSavesWhatItHasSeen(t *testing.T) {
+	e := newRenameEnv(t)
+	client := e.copyDoc("aaaa")
+	if e.run() != renameDone {
+		t.Fatal("the first run failed")
+	}
+	appendTo(t, client, "Text\n")
+	stores := 0
+	err := e.s.withSession(e.d, func(ds *docSession) error {
+		if _, err := ds.doc.Merge(client); err != nil {
+			return err
+		}
+		ds.scheduleFlushLocked()
+		var err error
+		if ds.authorship, err = fullAuthorshipState(ds.doc); err != nil {
+			return err
+		}
+		e.store.onStore = func() error {
+			stores++
+			_, state, err := e.s.store.Load("index.md")
+			if err != nil {
+				return err
+			}
+			saved, err := automerge.Load(state)
+			if err != nil {
+				return err
+			}
+			if !sameHeads(saved.Heads(), ds.doc.Heads()) {
+				t.Error("the page is not saved")
+			}
+			return nil
+		}
+		if outcome, _ := ds.applyRenamesLocked(e.store.RenameRecords("")); outcome != renameDone {
+			t.Errorf("outcome %v", outcome)
+		}
+		return nil
+	})
+	if err != nil || stores != 1 {
+		t.Errorf("%d stores, %v", stores, err)
+	}
+	if m := e.store.records[0].Markers[0]; m.Seen == 0 {
+		t.Errorf("marker %+v", m)
+	}
+}
+
+// Only the characters of the actor count: a server rewrite of a part of the destination neither
+// makes an old link a late one, nor a late one an old one
+func TestTypedUnknowingCountsOnlyTheActor(t *testing.T) {
+	e := newRenameEnv(t)
+	err := e.s.withSession(e.d, func(ds *docSession) error {
+		if err := ds.doc.SetActorID("aaaa"); err != nil {
+			return err
+		}
+		appendTo(t, ds.doc, "abc")
+		last, err := ds.doc.LastLocalChange()
+		if err != nil {
+			return err
+		}
+		if err = ds.doc.SetActorID("5e5e"); err != nil {
+			return err
+		}
+		appendTo(t, ds.doc, "de")
+		n := ds.doc.Path(ContentKey).Text().Len()
+		after := last.MaxOp() + 1
+		for _, c := range []struct {
+			name        string
+			seen, known uint64
+			want        bool
+		}{
+			{"old link", after, 0, false},
+			{"late link", last.StartOp(), 0, true},
+			{"late link, the actor knows since", last.StartOp(), after, true},
+			{"typed knowing", last.StartOp() - 1, last.StartOp(), false},
+		} {
+			l := &renameLineage{actors: map[string]actorOperations{"aaaa": {next: after, known: c.known}}}
+			got, err := ds.typedUnknowing(&RenameMarker{Seen: c.seen}, l, "aaaa", n-5, n)
+			if err != nil {
+				return err
+			}
+			if got != c.want {
+				t.Errorf("%s: %v, want %v", c.name, got, c.want)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A page is never due while it still counts as waiting: the worker would take it off the queue
+// and leave it alone, and nothing would schedule it again
+func TestRenameWaitEndsBeforeThePageIsDue(t *testing.T) {
+	s := &SyncServer{renames: newRenameQueue(), stop: make(chan struct{})}
+	for i := range 2000 {
+		job := &authorshipJob{done: make(chan struct{})}
+		if i%2 == 1 {
+			job.err = errors.New("failed")
+		}
+		s.waitForAuthorship("p", job)
+		close(job.done)
+		for due := false; !due; {
+			s.renames.mu.Lock()
+			if _, due = s.renames.due["p"]; due {
+				if s.renames.waiting["p"] {
+					t.Fatalf("round %d: due and waiting", i)
+				}
+				delete(s.renames.due, "p")
+			}
+			s.renames.mu.Unlock()
+		}
+		s.renameSucceeded("p")
+	}
+}
+
+// A page whose jobs never lead anywhere, because their result is lost, waits longer and longer
+// after the first few
+func TestRenameTooManyJobs(t *testing.T) {
+	s := &SyncServer{renames: newRenameQueue(), stop: make(chan struct{})}
+	wait := func() time.Duration {
+		t.Helper()
+		job := &authorshipJob{done: make(chan struct{})}
+		close(job.done)
+		s.waitForAuthorship("p", job)
+		for {
+			s.renames.mu.Lock()
+			at, ok := s.renames.due["p"]
+			delete(s.renames.due, "p")
+			s.renames.mu.Unlock()
+			if ok {
+				return time.Until(at)
+			}
+			time.Sleep(time.Millisecond)
+		}
+	}
+	for i := range renameMaxWaits {
+		if d := wait(); d > 0 {
+			t.Errorf("job %d: a pause of %v", i, d)
+		}
+	}
+	for _, want := range []time.Duration{renameRetryDelay, 2 * renameRetryDelay, 4 * renameRetryDelay} {
+		if d := wait(); d > want || d < want-time.Second {
+			t.Errorf("a pause of %v, want %v", d, want)
+		}
+	}
+	s.renameSucceeded("p")
+	if d := wait(); d > 0 {
+		t.Errorf("a pause of %v after a run that ended", d)
+	}
+}
+
+// A page nobody has open whose authorship snapshot cannot be written: the runs end in the backoff
+func TestRenameSnapshotCannotBeWritten(t *testing.T) {
+	e := newRenameEnv(t)
+	e.edit(func(doc *automerge.Doc) {
+		if err := doc.SetActorID("aaaa"); err != nil {
+			t.Fatal(err)
+		}
+		for range authorshipInlineChanges + 1 {
+			appendTo(t, doc, "x")
+		}
+	})
+	// a folder where the snapshot belongs
+	file := e.s.store.authorshipFile(e.s.store.activeDir(), e.uuid)
+	eventuallyTrue(t, func() bool {
+		_ = os.RemoveAll(file)
+		return os.MkdirAll(file+"/x", 0o750) == nil
+	})
+	e.s.ScheduleRenames(e.uuid)
+	eventuallyTrue(t, func() bool {
+		e.s.renames.mu.Lock()
+		defer e.s.renames.mu.Unlock()
+		at, due := e.s.renames.due[e.uuid]
+		return e.s.renames.failures[e.uuid] > 0 && due && time.Until(at) > time.Second
+	})
+}
+
+func eventuallyTrue(t *testing.T, f func() bool) {
+	t.Helper()
+	for end := time.Now().Add(10 * time.Second); !f(); time.Sleep(5 * time.Millisecond) {
+		if time.Now().After(end) {
+			t.Fatal("timed out")
+		}
+	}
+}
+
+// secondActor adds the record of another actor of the same client
+func (e *renameEnv) secondActor(actor string) {
+	e.t.Helper()
+	if err := e.s.BindActor(actor, "acc"); err != nil {
+		e.t.Fatal(err)
+	}
+	r := e.store.records[0].Clone()
+	r.ActorID, r.Heads, r.Markers, r.Pending = actor, nil, nil, nil
+	e.store.records = append(e.store.records, r)
+}
+
+// A client takes a new actor for a stored copy. Whichever of its actors types a link, and whenever
+// the server hears of the actor: one typed knowing the new name stays, one typed before is
+// corrected
+func TestRenameSecondActor(t *testing.T) {
+	const unknowing, knowing = "[Vorher](guide/beete.md)\n", "\n[Nachher](guide/beete.md)\n"
+	for _, registered := range []string{"before the marker", "after the marker", "after the text"} {
+		for _, typed := range []string{"unknowing", "knowing", "both"} {
+			t.Run(registered+", "+typed, func(t *testing.T) {
+				e := newRenameEnv(t)
+				client := e.copyDoc("dddd")
+				if registered == "before the marker" {
+					e.secondActor("dddd")
+				}
+				if e.run() != renameDone {
+					t.Fatal("the first run failed")
+				}
+				if registered == "after the marker" {
+					e.secondActor("dddd")
+				}
+				want := ""
+				if typed != "knowing" {
+					appendTo(t, client, unknowing)
+					want += "[Vorher](guide/beete-2.md)\n"
+				}
+				if typed != "unknowing" {
+					server := e.copyDoc("eeee")
+					if _, err := client.Merge(server); err != nil {
+						t.Fatal(err)
+					}
+					appendTo(t, client, knowing)
+					want += knowing
+				}
+				e.merge(client)
+				if registered == "after the text" {
+					e.secondActor("dddd")
+				}
+				for range 2 {
+					if e.run() != renameDone {
+						t.Fatal("the run failed")
+					}
+				}
+				if got := e.text(); !strings.HasSuffix(got, want) {
+					t.Errorf("text %q, want the end %q", got, want)
+				}
+			})
+		}
+	}
+}
+
+// After an epoch rebase all text the new actor carried over builds on the markers of the epoch: it
+// is corrected all the same, whether the record or the text comes first. A marker of the old epoch
+// does not count either.
+func TestRenameSecondActorAfterRebase(t *testing.T) {
+	for _, recordFirst := range []bool{true, false} {
+		for _, oldEpoch := range []bool{true, false} {
+			t.Run(fmt.Sprintf("recordFirst=%v oldEpoch=%v", recordFirst, oldEpoch), func(t *testing.T) {
+				e := newRenameEnv(t)
+				if e.run() != renameDone {
+					t.Fatal("the first run failed")
+				}
+				if oldEpoch {
+					e.store.records[0].Markers[0].Change = strings.Repeat("ab", 32)
+				}
+				client := e.copyDoc("dddd")
+				if recordFirst {
+					e.secondActor("dddd")
+					if e.run() != renameDone {
+						t.Fatal("the run failed")
+					}
+				}
+				appendTo(t, client, renamedLink)
+				if !oldEpoch {
+					e.s.renames.noteRebasedActors(e.uuid, []string{"dddd"}, time.Now())
+				}
+				e.merge(client)
+				if !recordFirst {
+					e.secondActor("dddd")
+				}
+				if e.run() != renameDone {
+					t.Fatal("the run failed")
+				}
+				want := "[A](guide/beete-2.md)\n"
+				if got := e.text(); !strings.HasSuffix(got, want) {
+					t.Errorf("text %q, want the end %q", got, want)
+				}
+			})
+		}
 	}
 }
 
