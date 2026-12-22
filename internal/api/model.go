@@ -5,7 +5,6 @@ import (
 	"errors"
 	"net/http"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -42,12 +41,13 @@ func (rs *RestService) getResourceModel(c *echo.Context) error {
 	}
 	if r.MimeType == wiki.MimeTypeSTL {
 		// the file itself, with Last-Modified and ranges. The ETag is the modelRevision of the
-		// tree; ServeContent answers If-None-Match with it.
+		// file on disk: that of the tree, unless the tree is behind.
 		c.Response().Header().Set(echo.HeaderContentType, wiki.MimeTypeSTL)
-		if r.ModelRevision != "" {
-			c.Response().Header().Set("ETag", `"`+r.ModelRevision+`"`)
-		}
-		return c.FileFS(filepath.Base(r.Path), os.DirFS(filepath.Dir(r.Path)))
+		return rs.serveFile(c, r.Path, func(info os.FileInfo) string {
+			revision := modelrender.STLRevision(r.RelPath, info)
+			rs.models.CheckRevision(r, revision)
+			return revision
+		})
 	}
 
 	m, err := rs.models.SCAD(c.Request().Context(), r)

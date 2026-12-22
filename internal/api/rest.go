@@ -688,8 +688,41 @@ func (rs *RestService) getResourceContent(c *echo.Context) error {
 	}
 	// the name lets a browser save the file under its own name, also from a tab that shows it
 	c.Response().Header().Set(echo.HeaderContentDisposition, inlineDisposition(filepath.Base(d.Path)))
-	// echo serves files from a fs.FS, which takes no absolute paths
-	return c.FileFS(filepath.Base(d.Path), os.DirFS(filepath.Dir(d.Path)))
+	return rs.serveFile(c, d.Path, fileETag)
+}
+
+// serveFile answers with a file of the docs folder. ServeContent answers If-None-Match and
+// If-Range with the ETag, which wins over Last-Modified: an HTTP date has whole seconds, so it
+// cannot tell two versions written within one second apart. etag gets the open file's info, so
+// the ETag belongs to the bytes that are sent, also when the tree is behind the disk.
+func (rs *RestService) serveFile(c *echo.Context, p string, etag func(info os.FileInfo) string) error {
+	f, err := os.Open(p)
+	if errors.Is(err, os.ErrNotExist) {
+		// deleted outside the server, the tree does not know yet
+		return echo.ErrNotFound
+	}
+	if err != nil {
+		return rs.ReturnError(c, err)
+	}
+	defer func() { _ = f.Close() }()
+	info, err := f.Stat()
+	if err != nil {
+		return rs.ReturnError(c, err)
+	}
+	if info.IsDir() {
+		// a folder took its place
+		return echo.ErrNotFound
+	}
+	c.Response().Header().Set(headerETag, `"`+etag(info)+`"`)
+	http.ServeContent(c.Response(), c.Request(), info.Name(), info.ModTime(), f)
+	return nil
+}
+
+// fileETag names a version of a file by its size and modification time in nanoseconds, without
+// reading it. A replace, a git checkout and an edit outside the server all set the time; a
+// checkout that writes the same bytes only costs a download.
+func fileETag(info os.FileInfo) string {
+	return strconv.FormatInt(info.Size(), 16) + "-" + strconv.FormatInt(info.ModTime().UnixNano(), 16)
 }
 
 // inlineDisposition is the Content-Disposition value that shows a file in the browser and names it

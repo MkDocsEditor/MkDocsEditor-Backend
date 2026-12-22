@@ -1104,7 +1104,8 @@ frame-ancestors 'none'` (API responses, never rendered as pages),
 `Strict-Transport-Security: max-age=31536000`. Responses say `Cache-Control: no-store`,
 errors included, because browsers cache even a 404 or 410 heuristically. Exceptions: the
 files of resources (`GET /resource/{id}/content/`) say `no-cache` and are revalidated with
-`Last-Modified`, and avatars and thumbnails set their own caching.
+their `ETag` (size and modification time in nanoseconds; `Last-Modified` has only whole seconds),
+and avatars and thumbnails set their own caching.
 
 ## 12. Passkeys: RP ID, origins and Android
 

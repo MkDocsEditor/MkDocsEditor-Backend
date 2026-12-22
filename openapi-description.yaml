@@ -3445,14 +3445,45 @@ paths:
       summary: "A resource's content"
       operationId: getResourceContent
       tags: [ Resources ]
+      parameters:
+        - name: If-None-Match
+          in: header
+          required: false
+          schema:
+            type: string
+        - name: Range
+          in: header
+          required: false
+          schema:
+            type: string
+        - name: If-Range
+          in: header
+          required: false
+          description: "The `ETag` the range belongs to: when the file changed, the answer is the whole file"
+          schema:
+            type: string
       responses:
         "200":
           description: "The file, with a content type derived from its name. `Content-Disposition: inline` carries the file name (`filename` ASCII fallback, `filename*` the real name), so a browser that shows the file saves it under that name."
+          headers:
+            ETag:
+              description: "Changes with every version of the file. Use it instead of `Last-Modified`, which has only whole seconds"
+              schema:
+                type: string
           content:
             application/octet-stream:
               schema:
                 type: string
                 format: binary
+        "206":
+          description: "The range"
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        "304":
+          description: "The ETag matches"
         "401":
           $ref: "#/components/responses/Unauthorized"
         "404":
