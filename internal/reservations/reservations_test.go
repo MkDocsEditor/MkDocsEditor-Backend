@@ -105,8 +105,10 @@ type testEnv struct {
 	stateDir string
 	tm       *wiki.TreeManager
 	sync     *fakeCollab
-	clock    time.Time
-	m        *Manager
+	// clock is set with setClock: the cleanup worker of the manager reads it too
+	clockMu sync.Mutex
+	clock   time.Time
+	m       *Manager
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -123,11 +125,24 @@ func newTestEnv(t *testing.T) *testEnv {
 
 func (e *testEnv) open() {
 	e.t.Helper()
-	m, err := open(e.stateDir, e.tm, e.sync, Config{PendingDays: 30}, func() time.Time { return e.clock })
+	m, err := open(e.stateDir, e.tm, e.sync, Config{PendingDays: 30}, e.now)
 	if err != nil {
 		e.t.Fatal(err)
 	}
 	e.m = m
+}
+
+// now is the clock of the manager
+func (e *testEnv) now() time.Time {
+	e.clockMu.Lock()
+	defer e.clockMu.Unlock()
+	return e.clock
+}
+
+func (e *testEnv) setClock(at time.Time) {
+	e.clockMu.Lock()
+	defer e.clockMu.Unlock()
+	e.clock = at
 }
 
 func (e *testEnv) reopen() {
@@ -229,12 +244,12 @@ func TestExpiryAndRetention(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	e.clock = e.clock.Add(29 * 24 * time.Hour)
+	e.setClock(e.clock.Add(29 * 24 * time.Hour))
 	e.m.cleanup()
 	if !e.m.IsReserved("a.png") {
 		t.Fatal("expired too early")
 	}
-	e.clock = e.clock.Add(24 * time.Hour)
+	e.setClock(e.clock.Add(24 * time.Hour))
 	e.m.cleanup()
 	if e.m.IsReserved("a.png") || e.m.Blocks("a.png") {
 		t.Error("an expired reservation still holds its path")
@@ -254,12 +269,12 @@ func TestExpiryAndRetention(t *testing.T) {
 		t.Errorf("registration after expiry = %+v", res)
 	}
 	// the done one is answered for 90 days
-	e.clock = e.clock.Add(59 * 24 * time.Hour)
+	e.setClock(e.clock.Add(59 * 24 * time.Hour))
 	e.m.cleanup()
 	if res := e.register("bob", id2, "b.png", data); res.State != StateDone {
 		t.Errorf("done after 89 days = %+v", res)
 	}
-	e.clock = e.clock.Add(2 * 24 * time.Hour)
+	e.setClock(e.clock.Add(2 * 24 * time.Hour))
 	e.m.cleanup()
 	if e.m.get(id2) != nil {
 		t.Error("the done row is kept after the retention")
@@ -279,12 +294,12 @@ func TestPageRetention(t *testing.T) {
 	if _, err = e.m.Receive("bob", id2, nil, strings.NewReader(string(data))); err != nil {
 		t.Fatal(err)
 	}
-	e.clock = e.clock.Add(PageRetention - time.Hour)
+	e.setClock(e.clock.Add(PageRetention - time.Hour))
 	e.m.cleanup()
 	if e.m.get(id1) == nil {
 		t.Fatal("the folder row went too early")
 	}
-	e.clock = e.clock.Add(2 * time.Hour)
+	e.setClock(e.clock.Add(2 * time.Hour))
 	e.m.cleanup()
 	if e.m.get(id1) != nil {
 		t.Error("the folder row is kept after 30 days")
@@ -593,7 +608,7 @@ func TestRenameRecords(t *testing.T) {
 	if err = e.m.Cancel("bob", false, id1, ""); err != nil {
 		t.Fatal(err)
 	}
-	e.clock = e.clock.Add(Retention + time.Hour)
+	e.setClock(e.clock.Add(Retention + time.Hour))
 	e.m.cleanup()
 	if len(e.m.renames) != 0 {
 		t.Errorf("left after the registration went: %+v", e.m.renames)
@@ -626,11 +641,11 @@ func TestRenameRecordsAtCompletion(t *testing.T) {
 		t.Fatalf("records = %+v", records)
 	}
 
-	e.clock = e.clock.Add(29 * 24 * time.Hour)
+	e.setClock(e.clock.Add(29 * 24 * time.Hour))
 	if len(e.m.RenameRecords(page)) != 1 {
 		t.Error("inactive before 30 days")
 	}
-	e.clock = e.clock.Add(2 * 24 * time.Hour)
+	e.setClock(e.clock.Add(2 * 24 * time.Hour))
 	if len(e.m.RenameRecords(page)) != 0 {
 		t.Error("active after 30 days")
 	}
@@ -698,7 +713,7 @@ func TestRenameRecordsOfDoneFile(t *testing.T) {
 	e.tm.CreateItemTree()
 	e.m.Move("guide", "Handbuch")
 	done := e.m.get(id1).UpdatedAt
-	e.clock = e.clock.Add(24 * time.Hour)
+	e.setClock(e.clock.Add(24 * time.Hour))
 
 	expect("the new actor", register("bob", link(page, "aa02")), true, "aa01", "aa02")
 	if owner := e.sync.ActorOwner("aa02"); owner != "bob" {
@@ -729,7 +744,7 @@ func TestRenameRecordsOfDoneFile(t *testing.T) {
 		t.Errorf("a page without a row: %+v", res)
 	}
 
-	e.clock = done.Add(RenameRetention)
+	e.setClock(done.Add(RenameRetention))
 	expect("after 30 days", register("bob", link(page, "aa04")), false)
 	e.m.cleanup()
 	if len(e.m.renames) != 0 {
