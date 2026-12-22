@@ -793,16 +793,32 @@ func (m *Manager) result(r *Reservation) *Result {
 	if r.Type == wiki.TypeDocument {
 		// the page may have moved alone since, or have been deleted: then no id is given, which
 		// could be that of another page created at the path later
-		p, _, ok := m.sync.StateByUUID(r.ReservationID)
+		p, ok := m.pagePath(r)
 		if !ok {
 			return &Result{ReservationID: r.ReservationID, State: StateRejected, Reason: ReasonPageDeleted,
 				Message: "the page was created and deleted since: register it with a new reservationId to create it again"}
 		}
 		res.Path = p
+		// also right when the state was lost: the client has these heads, and an epoch the server
+		// does not know leads to a rebase of what the client wrote since
 		res.Epoch, res.Heads = r.Epoch, append([]string(nil), r.Heads...)
 	}
 	res.ID = m.IDOf(r)
 	return res
+}
+
+// pagePath returns the current path of the page of a registration: that of its state, or, when
+// the server lost the state (a state directory restored in part, a corrupt state), that of the
+// live page with its item id. ok is false for a page that is gone.
+func (m *Manager) pagePath(r *Reservation) (string, bool) {
+	if p, _, ok := m.sync.StateByUUID(r.ReservationID); ok {
+		return p, true
+	}
+	if r.ItemID == "" {
+		return "", false
+	}
+	p, itemType, ok := m.tm.Registry().Path(r.ItemID)
+	return p, ok && itemType == wiki.TypeDocument
 }
 
 // IDOf returns the item id of a registration: the item it creates or joins, "" for a rejected
