@@ -31,6 +31,8 @@ type fakeCollab struct {
 	moving map[string][]string
 	// scheduled are the pages the rename worker was asked to look at
 	scheduled []string
+	// adoptions counts the calls of AdoptLocked
+	adoptions int
 }
 
 func (f *fakeCollab) BindActor(actorID string, accountID string) error {
@@ -86,6 +88,9 @@ func (f *fakeCollab) StateByUUID(uuid string) (string, string, bool) {
 	return p, "", ok
 }
 func (f *fakeCollab) AdoptLocked(*collab.ClientDocument, string, string, string, string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.adoptions++
 	return "", errors.New("the fake adopts no pages")
 }
 func (f *fakeCollab) RecoverAdoptionLocked(string, string) (*collab.Adoption, bool, error) {
@@ -105,8 +110,10 @@ type testEnv struct {
 	stateDir string
 	tm       *wiki.TreeManager
 	sync     *fakeCollab
-	clock    time.Time
-	m        *Manager
+	// clock is set with setClock: the cleanup worker of the manager reads it too
+	clockMu sync.Mutex
+	clock   time.Time
+	m       *Manager
 }
 
 func newTestEnv(t *testing.T) *testEnv {
@@ -123,11 +130,42 @@ func newTestEnv(t *testing.T) *testEnv {
 
 func (e *testEnv) open() {
 	e.t.Helper()
-	m, err := open(e.stateDir, e.tm, e.sync, Config{PendingDays: 30}, func() time.Time { return e.clock })
+	m, err := open(e.stateDir, e.tm, e.sync, Config{PendingDays: 30}, e.now)
 	if err != nil {
 		e.t.Fatal(err)
 	}
 	e.m = m
+}
+
+// now is the clock of the manager
+func (e *testEnv) now() time.Time {
+	e.clockMu.Lock()
+	defer e.clockMu.Unlock()
+	return e.clock
+}
+
+func (e *testEnv) setClock(at time.Time) {
+	e.clockMu.Lock()
+	defer e.clockMu.Unlock()
+	e.clock = at
+}
+
+// moveFolder moves a folder like the move engine: on disk, in the registry and the reservations
+func (e *testEnv) moveFolder(from string, to string) {
+	e.t.Helper()
+	op, err := e.tm.Registry().BeginMove(wiki.TypeSection, from, to, "alice")
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if err = os.Rename(filepath.Join(e.project, "docs", from), filepath.Join(e.project, "docs", to)); err != nil {
+		e.t.Fatal(err)
+	}
+	if err = e.tm.Registry().Apply(op); err != nil {
+		e.t.Fatal(err)
+	}
+	e.m.Move(from, to)
+	e.tm.Registry().Done(op)
+	e.tm.CreateItemTree()
 }
 
 func (e *testEnv) reopen() {
@@ -229,12 +267,12 @@ func TestExpiryAndRetention(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	e.clock = e.clock.Add(29 * 24 * time.Hour)
+	e.setClock(e.clock.Add(29 * 24 * time.Hour))
 	e.m.cleanup()
 	if !e.m.IsReserved("a.png") {
 		t.Fatal("expired too early")
 	}
-	e.clock = e.clock.Add(24 * time.Hour)
+	e.setClock(e.clock.Add(24 * time.Hour))
 	e.m.cleanup()
 	if e.m.IsReserved("a.png") || e.m.Blocks("a.png") {
 		t.Error("an expired reservation still holds its path")
@@ -254,12 +292,12 @@ func TestExpiryAndRetention(t *testing.T) {
 		t.Errorf("registration after expiry = %+v", res)
 	}
 	// the done one is answered for 90 days
-	e.clock = e.clock.Add(59 * 24 * time.Hour)
+	e.setClock(e.clock.Add(59 * 24 * time.Hour))
 	e.m.cleanup()
 	if res := e.register("bob", id2, "b.png", data); res.State != StateDone {
 		t.Errorf("done after 89 days = %+v", res)
 	}
-	e.clock = e.clock.Add(2 * 24 * time.Hour)
+	e.setClock(e.clock.Add(2 * 24 * time.Hour))
 	e.m.cleanup()
 	if e.m.get(id2) != nil {
 		t.Error("the done row is kept after the retention")
@@ -279,12 +317,12 @@ func TestPageRetention(t *testing.T) {
 	if _, err = e.m.Receive("bob", id2, nil, strings.NewReader(string(data))); err != nil {
 		t.Fatal(err)
 	}
-	e.clock = e.clock.Add(PageRetention - time.Hour)
+	e.setClock(e.clock.Add(PageRetention - time.Hour))
 	e.m.cleanup()
 	if e.m.get(id1) == nil {
 		t.Fatal("the folder row went too early")
 	}
-	e.clock = e.clock.Add(2 * time.Hour)
+	e.setClock(e.clock.Add(2 * time.Hour))
 	e.m.cleanup()
 	if e.m.get(id1) != nil {
 		t.Error("the folder row is kept after 30 days")
@@ -593,7 +631,7 @@ func TestRenameRecords(t *testing.T) {
 	if err = e.m.Cancel("bob", false, id1, ""); err != nil {
 		t.Fatal(err)
 	}
-	e.clock = e.clock.Add(Retention + time.Hour)
+	e.setClock(e.clock.Add(Retention + time.Hour))
 	e.m.cleanup()
 	if len(e.m.renames) != 0 {
 		t.Errorf("left after the registration went: %+v", e.m.renames)
@@ -626,17 +664,306 @@ func TestRenameRecordsAtCompletion(t *testing.T) {
 		t.Fatalf("records = %+v", records)
 	}
 
-	e.clock = e.clock.Add(29 * 24 * time.Hour)
+	e.setClock(e.clock.Add(29 * 24 * time.Hour))
 	if len(e.m.RenameRecords(page)) != 1 {
 		t.Error("inactive before 30 days")
 	}
-	e.clock = e.clock.Add(2 * 24 * time.Hour)
+	e.setClock(e.clock.Add(2 * 24 * time.Hour))
 	if len(e.m.RenameRecords(page)) != 0 {
 		t.Error("active after 30 days")
 	}
 	e.m.cleanup()
 	if len(e.m.renames) != 0 {
 		t.Errorf("left after the cleanup: %+v", e.m.renames)
+	}
+}
+
+// A repeated registration of a done file adds the record of a new actor, with the paths that moves
+// added to the others, and nothing twice. The file stays done whatever is wrong with the pages,
+// but then no record is added, and none 30 days after it was done.
+func TestRenameRecordsOfDoneFile(t *testing.T) {
+	e := newTestEnv(t)
+	const page, gone = "01234567-89ab-4def-8123-456789abcdef", "fedcba98-7654-4210-8edc-ba9876543210"
+	// going is found before the tree lock, but is not in the tree under it
+	const going = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	e.sync.pages = map[string]string{page: "index.md", going: "deleted.md"}
+	e.sync.actors["cc01"] = "alice"
+	data := []byte("mine")
+	register := func(account string, links ...DocumentLink) *Result {
+		t.Helper()
+		e.sync.scheduled = nil
+		res, err := e.m.Register(account, &RegisterRequest{Items: []Item{{ReservationID: id1, Type: wiki.TypeResource,
+			Path: "guide/image.png", SHA256: hashOf(data), Size: 4, Documents: links}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res[0]
+	}
+	link := func(id string, actor string) DocumentLink {
+		return DocumentLink{ID: id, ActorID: actor, Path: "index.md"}
+	}
+	expect := func(what string, res *Result, scheduled bool, actors ...string) {
+		t.Helper()
+		if res.State != StateDone || res.Path != "Handbuch/image-2.png" {
+			t.Errorf("%s: %+v", what, res)
+		}
+		var got []string
+		for _, r := range e.m.RenameRecords(page) {
+			got = append(got, r.ActorID)
+			if r.Final != "Handbuch/image-2.png" || !slices.Equal(r.From, []string{"guide/image.png", "Handbuch/image.png"}) ||
+				!slices.Equal(r.Earlier, []string{"guide/image-2.png"}) {
+				t.Errorf("%s: %+v", what, r)
+			}
+		}
+		if !slices.Equal(got, actors) {
+			t.Errorf("%s: records of %v, want %v", what, got, actors)
+		}
+		if len(e.m.renames[gone])+len(e.m.renames[going]) != 0 {
+			t.Errorf("%s: records of a deleted page", what)
+		}
+		if slices.Contains(e.sync.scheduled, page) != scheduled {
+			t.Errorf("%s: scheduled %v", what, e.sync.scheduled)
+		}
+	}
+
+	if res := register("bob", link(page, "aa01")); res.Path != "guide/image-2.png" {
+		t.Fatalf("registration = %+v", res)
+	}
+	if _, err := e.m.Receive("bob", id1, nil, strings.NewReader(string(data))); err != nil {
+		t.Fatal(err)
+	}
+	e.moveFolder("guide", "Handbuch")
+	done := e.m.get(id1).UpdatedAt
+	e.setClock(e.clock.Add(24 * time.Hour))
+
+	expect("the new actor", register("bob", link(page, "aa02")), true, "aa01", "aa02")
+	if owner := e.sync.ActorOwner("aa02"); owner != "bob" {
+		t.Errorf("owner of the new actor = %q", owner)
+	}
+	expect("again", register("bob", link(page, "aa02"), link(page, "aa02")), false, "aa01", "aa02")
+	expect("a foreign actor", register("bob", link(page, "aa03"), link(page, "cc01")), false, "aa01", "aa02")
+	expect("a deleted page", register("bob", link(gone, "aa03")), false, "aa01", "aa02")
+	expect("a page deleted meanwhile", register("bob", link(going, "aa03")), false, "aa01", "aa02")
+	if res := register("alice", link(page, "cc01")); res.Reason != ReasonForeignReservation {
+		t.Errorf("another account: %+v", res)
+	}
+	if got := e.m.RenameRecords(page); len(got) != 2 {
+		t.Errorf("after another account: %+v", got)
+	}
+	if got := e.m.get(id1).UpdatedAt; !got.Equal(done) {
+		t.Errorf("a repeated registration made the 30 days start again: %s, want %s", got, done)
+	}
+	e.reopen()
+	expect("after a restart", register("bob", link(page, "aa02")), false, "aa01", "aa02")
+
+	// the row went between the checks and the locks: nothing is decided from half the checks
+	it := &Item{ReservationID: id2, Type: wiki.TypeResource, Path: "x.png", SHA256: hashOf(data), Size: 4}
+	if res, _ := e.m.place("bob", "", it, &prepared{repeated: true}); res.Reason != ReasonInternal || e.m.get(id2) != nil {
+		t.Errorf("without a row: %+v", res)
+	}
+	it.Type = wiki.TypeDocument
+	if res, _ := e.m.placePage("bob", "", it, &prepared{repeated: true}); res.Reason != ReasonInternal || e.m.get(id2) != nil {
+		t.Errorf("a page without a row: %+v", res)
+	}
+	if e.sync.adoptions != 0 {
+		t.Error("a page without a row was adopted unchecked")
+	}
+
+	e.setClock(done.Add(RenameRetention))
+	expect("after 30 days", register("bob", link(page, "aa04")), false)
+	e.m.cleanup()
+	if len(e.m.renames) != 0 {
+		t.Errorf("left after 30 days: %+v", e.m.renames)
+	}
+}
+
+// A repeated registration adds no record when the item is gone: links must not be taken to a path
+// with nothing or with someone else's item
+func TestRenameRecordsOfDeletedItem(t *testing.T) {
+	const page = "01234567-89ab-4def-8123-456789abcdef"
+	data := []byte("mine")
+	file := Item{ReservationID: id1, Type: wiki.TypeResource, Path: "guide/image.png", SHA256: hashOf(data), Size: 4}
+	start := func(t *testing.T) (*testEnv, func(what string, item Item, want int) *Result) {
+		e := newTestEnv(t)
+		e.sync.pages = map[string]string{page: "index.md"}
+		return e, func(what string, item Item, want int) *Result {
+			t.Helper()
+			item.Documents = []DocumentLink{{ID: page, ActorID: "aa01", Path: "index.md"}}
+			res, err := e.m.Register("bob", &RegisterRequest{Items: []Item{item}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := e.m.RenameRecords(page); len(got) != want {
+				t.Errorf("%s: %d records, want %d", what, len(got), want)
+			}
+			return res[0]
+		}
+	}
+	// a row from before the item ids
+	withoutItemID := func(e *testEnv) error {
+		e.m.mu.Lock()
+		defer e.m.mu.Unlock()
+		r := e.m.items[id1].clone()
+		r.ItemID = ""
+		return e.m.saveLocked(r)
+	}
+	for _, c := range []struct {
+		name string
+		// change changes the done file guide/image-2.png
+		change func(e *testEnv, abs string) error
+		want   int
+	}{
+		{"there", func(*testEnv, string) error { return nil }, 1},
+		{"deleted", func(_ *testEnv, abs string) error { return os.Remove(abs) }, 0},
+		{"replaced", func(e *testEnv, abs string) error {
+			if err := os.Remove(abs); err != nil {
+				return err
+			}
+			e.tm.CreateItemTree()
+			_, err := e.tm.CreateResource(e.tm.SectionAt("guide").ID, "image-2.png", strings.NewReader("alice's"))
+			return err
+		}, 0},
+		{"without an item id", func(e *testEnv, _ string) error { return withoutItemID(e) }, 0},
+		{"deleted and without an item id", func(e *testEnv, abs string) error {
+			return errors.Join(withoutItemID(e), os.Remove(abs))
+		}, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e, register := start(t)
+			e.register("bob", id1, "guide/image.png", data)
+			if _, err := e.m.Receive("bob", id1, nil, strings.NewReader(string(data))); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.change(e, filepath.Join(e.project, "docs", "guide", "image-2.png")); err != nil {
+				t.Fatal(err)
+			}
+			e.tm.CreateItemTree()
+			if res := register("repeated", file, c.want); res.State != StateDone || res.Path != "guide/image-2.png" {
+				t.Errorf("result %+v", res)
+			}
+		})
+	}
+	// the state of a page is deleted, while the registry still has the page
+	t.Run("page state deleted", func(t *testing.T) {
+		e, register := start(t)
+		r := &Reservation{ReservationID: id2, AccountID: "bob", Type: wiki.TypeDocument, RequestedPath: "home.md", Path: "index.md",
+			Renamed: true, State: StateDone, ItemID: e.m.idAt("index.md"), CreatedAt: e.clock, UpdatedAt: e.clock}
+		if r.ItemID == "" {
+			t.Fatal("index.md has no id")
+		}
+		e.m.mu.Lock()
+		err := e.m.saveLocked(r)
+		e.m.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res := register("deleted", Item{ReservationID: id2, Type: wiki.TypeDocument, Path: "home.md"}, 0); res.Reason != ReasonPageDeleted {
+			t.Errorf("result %+v", res)
+		}
+	})
+}
+
+// The record of a new actor covers what the other records of the reservation cover, also when the
+// file has the path the client asks for by now
+func TestRenameRecordsOfNewActorWithoutRename(t *testing.T) {
+	e := newTestEnv(t)
+	const page = "01234567-89ab-4def-8123-456789abcdef"
+	e.sync.pages = map[string]string{page: "index.md"}
+	expect := func(p string, actor string, from []string, earlier []string) {
+		t.Helper()
+		res, err := e.m.Register("bob", &RegisterRequest{Items: []Item{{ReservationID: id1, Type: wiki.TypeResource, Path: p,
+			SHA256: hashOf([]byte("mine")), Size: 4, Documents: []DocumentLink{{ID: page, ActorID: actor, Path: "index.md"}}}}})
+		if err != nil || res[0].State != StateRegistered {
+			t.Fatalf("%s: %+v %v", actor, res, err)
+		}
+		for _, r := range e.m.RenameRecords(page) {
+			if r.ActorID != actor {
+				continue
+			}
+			if r.Final != res[0].Path || !slices.Equal(r.From, from) || !slices.Equal(r.Earlier, earlier) {
+				t.Errorf("%s: %+v, want from %v and earlier %v", actor, r, from, earlier)
+			}
+			return
+		}
+		t.Errorf("no record of %s", actor)
+	}
+	cancel := func() {
+		t.Helper()
+		if err := e.m.Cancel("bob", false, id1, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const first, second = "guide/image.png", "guide/image-2.png"
+	expect(first, "aa01", []string{first}, nil)
+	cancel()
+	// the client asks for the path it was given
+	expect(second, "aa02", []string{first}, nil)
+	cancel()
+	if err := os.Remove(filepath.Join(e.project, "docs", "guide", "image.png")); err != nil {
+		t.Fatal(err)
+	}
+	e.tm.CreateItemTree()
+	expect(first, "aa03", nil, []string{second})
+	// no record has a requested path now, only the earlier one
+	expect(first, "aa04", nil, []string{second})
+}
+
+// A reservation has at most MaxRenameRecords records, whatever number of actors is registered;
+// those it has still follow the file
+func TestRenameRecordsLimit(t *testing.T) {
+	e := newTestEnv(t)
+	const page = "01234567-89ab-4def-8123-456789abcdef"
+	e.sync.pages = map[string]string{page: "index.md"}
+	register := func(call int) {
+		t.Helper()
+		links := make([]DocumentLink, MaxDocuments)
+		for i := range links {
+			links[i] = DocumentLink{ID: page, ActorID: hex.EncodeToString([]byte{byte(call), byte(i)}), Path: "index.md"}
+		}
+		res, err := e.m.Register("bob", &RegisterRequest{Items: []Item{{ReservationID: id1, Type: wiki.TypeResource,
+			Path: "guide/image.png", SHA256: hashOf([]byte("mine")), Size: 4, Documents: links}}})
+		if err != nil || res[0].State != StateRegistered {
+			t.Fatalf("registration = %+v %v", res, err)
+		}
+	}
+	for call, want := range []int{MaxDocuments, 2 * MaxDocuments, MaxRenameRecords, MaxRenameRecords} {
+		register(call)
+		if got := len(e.m.RenameRecords(page)); got != want {
+			t.Errorf("%d records after %d calls, want %d", got, call+1, want)
+		}
+	}
+	e.reopen()
+	if got := len(e.m.RenameRecords(page)); got != MaxRenameRecords {
+		t.Errorf("%d records stored", got)
+	}
+	e.m.Move("guide", "Handbuch")
+	for _, r := range e.m.RenameRecords(page) {
+		if r.Final != "Handbuch/image-2.png" {
+			t.Fatalf("after a move: %+v", r)
+		}
+	}
+}
+
+// Records are stored all or none: a failure leaves none in memory that is not in the table
+func TestRenameRecordsStoreFails(t *testing.T) {
+	e := newTestEnv(t)
+	const page = "01234567-89ab-4def-8123-456789abcdef"
+	e.sync.pages = map[string]string{page: "index.md"}
+	if _, err := e.m.db.Exec(`CREATE TRIGGER refuse BEFORE INSERT ON rename_records WHEN NEW.actor_id = 'aa02'
+		BEGIN SELECT RAISE(ABORT, 'refused'); END`); err != nil {
+		t.Fatal(err)
+	}
+	res, err := e.m.Register("bob", &RegisterRequest{Items: []Item{{ReservationID: id1, Type: wiki.TypeResource, Path: "guide/image.png",
+		SHA256: hashOf([]byte("mine")), Size: 4, Documents: []DocumentLink{{ID: page, ActorID: "aa01"}, {ID: page, ActorID: "aa02"}}}}})
+	if err != nil || res[0].State != StateRegistered {
+		t.Fatalf("registration = %+v %v", res, err)
+	}
+	var rows int
+	if err = e.m.db.QueryRow(`SELECT COUNT(*) FROM rename_records`).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(e.m.RenameRecords(page)); got != 0 || rows != 0 {
+		t.Errorf("%d records in memory, %d in the table", got, rows)
 	}
 }
 

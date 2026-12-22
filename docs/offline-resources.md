@@ -303,7 +303,9 @@ After an epoch rebase of a page (which gives the client a new actor id there), t
 the items linked from that page `staged` again and registers them with the new `actorId`.
 A repeated registration is checked again like a new one (size limit, quota, the pages in
 `documents`, their actors): if it fails now, it is `rejected` with that reason, the reservation
-is released and received bytes are dropped. A rejected, expired or cancelled registration that
+is released and received bytes are dropped. An item that is `done` stays `done`: only its
+`documents` are checked, and if they fail, or the item is no longer at its path, it gets no new
+rename records (section 8). A rejected, expired or cancelled registration that
 is registered again is decided anew (section 6), possibly at another path.
 
 ### Send file bytes: `PUT /reservations/{reservationId}/content/`
@@ -612,6 +614,14 @@ link that the actor pastes again, and a destination the actor edits partly (one 
 the actor is enough), are rewritten like the actor's own links. Narrowing it would need the
 heads of the page at the moment the client staged the file, which clients do not send.
 
+An earlier final path (`photo-2.png` before its folder moved) is free for others again. When
+another item is there now, a link to it is rewritten only if a server actor wrote in its
+destination, as the worker does: a link the actor typed itself may mean the other item, and a
+link left alone is better than a correct link made wrong. What remains: after an epoch rebase the
+client may insert a link that the worker had rewritten as its own text, and a client that knows
+the final path types it itself. If another item takes that path before the server looks at the
+link again, the link leads to that item.
+
 **What it writes:** the destination that points from the page's current path to the final path,
 built like the late fix (`references.RewriteDestination` + `EscapeReplacement`), keeping the
 link's style (angle brackets, titles, attributes like `{ width="300" }`). `ReferenceEdits` is not
@@ -626,7 +636,8 @@ used for this: it skips links that are broken, which these are until the item ex
   changes; a repeated registration with a new actor (after an epoch rebase) adds that actor's
   record. A rename at completion, or a new try of the same `reservationId` at another path,
   moves the old final path to the earlier ones in every record of the reservation, so links the
-  worker wrote before are rewritten again.
+  worker wrote before are rewritten again. A reservation has at most 200 records; the pages and
+  actors beyond that are left out, with a line in the log.
 - **Which path a link is read from:** the page's current path, and the path the client knew
   the page by (when they differ) only for a link that does not mean an existing or reserved
   item from the current path. After the page moves (after the registration), the old path only

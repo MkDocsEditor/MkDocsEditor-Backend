@@ -11,6 +11,7 @@ import (
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/collab"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/reservations"
 	"github.com/MkDocsEditor/MkDocsEditor-Backend/internal/wiki"
+	automerge "github.com/automerge/automerge-go"
 )
 
 // Tests of the rename records and the rewrite worker, docs/offline-resources.md section 8
@@ -317,4 +318,210 @@ func TestRenameNewLinkAfterPageMove(t *testing.T) {
 	if got := b.text(); got != want {
 		t.Errorf("text = %q, want %q", got, want)
 	}
+}
+
+// rebase connects a client whose page got another epoch meanwhile and applies its edits since base
+// as a text diff with a new actor, as clients do without the archived epoch
+func (c *testClient) rebase(docID string, base string) {
+	c.t.Helper()
+	c.mu.Lock()
+	oldEpoch := c.epoch
+	c.mu.Unlock()
+	c.connect(docID)
+	c.mu.Lock()
+	epoch, baseHeads, old := c.epoch, c.baseHeads, c.oldDoc
+	c.actorID = automerge.NewActorID()
+	err := c.doc.SetActorID(c.actorID)
+	c.mu.Unlock()
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	if epoch == oldEpoch || baseHeads != nil {
+		c.t.Fatalf("no rebase: epoch %s, baseHeads %v", epoch, baseHeads)
+	}
+	local, err := collab.ContentText(old)
+	if err != nil {
+		c.t.Fatal(err)
+	}
+	c.edit(func(text *automerge.Text) error { return collab.SpliceDiff(text, base, local) })
+}
+
+// After an epoch rebase the client registers the items its page links to again, with its new
+// actor in the page. The items are done by then: the links the new actor inserted still get the
+// path the server gave the item, also when they reached the server before the registration, and
+// the other account's item at the requested path stays without them.
+func TestRenameAfterRebase(t *testing.T) {
+	const base = "# Home\n"
+	for _, kind := range []string{wiki.TypeResource, wiki.TypeDocument} {
+		for _, textFirst := range []bool{true, false} {
+			t.Run(fmt.Sprintf("%s textFirst=%v", kind, textFirst), func(t *testing.T) {
+				e := newSyncEnv(t)
+				startCompaction(e, time.Hour, time.Hour)
+				e.writeFile("index.md", base)
+				requested, final := "guide/photo.png", "guide/photo-2.png"
+				if kind == wiki.TypeDocument {
+					requested, final = "guide/neu.md", "guide/neu-2.md"
+				}
+				e.putOnDisk(requested, "someone else's")
+				docID := e.docID("index.md")
+
+				// bob goes offline, the page is compacted, and he links his new item
+				b := newTestClient(t, e, "bob")
+				b.connect(docID)
+				b.growHistory("index.md", 200)
+				uuid, oldEpoch := b.uuidOf(), b.epoch
+				b.disconnect()
+				b.appendText("Mine: [new](" + requested + ")\n")
+				waitForEpochChange(t, e, uuid, oldEpoch)
+
+				// the gate: registered before the page connects, with the actor of the old epoch
+				id := newReservationID(t)
+				data := []byte("bob's photo")
+				item := func(link reservations.DocumentLink) reservations.Item {
+					if kind == wiki.TypeDocument {
+						return pageItem(id, requested, newClientPage(t, automerge.NewActorID(), "# Neu\n"), link)
+					}
+					return fileItem(id, requested, data, link)
+				}
+				if res := e.register("bob", item(pageLink(e, b, requested)))[0]; res.Path != final || !res.Renamed {
+					t.Fatalf("registration = %+v", res)
+				}
+				if kind == wiki.TypeResource {
+					e.upload("bob", id, data)
+				}
+
+				repeat := func() {
+					if res := e.register("bob", item(pageLink(e, b, requested)))[0]; res.State != reservations.StateDone || res.Path != final {
+						t.Fatalf("repeated registration = %+v", res)
+					}
+				}
+				oldActor := b.actorID
+				if textFirst {
+					b.rebase(docID, base)
+					eventually(t, "the link on the server", func() bool { return strings.Contains(e.serverText("index.md"), requested) })
+					b.settle()
+					repeat()
+				} else {
+					e.ss.SetRenameDelay(time.Hour)
+					b.rebase(docID, base)
+					repeat()
+					e.ss.SetRenameDelay(20 * time.Millisecond)
+					e.ss.ScheduleRenames(uuid)
+				}
+				if b.actorID == oldActor {
+					t.Fatal("the rebase kept the actor")
+				}
+				want := base + "Mine: [new](" + final + ")\n"
+				t.Cleanup(func() {
+					if t.Failed() {
+						t.Logf("bob has %q", b.text())
+					}
+				})
+				b.waitFor("the rewrite", func() bool { return b.textLocked() == want })
+				eventually(t, "the file", func() bool { return e.readFile("index.md") == want })
+			})
+		}
+	}
+}
+
+// Others edited a page created offline since: a repeated registration whose state holds their
+// changes still adds the record of the new actor in the page that links to it
+func TestRenameRepeatedPageWithForeignChanges(t *testing.T) {
+	e := newSyncEnv(t)
+	e.putOnDisk("guide/neu.md", "someone else's")
+	b := newTestClient(t, e, "bob")
+	b.connect(e.docID("index.md"))
+	id := newReservationID(t)
+	res := e.register("bob", pageItem(id, "guide/neu.md", newClientPage(t, automerge.NewActorID(), "# Neu\n")))[0]
+	if res.Path != "guide/neu-2.md" {
+		t.Fatalf("registration = %+v", res)
+	}
+	a := newTestClient(t, e, "alice")
+	a.connect(res.ID)
+	a.appendText("Alice\n")
+	eventually(t, "alice's edit", func() bool { return strings.Contains(e.serverText("guide/neu-2.md"), "Alice") })
+
+	b.appendText("[Neu](guide/neu.md)\n")
+	a.mu.Lock()
+	item := pageItem(id, "guide/neu.md", a.doc, pageLink(e, b, "guide/neu.md"))
+	a.mu.Unlock()
+	if res = e.register("bob", item)[0]; res.State != reservations.StateDone || res.Path != "guide/neu-2.md" {
+		t.Fatalf("repeated registration = %+v", res)
+	}
+	b.waitFor("the rewrite", func() bool { return b.textLocked() == "# Home\n[Neu](guide/neu-2.md)\n" })
+}
+
+// A new item at a path the renamed file had earlier: a link the actor types to it is right and
+// stays, for the actor that has a record and for one whose record comes later
+func TestRenameLeavesLinksToNewItemAtEarlierPath(t *testing.T) {
+	for _, newActor := range []bool{false, true} {
+		t.Run(fmt.Sprintf("newActor=%v", newActor), func(t *testing.T) {
+			e := newSyncEnv(t)
+			e.putOnDisk("guide/photo.png", "someone else's")
+			docID := e.docID("index.md")
+			b := newTestClient(t, e, "bob")
+			b.connect(docID)
+			data := []byte("bob's photo")
+			id := newReservationID(t)
+			item := fileItem(id, "guide/photo.png", data, pageLink(e, b, "guide/photo.png"))
+			if res := e.register("bob", item)[0]; res.Path != "guide/photo-2.png" {
+				t.Fatalf("registration = %+v", res)
+			}
+			e.upload("bob", id, data)
+			e.postMove("alice", collab.MoveRequest{Type: wiki.TypeSection, ID: e.docID("guide"), Parent: wiki.RootSectionID, Name: "Handbuch"})
+			e.putOnDisk("guide/photo-2.png", "alice's photo")
+
+			if newActor {
+				b.disconnect()
+				b = newTestClient(t, e, "bob")
+				b.connect(docID)
+			}
+			// the second link shows that the worker ran
+			b.appendText("Alice's: ![A](guide/photo-2.png)\nMine: ![B](guide/photo.png)\n")
+			if newActor {
+				eventually(t, "the links on the server", func() bool { return strings.Contains(e.serverText("index.md"), "Mine") })
+				item.Documents[0].ActorID = b.actorID
+				if res := e.register("bob", item)[0]; res.State != reservations.StateDone || res.Path != "Handbuch/photo-2.png" {
+					t.Fatalf("repeated registration = %+v", res)
+				}
+			}
+			want := "# Home\nAlice's: ![A](guide/photo-2.png)\nMine: ![B](Handbuch/photo-2.png)\n"
+			b.waitFor("the rewrite", func() bool { return strings.Contains(b.textLocked(), "[B](Handbuch/photo-2.png)") })
+			b.settle()
+			if got := b.text(); got != want {
+				t.Errorf("text = %q, want %q", got, want)
+			}
+		})
+	}
+}
+
+// The page moved before the repeated registration, and the client still names it by the path it
+// knew: its links are read from there
+func TestRenameRepeatedAfterPageMove(t *testing.T) {
+	e := newSyncEnv(t)
+	e.putOnDisk("garten/bilder/x.png", "someone else's")
+	e.putOnDisk("garten/beete.md", "# Beete\n")
+	if err := os.MkdirAll(filepath.Join(e.project, "docs", "haus"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	e.tm.CreateItemTree()
+	docID := e.docID("garten/beete.md")
+	a := newTestClient(t, e, "bob")
+	a.connect(docID)
+	a.disconnect()
+	data := []byte("bob's")
+	id := newReservationID(t)
+	link := reservations.DocumentLink{ID: docID, ActorID: a.actorID, Path: "garten/beete.md", Destination: "bilder/x.png"}
+	e.register("bob", fileItem(id, "garten/bilder/x.png", data, link))
+	e.upload("bob", id, data)
+	e.postMove("alice", collab.MoveRequest{Type: wiki.TypeDocument, ID: docID, Parent: e.docID("haus")})
+
+	b := newTestClient(t, e, "bob")
+	b.connect(docID)
+	b.appendText("![X](bilder/x.png)\n")
+	link.ActorID = b.actorID
+	if res := e.register("bob", fileItem(id, "garten/bilder/x.png", data, link))[0]; res.State != reservations.StateDone {
+		t.Fatalf("repeated registration = %+v", res)
+	}
+	b.waitFor("the rewrite", func() bool { return b.textLocked() == "# Beete\n![X](../garten/bilder/x-2.png)\n" })
 }
