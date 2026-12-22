@@ -799,6 +799,14 @@ func TestRenameRecordsOfDeletedItem(t *testing.T) {
 			return res[0]
 		}
 	}
+	// a row from before the item ids
+	withoutItemID := func(e *testEnv) error {
+		e.m.mu.Lock()
+		defer e.m.mu.Unlock()
+		r := e.m.items[id1].clone()
+		r.ItemID = ""
+		return e.m.saveLocked(r)
+	}
 	for _, c := range []struct {
 		name string
 		// change changes the done file guide/image-2.png
@@ -815,12 +823,9 @@ func TestRenameRecordsOfDeletedItem(t *testing.T) {
 			_, err := e.tm.CreateResource(e.tm.SectionAt("guide").ID, "image-2.png", strings.NewReader("alice's"))
 			return err
 		}, 0},
-		{"without an item id", func(e *testEnv, _ string) error {
-			e.m.mu.Lock()
-			defer e.m.mu.Unlock()
-			r := e.m.items[id1].clone()
-			r.ItemID = ""
-			return e.m.saveLocked(r)
+		{"without an item id", func(e *testEnv, _ string) error { return withoutItemID(e) }, 0},
+		{"deleted and without an item id", func(e *testEnv, abs string) error {
+			return errors.Join(withoutItemID(e), os.Remove(abs))
 		}, 0},
 	} {
 		t.Run(c.name, func(t *testing.T) {
