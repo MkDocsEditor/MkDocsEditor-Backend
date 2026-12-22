@@ -613,6 +613,14 @@ link that the actor pastes again, and a destination the actor edits partly (one 
 the actor is enough), are rewritten like the actor's own links. Narrowing it would need the
 heads of the page at the moment the client staged the file, which clients do not send.
 
+An earlier final path (`photo-2.png` before its folder moved) is free for others again. When
+another item is there now, a link to it is rewritten only if a server actor wrote in its
+destination, as the worker does: a link the actor typed itself may mean the other item, and a
+link left alone is better than a correct link made wrong. What remains: after an epoch rebase the
+client may insert a link that the worker had rewritten as its own text, and a client that knows
+the final path types it itself. If another item takes that path before the server looks at the
+link again, the link leads to that item.
+
 **What it writes:** the destination that points from the page's current path to the final path,
 built like the late fix (`references.RewriteDestination` + `EscapeReplacement`), keeping the
 link's style (angle brackets, titles, attributes like `{ width="300" }`). `ReferenceEdits` is not

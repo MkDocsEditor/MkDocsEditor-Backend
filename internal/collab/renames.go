@@ -418,7 +418,8 @@ func (ds *docSession) findRenameMatches(text string, due []RenameRecord, runeAct
 				// the path the client knew holds only for links from before the move
 				return !r.PageMoved || len(r.PagePathHeads) > 0 && !newSince(r.PagePathHeads, start, end)
 			}
-			d, ok := ds.destinationFor(raw, r, exists, fromOldPath)
+			serverWritten := func() bool { return s.serverWrote(runeActors, start, end) }
+			d, ok := ds.destinationFor(raw, r, exists, fromOldPath, serverWritten)
 			if !ok {
 				continue
 			}
@@ -437,9 +438,14 @@ func (ds *docSession) findRenameMatches(text string, due []RenameRecord, runeAct
 // destinationFor parses a destination as the client may have written it: from the page's
 // current path, or from the path the page had for the client. The second only for a link from
 // before a move of the page (fromOldPath) that does not mean an item that is there from the
-// current path. ok is true when it points to one of the record's paths.
-func (ds *docSession) destinationFor(raw string, r RenameRecord, exists func(string) bool, fromOldPath func() bool) (references.Destination, bool) {
-	covered := func(p string) bool { return slices.Contains(r.From, p) || slices.Contains(r.Earlier, p) }
+// current path. ok is true when it points to one of the record's paths. An earlier final path is
+// free for others again: when an item is there now, a link counts only if the server wrote in it
+// (serverWritten), else the actor may mean that item.
+func (ds *docSession) destinationFor(raw string, r RenameRecord, exists func(string) bool, fromOldPath func() bool,
+	serverWritten func() bool) (references.Destination, bool) {
+	covered := func(p string) bool {
+		return slices.Contains(r.From, p) || slices.Contains(r.Earlier, p) && (!exists(p) || serverWritten())
+	}
 	d, ok := references.ParseDestination(ds.meta.Path, raw)
 	if ok && !d.Outside && covered(d.Path) {
 		return d, true
@@ -499,6 +505,12 @@ func (s *SyncServer) writtenBy(runeActors []string, start int, end int, actor st
 		}
 	}
 	return own
+}
+
+// serverWrote reports whether a server actor inserted a code point of the destination [start, end)
+func (s *SyncServer) serverWrote(runeActors []string, start int, end int) bool {
+	return slices.ContainsFunc(runeActors[max(start, 0):min(end, len(runeActors))],
+		func(a string) bool { return s.actors.Owner(a) == ActorUserServer })
 }
 
 // actorsByRune expands authorship runs to the actor of every code point
