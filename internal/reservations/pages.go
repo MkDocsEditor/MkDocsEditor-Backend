@@ -17,12 +17,16 @@ import (
 // created at registration and are done at once.
 
 // existingFor returns the stored reservation of an item, and the answer when the item is decided
-// by it already: another account's id, or a page or folder that is done
-func (m *Manager) existingFor(accountID string, it *Item) (*Reservation, *Result) {
+// by it already: another account's id, or a page or folder that is done. Caller holds fsLock.
+func (m *Manager) existingFor(accountID string, it *Item, p *prepared) (*Reservation, *Result) {
 	m.mu.Lock()
 	current := m.items[it.ReservationID]
 	m.mu.Unlock()
 	if current == nil {
+		if p.repeated {
+			// its row was removed since prepare, which left out the checks of a new registration
+			return nil, internalResult(it.ReservationID)
+		}
 		return nil, nil
 	}
 	if current.AccountID != accountID {
@@ -34,14 +38,14 @@ func (m *Manager) existingFor(accountID string, it *Item) (*Reservation, *Result
 			Message: "the reservation id was registered for another type of item: register with a new reservationId"}
 	}
 	if current.State == StateDone {
-		return current, m.lockedResult(current)
+		return current, m.repeatDone(current, p)
 	}
 	return current, nil
 }
 
 // placeSection creates a folder, or merges with the folder that is there. Caller holds fsLock.
 func (m *Manager) placeSection(accountID string, device string, it *Item, p *prepared) (*Result, bool) {
-	current, answer := m.existingFor(accountID, it)
+	current, answer := m.existingFor(accountID, it, p)
 	if answer != nil {
 		return answer, false
 	}
@@ -178,7 +182,7 @@ func (m *Manager) storeAdopted(r *Reservation, current *Reservation) *Result {
 // placePage adopts a page a client created offline, see docs/offline-resources.md section 7.
 // Caller holds the lock of the sync server and fsLock.
 func (m *Manager) placePage(accountID string, device string, it *Item, p *prepared) (*Result, bool) {
-	current, answer := m.existingFor(accountID, it)
+	current, answer := m.existingFor(accountID, it, p)
 	if answer != nil {
 		return answer, false
 	}

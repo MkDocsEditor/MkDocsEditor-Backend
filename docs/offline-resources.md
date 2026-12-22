@@ -303,7 +303,8 @@ After an epoch rebase of a page (which gives the client a new actor id there), t
 the items linked from that page `staged` again and registers them with the new `actorId`.
 A repeated registration is checked again like a new one (size limit, quota, the pages in
 `documents`, their actors): if it fails now, it is `rejected` with that reason, the reservation
-is released and received bytes are dropped. A rejected, expired or cancelled registration that
+is released and received bytes are dropped. An item that is `done` stays `done`: only its
+`documents` are checked, and if they fail, it gets no new rename records (section 8). A rejected, expired or cancelled registration that
 is registered again is decided anew (section 6), possibly at another path.
 
 ### Send file bytes: `PUT /reservations/{reservationId}/content/`

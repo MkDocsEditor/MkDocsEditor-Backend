@@ -640,6 +640,103 @@ func TestRenameRecordsAtCompletion(t *testing.T) {
 	}
 }
 
+// A repeated registration of a done file adds the record of a new actor, with the paths that moves
+// added to the others, and nothing twice. The file stays done whatever is wrong with the pages,
+// but then no record is added, and none 30 days after it was done.
+func TestRenameRecordsOfDoneFile(t *testing.T) {
+	e := newTestEnv(t)
+	const page, gone = "01234567-89ab-4def-8123-456789abcdef", "fedcba98-7654-4210-8edc-ba9876543210"
+	e.sync.pages = map[string]string{page: "index.md"}
+	e.sync.actors["cc01"] = "alice"
+	data := []byte("mine")
+	register := func(account string, links ...DocumentLink) *Result {
+		t.Helper()
+		e.sync.scheduled = nil
+		res, err := e.m.Register(account, &RegisterRequest{Items: []Item{{ReservationID: id1, Type: wiki.TypeResource,
+			Path: "guide/image.png", SHA256: hashOf(data), Size: 4, Documents: links}}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res[0]
+	}
+	link := func(id string, actor string) DocumentLink {
+		return DocumentLink{ID: id, ActorID: actor, Path: "index.md"}
+	}
+	expect := func(what string, res *Result, scheduled bool, actors ...string) {
+		t.Helper()
+		if res.State != StateDone || res.Path != "Handbuch/image-2.png" {
+			t.Errorf("%s: %+v", what, res)
+		}
+		var got []string
+		for _, r := range e.m.RenameRecords(page) {
+			got = append(got, r.ActorID)
+			if r.Final != "Handbuch/image-2.png" || !slices.Equal(r.From, []string{"guide/image.png", "Handbuch/image.png"}) ||
+				!slices.Equal(r.Earlier, []string{"guide/image-2.png"}) {
+				t.Errorf("%s: %+v", what, r)
+			}
+		}
+		if !slices.Equal(got, actors) {
+			t.Errorf("%s: records of %v, want %v", what, got, actors)
+		}
+		if len(e.m.renames[gone]) != 0 {
+			t.Errorf("%s: records of a deleted page", what)
+		}
+		if slices.Contains(e.sync.scheduled, page) != scheduled {
+			t.Errorf("%s: scheduled %v", what, e.sync.scheduled)
+		}
+	}
+
+	if res := register("bob", link(page, "aa01")); res.Path != "guide/image-2.png" {
+		t.Fatalf("registration = %+v", res)
+	}
+	if _, err := e.m.Receive("bob", id1, nil, strings.NewReader(string(data))); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(filepath.Join(e.project, "docs", "guide"), filepath.Join(e.project, "docs", "Handbuch")); err != nil {
+		t.Fatal(err)
+	}
+	e.tm.CreateItemTree()
+	e.m.Move("guide", "Handbuch")
+	done := e.m.get(id1).UpdatedAt
+	e.clock = e.clock.Add(24 * time.Hour)
+
+	expect("the new actor", register("bob", link(page, "aa02")), true, "aa01", "aa02")
+	if owner := e.sync.ActorOwner("aa02"); owner != "bob" {
+		t.Errorf("owner of the new actor = %q", owner)
+	}
+	expect("again", register("bob", link(page, "aa02"), link(page, "aa02")), false, "aa01", "aa02")
+	expect("a foreign actor", register("bob", link(page, "aa03"), link(page, "cc01")), false, "aa01", "aa02")
+	expect("a deleted page", register("bob", link(gone, "aa03")), false, "aa01", "aa02")
+	if res := register("alice", link(page, "cc01")); res.Reason != ReasonForeignReservation {
+		t.Errorf("another account: %+v", res)
+	}
+	if got := e.m.RenameRecords(page); len(got) != 2 {
+		t.Errorf("after another account: %+v", got)
+	}
+	if got := e.m.get(id1).UpdatedAt; !got.Equal(done) {
+		t.Errorf("a repeated registration made the 30 days start again: %s, want %s", got, done)
+	}
+	e.reopen()
+	expect("after a restart", register("bob", link(page, "aa02")), false, "aa01", "aa02")
+
+	// the row went between the checks and the locks: nothing is decided from half the checks
+	it := &Item{ReservationID: id2, Type: wiki.TypeResource, Path: "x.png", SHA256: hashOf(data), Size: 4}
+	if res, _ := e.m.place("bob", "", it, &prepared{repeated: true}); res.Reason != ReasonInternal || e.m.get(id2) != nil {
+		t.Errorf("without a row: %+v", res)
+	}
+	it.Type = wiki.TypeDocument
+	if res, _ := e.m.placePage("bob", "", it, &prepared{repeated: true}); res.Reason != ReasonInternal || e.m.get(id2) != nil {
+		t.Errorf("a page without a row: %+v", res)
+	}
+
+	e.clock = done.Add(RenameRetention)
+	expect("after 30 days", register("bob", link(page, "aa04")), false)
+	e.m.cleanup()
+	if len(e.m.renames) != 0 {
+		t.Errorf("left after 30 days: %+v", e.m.renames)
+	}
+}
+
 // A page whose registration row cannot be stored is answered done all the same: the page was
 // adopted, and a repeated registration finds it by its state
 func TestStoreAdoptedFails(t *testing.T) {

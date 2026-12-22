@@ -98,6 +98,8 @@ type (
 	prepared struct {
 		documents []DocumentLink
 		rejected  *rejection
+		// repeated is true when the item was done already: only its pages were checked
+		repeated bool
 		// client is the checked state of a page
 		client *collab.ClientDocument
 		// hashes are those of the files a replace may target
@@ -353,6 +355,13 @@ func typeRank(itemType string) int {
 // reservation ids of the pages of the same call.
 func (m *Manager) prepare(accountID string, it *Item, callPages map[string]bool) *prepared {
 	p := &prepared{}
+	if cur := m.get(it.ReservationID); cur != nil && cur.State == StateDone && cur.AccountID == accountID && cur.Type == it.Type {
+		// nothing is decided or adopted again, so only the pages matter: others may have edited a
+		// page since, and its state then holds changes of their actors
+		p.repeated = true
+		m.prepareDocuments(accountID, it, nil, callPages, p)
+		return p
+	}
 	if _, err := validatePath(it.Path); err != nil {
 		p.rejected = err
 		return p
@@ -394,20 +403,27 @@ func (m *Manager) prepare(accountID string, it *Item, callPages map[string]bool)
 			}
 		}
 	}
+	m.prepareDocuments(accountID, it, actors, callPages, p)
+	return p
+}
+
+// prepareDocuments checks the actors of an item, those of the state of a page (actors) and those
+// of the page links, binds the unbound ones to the account and finds the pages the item names
+func (m *Manager) prepareDocuments(accountID string, it *Item, actors []string, callPages map[string]bool, p *prepared) {
 	for _, d := range it.Documents {
 		actors = append(actors, d.ActorID)
 	}
 	for _, actor := range actors {
 		if owner := m.sync.ActorOwner(actor); owner != "" && owner != accountID {
 			p.rejected = reject(ReasonForeignActor, "actor %s belongs to another account", actor)
-			return p
+			return
 		}
 	}
 	for _, actor := range actors {
 		if err := m.sync.BindActor(actor, accountID); err != nil {
 			if errors.Is(err, collab.ErrForeignActor) {
 				p.rejected = reject(ReasonForeignActor, "actor %s belongs to another account", actor)
-				return p
+				return
 			}
 			log.Printf("Unable to bind actor %s: %v", actor, err)
 		}
@@ -432,7 +448,6 @@ func (m *Manager) prepare(accountID string, it *Item, callPages map[string]bool)
 	if it.Type == wiki.TypeResource && len(it.Documents) > 0 && found == 0 && inCall == 0 {
 		p.rejected = reject(ReasonPageDeleted, "every page that links to the file was deleted")
 	}
-	return p
 }
 
 // resolveCallPages finds the pages of the same call that the files name, after the pages were
@@ -539,7 +554,11 @@ func (m *Manager) place(accountID string, device string, it *Item, p *prepared) 
 			Message: "the reservation already has bytes of another file: cancel it first, or register with a new reservationId"}, false
 	}
 	if existing != nil && existing.State == StateDone {
-		return m.lockedResult(existing), false
+		return m.repeatDone(existing, p), false
+	}
+	if p.repeated {
+		// its row was removed since prepare, which left out the checks of a new registration
+		return internalResult(it.ReservationID), false
 	}
 	if p.rejected == nil {
 		p.rejected = m.recheckDocuments(p)
@@ -623,6 +642,31 @@ func (m *Manager) place(accountID string, device string, it *Item, p *prepared) 
 		metrics.ReservationRenames.WithLabelValues("registration").Inc()
 	}
 	return res, decision.created
+}
+
+// repeatDone answers a repeated registration of an item that is done: it stays as it is. After an
+// epoch rebase the client has a new actor in a page, whose links to a renamed item need a rename
+// record too, see docs/offline-resources.md sections 5 and 8. The pages and actors are checked as
+// for a new registration, but if they fail, only the records are left out. Caller holds fsLock.
+func (m *Manager) repeatDone(r *Reservation, p *prepared) *Result {
+	rej := p.rejected
+	if rej == nil && r.Type == wiki.TypeResource {
+		rej = m.recheckDocuments(p)
+	}
+	m.mu.Lock()
+	res := m.result(r)
+	var pages []string
+	switch {
+	case rej != nil:
+		log.Printf("No rename records for the repeated registration %s: %s", r.ReservationID, rej.message)
+	case res.State == StateDone && len(p.documents) > 0 && m.activeLocked(r.ReservationID):
+		c := r.clone()
+		c.Documents = p.documents
+		pages = m.recordRenamesLocked(c, "")
+	}
+	m.mu.Unlock()
+	m.schedule(pages)
+	return res
 }
 
 // store saves a reservation unless it changed since it was read as current (a cancel at the

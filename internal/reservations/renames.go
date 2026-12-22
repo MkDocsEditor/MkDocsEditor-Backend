@@ -129,9 +129,10 @@ func (m *Manager) activeLocked(reservationID string) bool {
 }
 
 // recordRenamesLocked creates or updates the rename records of a reservation: one per page and
-// actor it names, when the final path is not the requested one or a record exists from an
-// earlier try of the same reservationId. previous is the path before a rename at completion, ""
-// at registration. It returns the pages to schedule. Caller holds mu.
+// actor it names, when the final path is not the requested one or the reservation has records
+// already (from an earlier try of the same reservationId, or of another actor). previous is the
+// path before a rename at completion, "" at registration. It returns the pages to schedule.
+// Caller holds mu.
 func (m *Manager) recordRenamesLocked(r *Reservation, previous string) []string {
 	// the records of earlier tries, also of pages and actors this one does not name: their
 	// final path changes too
@@ -149,9 +150,27 @@ func (m *Manager) recordRenamesLocked(r *Reservation, previous string) []string 
 			targets = append(targets, target{key: k, doc: d})
 		}
 	}
+	// the paths the records of the reservation cover, for the record of a new page or actor: moves
+	// added to them, and the client may have the links the worker wrote
+	var from, earlier []string
+	add := func(list *[]string, paths ...string) {
+		for _, p := range paths {
+			if !slices.Contains(*list, p) {
+				*list = append(*list, p)
+			}
+		}
+	}
 	for _, records := range m.renames {
-		for k := range records {
-			if k.reservation == r.ReservationID && !seen[k] {
+		for k, rec := range records {
+			if k.reservation != r.ReservationID {
+				continue
+			}
+			add(&from, rec.From...)
+			add(&earlier, rec.Earlier...)
+			if rec.Final != r.Path {
+				add(&earlier, rec.Final)
+			}
+			if !seen[k] {
 				seen[k] = true
 				targets = append(targets, target{key: k})
 			}
@@ -160,7 +179,7 @@ func (m *Manager) recordRenamesLocked(r *Reservation, previous string) []string 
 	var pages []string
 	for _, t := range targets {
 		old := m.renameLocked(t.key)
-		if old == nil && !r.Renamed {
+		if old == nil && !r.Renamed && len(from) == 0 && len(earlier) == 0 {
 			continue
 		}
 		var rec *collab.RenameRecord
@@ -174,7 +193,8 @@ func (m *Manager) recordRenamesLocked(r *Reservation, previous string) []string 
 			if _, rej := validatePath(pagePath); rej != nil {
 				pagePath = d.CurrentPath
 			}
-			rec = &collab.RenameRecord{PageUUID: d.PageUUID, ReservationID: r.ReservationID, ActorID: d.ActorID, PagePath: pagePath}
+			rec = &collab.RenameRecord{PageUUID: d.PageUUID, ReservationID: r.ReservationID, ActorID: d.ActorID, PagePath: pagePath,
+				From: slices.Clone(from), Earlier: slices.Clone(earlier)}
 		}
 		changed := old == nil
 		if r.RequestedPath != r.Path && !slices.Contains(rec.From, r.RequestedPath) {
