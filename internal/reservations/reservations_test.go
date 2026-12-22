@@ -858,6 +858,110 @@ func TestRenameRecordsOfDeletedItem(t *testing.T) {
 	})
 }
 
+// The record of a new actor covers what the other records of the reservation cover, also when the
+// file has the path the client asks for by now
+func TestRenameRecordsOfNewActorWithoutRename(t *testing.T) {
+	e := newTestEnv(t)
+	const page = "01234567-89ab-4def-8123-456789abcdef"
+	e.sync.pages = map[string]string{page: "index.md"}
+	expect := func(p string, actor string, from []string, earlier []string) {
+		t.Helper()
+		res, err := e.m.Register("bob", &RegisterRequest{Items: []Item{{ReservationID: id1, Type: wiki.TypeResource, Path: p,
+			SHA256: hashOf([]byte("mine")), Size: 4, Documents: []DocumentLink{{ID: page, ActorID: actor, Path: "index.md"}}}}})
+		if err != nil || res[0].State != StateRegistered {
+			t.Fatalf("%s: %+v %v", actor, res, err)
+		}
+		for _, r := range e.m.RenameRecords(page) {
+			if r.ActorID != actor {
+				continue
+			}
+			if r.Final != res[0].Path || !slices.Equal(r.From, from) || !slices.Equal(r.Earlier, earlier) {
+				t.Errorf("%s: %+v, want from %v and earlier %v", actor, r, from, earlier)
+			}
+			return
+		}
+		t.Errorf("no record of %s", actor)
+	}
+	cancel := func() {
+		t.Helper()
+		if err := e.m.Cancel("bob", false, id1, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	const first, second = "guide/image.png", "guide/image-2.png"
+	expect(first, "aa01", []string{first}, nil)
+	cancel()
+	// the client asks for the path it was given
+	expect(second, "aa02", []string{first}, nil)
+	cancel()
+	if err := os.Remove(filepath.Join(e.project, "docs", "guide", "image.png")); err != nil {
+		t.Fatal(err)
+	}
+	e.tm.CreateItemTree()
+	expect(first, "aa03", nil, []string{second})
+	// no record has a requested path now, only the earlier one
+	expect(first, "aa04", nil, []string{second})
+}
+
+// A reservation has at most MaxRenameRecords records, whatever number of actors is registered;
+// those it has still follow the file
+func TestRenameRecordsLimit(t *testing.T) {
+	e := newTestEnv(t)
+	const page = "01234567-89ab-4def-8123-456789abcdef"
+	e.sync.pages = map[string]string{page: "index.md"}
+	register := func(call int) {
+		t.Helper()
+		links := make([]DocumentLink, MaxDocuments)
+		for i := range links {
+			links[i] = DocumentLink{ID: page, ActorID: hex.EncodeToString([]byte{byte(call), byte(i)}), Path: "index.md"}
+		}
+		res, err := e.m.Register("bob", &RegisterRequest{Items: []Item{{ReservationID: id1, Type: wiki.TypeResource,
+			Path: "guide/image.png", SHA256: hashOf([]byte("mine")), Size: 4, Documents: links}}})
+		if err != nil || res[0].State != StateRegistered {
+			t.Fatalf("registration = %+v %v", res, err)
+		}
+	}
+	for call, want := range []int{MaxDocuments, 2 * MaxDocuments, MaxRenameRecords, MaxRenameRecords} {
+		register(call)
+		if got := len(e.m.RenameRecords(page)); got != want {
+			t.Errorf("%d records after %d calls, want %d", got, call+1, want)
+		}
+	}
+	e.reopen()
+	if got := len(e.m.RenameRecords(page)); got != MaxRenameRecords {
+		t.Errorf("%d records stored", got)
+	}
+	e.m.Move("guide", "Handbuch")
+	for _, r := range e.m.RenameRecords(page) {
+		if r.Final != "Handbuch/image-2.png" {
+			t.Fatalf("after a move: %+v", r)
+		}
+	}
+}
+
+// Records are stored all or none: a failure leaves none in memory that is not in the table
+func TestRenameRecordsStoreFails(t *testing.T) {
+	e := newTestEnv(t)
+	const page = "01234567-89ab-4def-8123-456789abcdef"
+	e.sync.pages = map[string]string{page: "index.md"}
+	if _, err := e.m.db.Exec(`CREATE TRIGGER refuse BEFORE INSERT ON rename_records WHEN NEW.actor_id = 'aa02'
+		BEGIN SELECT RAISE(ABORT, 'refused'); END`); err != nil {
+		t.Fatal(err)
+	}
+	res, err := e.m.Register("bob", &RegisterRequest{Items: []Item{{ReservationID: id1, Type: wiki.TypeResource, Path: "guide/image.png",
+		SHA256: hashOf([]byte("mine")), Size: 4, Documents: []DocumentLink{{ID: page, ActorID: "aa01"}, {ID: page, ActorID: "aa02"}}}}})
+	if err != nil || res[0].State != StateRegistered {
+		t.Fatalf("registration = %+v %v", res, err)
+	}
+	var rows int
+	if err = e.m.db.QueryRow(`SELECT COUNT(*) FROM rename_records`).Scan(&rows); err != nil {
+		t.Fatal(err)
+	}
+	if got := len(e.m.RenameRecords(page)); got != 0 || rows != 0 {
+		t.Errorf("%d records in memory, %d in the table", got, rows)
+	}
+}
+
 // A page whose registration row cannot be stored is answered done all the same: the page was
 // adopted, and a repeated registration finds it by its state
 func TestStoreAdoptedFails(t *testing.T) {

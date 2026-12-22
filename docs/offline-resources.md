@@ -636,7 +636,8 @@ used for this: it skips links that are broken, which these are until the item ex
   changes; a repeated registration with a new actor (after an epoch rebase) adds that actor's
   record. A rename at completion, or a new try of the same `reservationId` at another path,
   moves the old final path to the earlier ones in every record of the reservation, so links the
-  worker wrote before are rewritten again.
+  worker wrote before are rewritten again. A reservation has at most 200 records; the pages and
+  actors beyond that are left out, with a line in the log.
 - **Which path a link is read from:** the page's current path, and the path the client knew
   the page by (when they differ) only for a link that does not mean an existing or reserved
   item from the current path. After the page moves (after the registration), the old path only

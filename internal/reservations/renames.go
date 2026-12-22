@@ -1,6 +1,7 @@
 package reservations
 
 import (
+	"database/sql"
 	"encoding/json"
 	"log"
 	"slices"
@@ -18,6 +19,10 @@ import (
 
 // RenameRetention is how long rename records stay active after their file is done
 const RenameRetention = 30 * 24 * time.Hour
+
+// MaxRenameRecords is the largest number of rename records of one reservation: two registrations
+// with MaxDocuments pages, or a few pages after many rebases. Every record is a row.
+const MaxRenameRecords = 2 * MaxDocuments
 
 // renameKey identifies a rename record
 type renameKey struct {
@@ -85,6 +90,41 @@ func (m *Manager) renameLocked(k renameKey) *collab.RenameRecord {
 
 // saveRenameLocked writes a rename record into the table and memory. Caller holds mu.
 func (m *Manager) saveRenameLocked(r *collab.RenameRecord) error {
+	if err := insertRename(m.db, r); err != nil {
+		return err
+	}
+	m.putRenameLocked(r)
+	return nil
+}
+
+// saveRenamesLocked writes rename records in one transaction, all or none. Caller holds mu.
+func (m *Manager) saveRenamesLocked(records []*collab.RenameRecord) error {
+	if len(records) == 0 {
+		return nil
+	}
+	tx, err := m.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, r := range records {
+		if err = insertRename(tx, r); err != nil {
+			return err
+		}
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	for _, r := range records {
+		m.putRenameLocked(r)
+	}
+	return nil
+}
+
+// insertRename writes the row of a rename record, with the database or a transaction
+func insertRename(db interface {
+	Exec(query string, args ...any) (sql.Result, error)
+}, r *collab.RenameRecord) error {
 	encode := func(v any) string {
 		b, err := json.Marshal(v)
 		if err != nil || string(b) == "null" {
@@ -96,14 +136,11 @@ func (m *Manager) saveRenameLocked(r *collab.RenameRecord) error {
 	if r.PageMoved {
 		moved = 1
 	}
-	if _, err := m.db.Exec(`INSERT OR REPLACE INTO rename_records (page_uuid, reservation_id, actor_id, page_path, page_moved,
+	_, err := db.Exec(`INSERT OR REPLACE INTO rename_records (page_uuid, reservation_id, actor_id, page_path, page_moved,
 		page_path_heads, from_paths, earlier_paths, final_path, heads, ranges) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		r.PageUUID, r.ReservationID, r.ActorID, r.PagePath, moved, encode(r.PagePathHeads), encode(r.From), encode(r.Earlier),
-		r.Final, encode(r.Heads), encode(r.Ranges)); err != nil {
-		return err
-	}
-	m.putRenameLocked(r)
-	return nil
+		r.Final, encode(r.Heads), encode(r.Ranges))
+	return err
 }
 
 // deleteRenameLocked removes a rename record. Caller holds mu.
@@ -153,6 +190,7 @@ func (m *Manager) recordRenamesLocked(r *Reservation, previous string) []string 
 	// the paths the records of the reservation cover, for the record of a new page or actor: moves
 	// added to them, and the client may have the links the worker wrote
 	var from, earlier []string
+	count := 0
 	add := func(list *[]string, paths ...string) {
 		for _, p := range paths {
 			if !slices.Contains(*list, p) {
@@ -165,6 +203,7 @@ func (m *Manager) recordRenamesLocked(r *Reservation, previous string) []string 
 			if k.reservation != r.ReservationID {
 				continue
 			}
+			count++
 			add(&from, rec.From...)
 			add(&earlier, rec.Earlier...)
 			if rec.Final != r.Path {
@@ -177,6 +216,8 @@ func (m *Manager) recordRenamesLocked(r *Reservation, previous string) []string 
 		}
 	}
 	var pages []string
+	var changes []*collab.RenameRecord
+	skipped := 0
 	for _, t := range targets {
 		old := m.renameLocked(t.key)
 		if old == nil && !r.Renamed && len(from) == 0 && len(earlier) == 0 {
@@ -187,6 +228,11 @@ func (m *Manager) recordRenamesLocked(r *Reservation, previous string) []string 
 			c := cloneRecord(old)
 			rec = &c
 		} else {
+			if count >= MaxRenameRecords {
+				skipped++
+				continue
+			}
+			count++
 			d := t.doc
 			// the client wrote its links from the path it knew the page by
 			pagePath := d.Path
@@ -223,13 +269,17 @@ func (m *Manager) recordRenamesLocked(r *Reservation, previous string) []string 
 		}
 		// look at every link again: the ones rewritten before point to the old final path
 		rec.Heads, rec.Ranges = nil, nil
-		if err := m.saveRenameLocked(rec); err != nil {
-			log.Printf("Unable to store the rename record of %s for page %s: %v", r.ReservationID, rec.PageUUID, err)
-			continue
-		}
+		changes = append(changes, rec)
 		if !slices.Contains(pages, rec.PageUUID) {
 			pages = append(pages, rec.PageUUID)
 		}
+	}
+	if skipped > 0 {
+		log.Printf("Reservation %s has %d rename records, the most it may have: %d more were left out", r.ReservationID, count, skipped)
+	}
+	if err := m.saveRenamesLocked(changes); err != nil {
+		log.Printf("Unable to store the rename records of %s: %v", r.ReservationID, err)
+		return nil
 	}
 	return pages
 }
