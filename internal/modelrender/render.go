@@ -510,7 +510,17 @@ func (r *Renderer) cachedSCADKey(src string) (string, bool) {
 
 // sourceKey names a version of a model file: its path, size and modification time
 func sourceKey(res *wiki.Resource) string {
-	return hash(fmt.Sprintf("%s|%d|%d", res.RelPath, res.Filesize, res.ModTime.UnixNano()))
+	return versionKey(res.RelPath, res.Filesize, res.ModTime)
+}
+
+func versionKey(relPath string, size int64, modTime time.Time) string {
+	return hash(fmt.Sprintf("%s|%d|%d", relPath, size, modTime.UnixNano()))
+}
+
+// STLRevision is the Revision of an .stl file by its info on disk, which can be newer than the
+// tree
+func STLRevision(relPath string, info os.FileInfo) string {
+	return versionKey(relPath, info.Size(), info.ModTime())
 }
 
 // depsKey names the versions of the files a render read: their paths, sizes and modification

@@ -95,7 +95,8 @@ Both are `GET` and allowed for every role, like `/resource/{id}/content/`.
 `GET /resource/{id}/model/` returns the model with `Content-Type: model/stl`:
 
 - `.stl`: the file itself, binary or ASCII STL, with `Last-Modified`, ranges and the
-  `modelRevision` of the tree as `ETag`.
+  `modelRevision` of the file as `ETag`. When the file changed on disk and the tree does not
+  know yet, that is the new `modelRevision`; the tree follows.
 - `.scad`: the render, as OpenSCAD writes it (ASCII STL in OpenSCAD 2021), with an `ETag` and
   `Cache-Control: private, no-cache`.
 
