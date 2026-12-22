@@ -653,13 +653,16 @@ func (m *Manager) repeatDone(r *Reservation, p *prepared) *Result {
 	if rej == nil && r.Type == wiki.TypeResource {
 		rej = m.recheckDocuments(p)
 	}
+	// deleted since, or another item took its place: a link must not be taken there. A row from
+	// before the item ids may not know its item.
+	there := r.ItemID != "" && m.idAt(r.Path) == r.ItemID
 	m.mu.Lock()
 	res := m.result(r)
 	var pages []string
 	switch {
 	case rej != nil:
 		log.Printf("No rename records for the repeated registration %s: %s", r.ReservationID, rej.message)
-	case res.State == StateDone && len(p.documents) > 0 && m.activeLocked(r.ReservationID):
+	case there && res.State == StateDone && len(p.documents) > 0 && m.activeLocked(r.ReservationID):
 		c := r.clone()
 		c.Documents = p.documents
 		pages = m.recordRenamesLocked(c, "")

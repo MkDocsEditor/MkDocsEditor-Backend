@@ -31,6 +31,8 @@ type fakeCollab struct {
 	moving map[string][]string
 	// scheduled are the pages the rename worker was asked to look at
 	scheduled []string
+	// adoptions counts the calls of AdoptLocked
+	adoptions int
 }
 
 func (f *fakeCollab) BindActor(actorID string, accountID string) error {
@@ -86,6 +88,9 @@ func (f *fakeCollab) StateByUUID(uuid string) (string, string, bool) {
 	return p, "", ok
 }
 func (f *fakeCollab) AdoptLocked(*collab.ClientDocument, string, string, string, string) (string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.adoptions++
 	return "", errors.New("the fake adopts no pages")
 }
 func (f *fakeCollab) RecoverAdoptionLocked(string, string) (*collab.Adoption, bool, error) {
@@ -143,6 +148,24 @@ func (e *testEnv) setClock(at time.Time) {
 	e.clockMu.Lock()
 	defer e.clockMu.Unlock()
 	e.clock = at
+}
+
+// moveFolder moves a folder like the move engine: on disk, in the registry and the reservations
+func (e *testEnv) moveFolder(from string, to string) {
+	e.t.Helper()
+	op, err := e.tm.Registry().BeginMove(wiki.TypeSection, from, to, "alice")
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	if err = os.Rename(filepath.Join(e.project, "docs", from), filepath.Join(e.project, "docs", to)); err != nil {
+		e.t.Fatal(err)
+	}
+	if err = e.tm.Registry().Apply(op); err != nil {
+		e.t.Fatal(err)
+	}
+	e.m.Move(from, to)
+	e.tm.Registry().Done(op)
+	e.tm.CreateItemTree()
 }
 
 func (e *testEnv) reopen() {
@@ -661,7 +684,9 @@ func TestRenameRecordsAtCompletion(t *testing.T) {
 func TestRenameRecordsOfDoneFile(t *testing.T) {
 	e := newTestEnv(t)
 	const page, gone = "01234567-89ab-4def-8123-456789abcdef", "fedcba98-7654-4210-8edc-ba9876543210"
-	e.sync.pages = map[string]string{page: "index.md"}
+	// going is found before the tree lock, but is not in the tree under it
+	const going = "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa"
+	e.sync.pages = map[string]string{page: "index.md", going: "deleted.md"}
 	e.sync.actors["cc01"] = "alice"
 	data := []byte("mine")
 	register := func(account string, links ...DocumentLink) *Result {
@@ -693,7 +718,7 @@ func TestRenameRecordsOfDoneFile(t *testing.T) {
 		if !slices.Equal(got, actors) {
 			t.Errorf("%s: records of %v, want %v", what, got, actors)
 		}
-		if len(e.m.renames[gone]) != 0 {
+		if len(e.m.renames[gone])+len(e.m.renames[going]) != 0 {
 			t.Errorf("%s: records of a deleted page", what)
 		}
 		if slices.Contains(e.sync.scheduled, page) != scheduled {
@@ -707,11 +732,7 @@ func TestRenameRecordsOfDoneFile(t *testing.T) {
 	if _, err := e.m.Receive("bob", id1, nil, strings.NewReader(string(data))); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Rename(filepath.Join(e.project, "docs", "guide"), filepath.Join(e.project, "docs", "Handbuch")); err != nil {
-		t.Fatal(err)
-	}
-	e.tm.CreateItemTree()
-	e.m.Move("guide", "Handbuch")
+	e.moveFolder("guide", "Handbuch")
 	done := e.m.get(id1).UpdatedAt
 	e.setClock(e.clock.Add(24 * time.Hour))
 
@@ -722,6 +743,7 @@ func TestRenameRecordsOfDoneFile(t *testing.T) {
 	expect("again", register("bob", link(page, "aa02"), link(page, "aa02")), false, "aa01", "aa02")
 	expect("a foreign actor", register("bob", link(page, "aa03"), link(page, "cc01")), false, "aa01", "aa02")
 	expect("a deleted page", register("bob", link(gone, "aa03")), false, "aa01", "aa02")
+	expect("a page deleted meanwhile", register("bob", link(going, "aa03")), false, "aa01", "aa02")
 	if res := register("alice", link(page, "cc01")); res.Reason != ReasonForeignReservation {
 		t.Errorf("another account: %+v", res)
 	}
@@ -743,6 +765,9 @@ func TestRenameRecordsOfDoneFile(t *testing.T) {
 	if res, _ := e.m.placePage("bob", "", it, &prepared{repeated: true}); res.Reason != ReasonInternal || e.m.get(id2) != nil {
 		t.Errorf("a page without a row: %+v", res)
 	}
+	if e.sync.adoptions != 0 {
+		t.Error("a page without a row was adopted unchecked")
+	}
 
 	e.setClock(done.Add(RenameRetention))
 	expect("after 30 days", register("bob", link(page, "aa04")), false)
@@ -750,6 +775,87 @@ func TestRenameRecordsOfDoneFile(t *testing.T) {
 	if len(e.m.renames) != 0 {
 		t.Errorf("left after 30 days: %+v", e.m.renames)
 	}
+}
+
+// A repeated registration adds no record when the item is gone: links must not be taken to a path
+// with nothing or with someone else's item
+func TestRenameRecordsOfDeletedItem(t *testing.T) {
+	const page = "01234567-89ab-4def-8123-456789abcdef"
+	data := []byte("mine")
+	file := Item{ReservationID: id1, Type: wiki.TypeResource, Path: "guide/image.png", SHA256: hashOf(data), Size: 4}
+	start := func(t *testing.T) (*testEnv, func(what string, item Item, want int) *Result) {
+		e := newTestEnv(t)
+		e.sync.pages = map[string]string{page: "index.md"}
+		return e, func(what string, item Item, want int) *Result {
+			t.Helper()
+			item.Documents = []DocumentLink{{ID: page, ActorID: "aa01", Path: "index.md"}}
+			res, err := e.m.Register("bob", &RegisterRequest{Items: []Item{item}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := e.m.RenameRecords(page); len(got) != want {
+				t.Errorf("%s: %d records, want %d", what, len(got), want)
+			}
+			return res[0]
+		}
+	}
+	for _, c := range []struct {
+		name string
+		// change changes the done file guide/image-2.png
+		change func(e *testEnv, abs string) error
+		want   int
+	}{
+		{"there", func(*testEnv, string) error { return nil }, 1},
+		{"deleted", func(_ *testEnv, abs string) error { return os.Remove(abs) }, 0},
+		{"replaced", func(e *testEnv, abs string) error {
+			if err := os.Remove(abs); err != nil {
+				return err
+			}
+			e.tm.CreateItemTree()
+			_, err := e.tm.CreateResource(e.tm.SectionAt("guide").ID, "image-2.png", strings.NewReader("alice's"))
+			return err
+		}, 0},
+		{"without an item id", func(e *testEnv, _ string) error {
+			e.m.mu.Lock()
+			defer e.m.mu.Unlock()
+			r := e.m.items[id1].clone()
+			r.ItemID = ""
+			return e.m.saveLocked(r)
+		}, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e, register := start(t)
+			e.register("bob", id1, "guide/image.png", data)
+			if _, err := e.m.Receive("bob", id1, nil, strings.NewReader(string(data))); err != nil {
+				t.Fatal(err)
+			}
+			if err := c.change(e, filepath.Join(e.project, "docs", "guide", "image-2.png")); err != nil {
+				t.Fatal(err)
+			}
+			e.tm.CreateItemTree()
+			if res := register("repeated", file, c.want); res.State != StateDone || res.Path != "guide/image-2.png" {
+				t.Errorf("result %+v", res)
+			}
+		})
+	}
+	// the state of a page is deleted, while the registry still has the page
+	t.Run("page state deleted", func(t *testing.T) {
+		e, register := start(t)
+		r := &Reservation{ReservationID: id2, AccountID: "bob", Type: wiki.TypeDocument, RequestedPath: "home.md", Path: "index.md",
+			Renamed: true, State: StateDone, ItemID: e.m.idAt("index.md"), CreatedAt: e.clock, UpdatedAt: e.clock}
+		if r.ItemID == "" {
+			t.Fatal("index.md has no id")
+		}
+		e.m.mu.Lock()
+		err := e.m.saveLocked(r)
+		e.m.mu.Unlock()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if res := register("deleted", Item{ReservationID: id2, Type: wiki.TypeDocument, Path: "home.md"}, 0); res.Reason != ReasonPageDeleted {
+			t.Errorf("result %+v", res)
+		}
+	})
 }
 
 // A page whose registration row cannot be stored is answered done all the same: the page was
