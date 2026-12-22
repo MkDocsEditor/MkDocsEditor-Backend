@@ -517,7 +517,11 @@ adoption (`adoptedEpoch`: a compaction may have started a new epoch since, see
 state was saved). A file missing after such a crash is written again from the state, but only
 while the state is still the adopted one (its heads and the disk base are the adopted heads)
 and its folder is there: otherwise the file was deleted outside the server (`git pull`) while
-the page was not loaded, and the answer is `page-deleted`. A uuid
+the page was not loaded, and the answer is `page-deleted`. If the server lost the state (a state
+directory restored in part, a corrupt state) but still has the registration, the page is found
+by its item id: the answer is `done` with its current path and the epoch and heads of the
+adoption. The client has these heads and the server does not know the epoch, so the client
+connects and rebases what it wrote since, as after a compaction without an archive. A uuid
 that exists otherwise is `rejected` with `id-exists` (section 5). If the page was created and
 **deleted** since, a repeated registration answers `rejected` with `page-deleted` and no path
 or id: the path may hold another page by now, and re-keying onto its id would rebase the

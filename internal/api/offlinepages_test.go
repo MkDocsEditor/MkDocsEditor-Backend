@@ -563,3 +563,150 @@ func TestOfflinePageConcurrentOpen(t *testing.T) {
 		}
 	}
 }
+
+// loseStates restarts the server without its document states, as after a state directory that
+// was restored only in part
+func (e *syncEnv) loseStates() {
+	e.t.Helper()
+	e.stop()
+	if err := os.RemoveAll(filepath.Join(e.stateDir, "documents")); err != nil {
+		e.t.Fatal(err)
+	}
+	e.start()
+}
+
+// The state of a page is gone, but the page is there: a repeated registration is answered done
+// with the page, and the epoch and heads of its adoption. The client has these heads and the
+// server does not know the epoch, so the client rebases: nothing is lost or doubled.
+func TestOfflinePageStateLost(t *testing.T) {
+	for name, lose := range map[string]func(e *syncEnv, id string){
+		"states deleted": func(e *syncEnv, _ string) { e.loseStates() },
+		"states deleted, page opened since": func(e *syncEnv, id string) {
+			e.loseStates()
+			newTestClient(e.t, e, "alice").connect(id)
+		},
+		"state corrupt": func(e *syncEnv, id string) {
+			e.stop()
+			if err := os.WriteFile(filepath.Join(e.stateDir, "documents", id+".automerge"), []byte("no document"), 0o600); err != nil {
+				e.t.Fatal(err)
+			}
+			e.start()
+			newTestClient(e.t, e, "alice").connect(id)
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newSyncEnv(t)
+			b := newTestClient(t, e, "bob")
+			const text = "# Neu\n"
+			doc := newClientPage(t, b.actorID, text)
+			id := newReservationID(t)
+			res := e.register("bob", pageItem(id, "neu.md", doc))[0]
+			if res.State != reservations.StateDone {
+				t.Fatalf("register: %+v", res)
+			}
+			// the answer is lost; others and the client go on
+			a := newTestClient(t, e, "alice")
+			a.connect(res.ID)
+			a.appendText("Alice\n")
+			eventually(t, "alice's edit in the file", func() bool { return e.readFile("neu.md") == text+"Alice\n" })
+			a.disconnect()
+			if err := doc.Path(collab.ContentKey).Text().Insert(0, "Bob\n"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := doc.Commit("offline"); err != nil {
+				t.Fatal(err)
+			}
+			lose(e, id)
+
+			again := e.register("bob", pageItem(id, "neu.md", doc))[0]
+			if again.State != reservations.StateDone || again.Path != "neu.md" || again.ID != id || again.Epoch != res.Epoch ||
+				!slices.Equal(again.Heads, res.Heads) {
+				t.Fatalf("repeated: %+v, first %+v", again, res)
+			}
+			b.mu.Lock()
+			b.doc, b.epoch = doc, again.Epoch
+			b.mu.Unlock()
+			b.rebase(again.ID, text)
+			want := "Bob\n" + text + "Alice\n"
+			eventually(t, "both edits once", func() bool { return e.readFile("neu.md") == want })
+			b.settle()
+			if got := b.text(); got != want {
+				t.Errorf("text %q", got)
+			}
+		})
+	}
+}
+
+// Without its state, a page is found by its id wherever it is; a deleted one stays page-deleted,
+// also when another page is at its path, whose id is never given out
+func TestOfflinePageStateLostMovedOrDeleted(t *testing.T) {
+	move := func(e *syncEnv, id string) {
+		e.postMove("alice", collab.MoveRequest{Type: wiki.TypeDocument, ID: id, Parent: e.docID("guide")})
+	}
+	remove := func(e *syncEnv, id string) {
+		if rec := e.doBody(http.MethodDelete, "/document/"+id+"/", "alice", ""); rec.Code != http.StatusOK {
+			e.t.Fatalf("delete: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	create := func(e *syncEnv, _ string) {
+		if rec := e.doBody(http.MethodPost, "/document/", "alice", `{"parent":"`+wiki.RootSectionID+`","name":"neu"}`); rec.Code != http.StatusOK {
+			e.t.Fatalf("another page: %d %s", rec.Code, rec.Body.String())
+		}
+	}
+	lose := func(e *syncEnv, _ string) { e.loseStates() }
+	for name, c := range map[string]struct {
+		steps []func(e *syncEnv, id string)
+		// want is the path of the page, "" for page-deleted
+		want string
+	}{
+		"moved, then lost":                        {[]func(*syncEnv, string){move, lose}, "guide/neu.md"},
+		"lost, then moved":                        {[]func(*syncEnv, string){lose, move}, "guide/neu.md"},
+		"moved, another page at the old path":     {[]func(*syncEnv, string){move, create, lose}, "guide/neu.md"},
+		"deleted, then lost":                      {[]func(*syncEnv, string){remove, lose}, ""},
+		"lost, then deleted":                      {[]func(*syncEnv, string){lose, remove}, ""},
+		"deleted, another page at the old path":   {[]func(*syncEnv, string){remove, create, lose}, ""},
+		"lost, deleted, another page at the path": {[]func(*syncEnv, string){lose, remove, create}, ""},
+	} {
+		t.Run(name, func(t *testing.T) {
+			e := newSyncEnv(t)
+			id := newReservationID(t)
+			item := pageItem(id, "neu.md", newClientPage(t, automerge.NewActorID(), "# Neu\n"))
+			if res := e.register("bob", item)[0]; res.State != reservations.StateDone {
+				t.Fatalf("register: %+v", res)
+			}
+			for _, step := range c.steps {
+				step(e, id)
+			}
+			again := e.register("bob", item)[0]
+			if c.want == "" {
+				if again.State != reservations.StateRejected || again.Reason != reservations.ReasonPageDeleted || again.ID != "" ||
+					again.Path != "" || again.Epoch != "" {
+					t.Errorf("repeated: %+v", again)
+				}
+				return
+			}
+			if again.State != reservations.StateDone || again.Path != c.want || again.ID != id {
+				t.Errorf("repeated: %+v", again)
+			}
+		})
+	}
+}
+
+// Links to a renamed page are still corrected after its state was lost
+func TestOfflinePageStateLostLinks(t *testing.T) {
+	e := newSyncEnv(t)
+	e.putOnDisk("guide/neu.md", "someone else's")
+	id := newReservationID(t)
+	page := newClientPage(t, automerge.NewActorID(), "# Neu\n")
+	if res := e.register("bob", pageItem(id, "guide/neu.md", page))[0]; res.Path != "guide/neu-2.md" {
+		t.Fatalf("register: %+v", res)
+	}
+	e.loseStates()
+	b := newTestClient(t, e, "bob")
+	b.connect(e.docID("index.md"))
+	b.appendText("[Neu](guide/neu.md)\n")
+	if res := e.register("bob", pageItem(id, "guide/neu.md", page, pageLink(e, b, "guide/neu.md")))[0]; res.State != reservations.StateDone {
+		t.Fatalf("repeated: %+v", res)
+	}
+	b.waitFor("the rewrite", func() bool { return b.textLocked() == "# Home\n[Neu](guide/neu-2.md)\n" })
+}

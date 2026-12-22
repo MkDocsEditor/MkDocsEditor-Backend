@@ -804,6 +804,7 @@ func (m *Manager) backfillItemIDs() {
 		case c.pending() && c.Outcome != OutcomeReplace:
 			c.ItemID = c.ReservationID
 		case c.Type == wiki.TypeDocument:
+			// without its state, nothing says which page it is: another one may be at the path
 			if p, _, ok := m.sync.StateByUUID(c.ReservationID); ok {
 				c.ItemID = m.idAt(p)
 			}

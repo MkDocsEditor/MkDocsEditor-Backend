@@ -843,24 +843,44 @@ func TestRenameRecordsOfDeletedItem(t *testing.T) {
 			}
 		})
 	}
-	// the state of a page is deleted, while the registry still has the page
-	t.Run("page state deleted", func(t *testing.T) {
-		e, register := start(t)
-		r := &Reservation{ReservationID: id2, AccountID: "bob", Type: wiki.TypeDocument, RequestedPath: "home.md", Path: "index.md",
-			Renamed: true, State: StateDone, ItemID: e.m.idAt("index.md"), CreatedAt: e.clock, UpdatedAt: e.clock}
-		if r.ItemID == "" {
-			t.Fatal("index.md has no id")
-		}
-		e.m.mu.Lock()
-		err := e.m.saveLocked(r)
-		e.m.mu.Unlock()
-		if err != nil {
-			t.Fatal(err)
-		}
-		if res := register("deleted", Item{ReservationID: id2, Type: wiki.TypeDocument, Path: "home.md"}, 0); res.Reason != ReasonPageDeleted {
-			t.Errorf("result %+v", res)
-		}
-	})
+	// the server lost the state of a page: its item id says whether the page is there
+	for _, c := range []struct {
+		name string
+		// id returns the item id of the row
+		id     func(e *testEnv) string
+		reason string
+		want   int
+	}{
+		{"page state lost", func(e *testEnv) string { return e.m.idAt("index.md") }, "", 1},
+		{"page state lost, page deleted", func(*testEnv) string { return id2 }, ReasonPageDeleted, 0},
+		{"page state lost, no item id", func(*testEnv) string { return "" }, ReasonPageDeleted, 0},
+		{"page state lost, id of a file", func(e *testEnv) string { return e.m.idAt("guide/image.png") }, ReasonPageDeleted, 0},
+	} {
+		t.Run(c.name, func(t *testing.T) {
+			e, register := start(t)
+			if e.m.idAt("index.md") == "" || e.m.idAt("guide/image.png") == "" {
+				t.Fatal("the page or the file has no id")
+			}
+			r := &Reservation{ReservationID: id2, AccountID: "bob", Type: wiki.TypeDocument, RequestedPath: "home.md", Path: "index.md",
+				Renamed: true, State: StateDone, ItemID: c.id(e), Epoch: "e1", Heads: []string{"h1"}, CreatedAt: e.clock, UpdatedAt: e.clock}
+			e.m.mu.Lock()
+			err := e.m.saveLocked(r)
+			e.m.mu.Unlock()
+			if err != nil {
+				t.Fatal(err)
+			}
+			res := register("repeated", Item{ReservationID: id2, Type: wiki.TypeDocument, Path: "home.md"}, c.want)
+			if res.Reason != c.reason {
+				t.Errorf("result %+v", res)
+			}
+			if c.reason == "" && (res.State != StateDone || res.Path != "index.md" || res.ID != r.ItemID || res.Epoch != "e1" || len(res.Heads) != 1) {
+				t.Errorf("result %+v", res)
+			}
+			if c.reason != "" && (res.ID != "" || res.Path != "") {
+				t.Errorf("rejected with an id or path: %+v", res)
+			}
+		})
+	}
 }
 
 // The record of a new actor covers what the other records of the reservation cover, also when the
